@@ -9093,6 +9093,7 @@ priv fn measure_section_cols(
     mut col_min: Vec<f64>,
     mut col_max: Vec<f64>,
 ) -> () {
+    let spans: Vec<TableCellInfo> = Vec.new<TableCellInfo>()
     for si in 0..sections.len() {
         let rows = sections[si].rows
         let n_rows = rows.len()
@@ -9145,47 +9146,122 @@ priv fn measure_section_cols(
         for ri in 0..sample_end {
             let cells = rows[ri].cells
             for ci in 0..cells.len() {
-                let cell = cells[ci]
-                let c0 = cell.col.to_u64()
-                if cell.colspan <= 1u16 || c0 >= col_min.len() {
-                    continue
-                }
-                let end_c = std.num.min(col_min.len(), c0 + cell.colspan.to_u64())
-                let csid = state.styled.node_style_id(cell.node_id)
-                let cs = state.styled.pool.styles[csid.to_u64()]
-                let collapse_trim = if is_collapse {
-                    0.5 * (border_side_w(cs.border_left) + border_side_w(cs.border_right))
-                } else {
-                    0.0
-                }
-                let iw = measure_node_intrinsic(state, fonts, cell.node_id, 0u32)
-                let cell_min = std.f64.max(0.0, iw.min_w - collapse_trim)
-                let cell_max = std.f64.max(cell_min, iw.max_w - collapse_trim)
-                let cur_min = 0.0
-                let cur_max = 0.0
-                let auto_cnt: u64 = 0
-                for c in c0..end_c {
-                    cur_min = cur_min + col_min[c]
-                    cur_max = cur_max + col_max[c]
-                    if col_pct[c] is .None && col_fixed[c] is .None { auto_cnt = auto_cnt + 1u64 }
-                }
-                if auto_cnt > 0u64 {
-                    if cell_min > cur_min {
-                        let add = (cell_min - cur_min) / auto_cnt.to_f64()
-                        for c in c0..end_c {
-                            if col_pct[c] is .None && col_fixed[c] is .None { col_min[c] = col_min[c] + add }
-                        }
-                    }
-                    if cell_max > cur_max {
-                        let add = (cell_max - cur_max) / auto_cnt.to_f64()
-                        for c in c0..end_c {
-                            if col_pct[c] is .None && col_fixed[c] is .None { col_max[c] = col_max[c] + add }
-                        }
-                    }
+                if cells[ci].colspan > 1u16 && cells[ci].col.to_u64() < col_min.len() {
+                    spans.push(cells[ci])
                 }
             }
         }
     }
+
+    // Spanning cells go in Chrome's order: fewest columns first, then left to right.
+    spans.sort_by { a, b => table_span_key(a).cmp(table_span_key(b)) }
+    // Part of col_min that comes only from the pt width of a spanning cell. A percentage column drops it.
+    let soft_min: Vec<f64> = Vec.filled<f64>(col_min.len(), 0.0)
+    for si in 0..spans.len() {
+        let cell = spans[si]
+        let c0 = cell.col.to_u64()
+        let end_c = std.num.min(col_min.len(), c0 + cell.colspan.to_u64())
+        let csid = state.styled.node_style_id(cell.node_id)
+        let cs = state.styled.pool.styles[csid.to_u64()]
+        let collapse_trim = if is_collapse {
+            0.5 * (border_side_w(cs.border_left) + border_side_w(cs.border_right))
+        } else {
+            0.0
+        }
+        let iw = measure_node_intrinsic(state, fonts, cell.node_id, 0u32)
+        let cell_min = std.f64.max(0.0, iw.min_w - collapse_trim)
+        let cell_max = std.f64.max(cell_min, iw.max_w - collapse_trim)
+        let content_min = if cs.width.kind == LengthKind.Pt {
+            std.f64.min(cell_min, std.f64.max(0.0, measure_cell_content_min(state, fonts, cell.node_id) - collapse_trim))
+        } else {
+            cell_min
+        }
+        let cell_pct = if cs.width.kind == LengthKind.Percent {
+            cs.width.pct
+        } else if cs.width.resolve_opt(avail_cols_w) is .None {
+            parse_attr_pct_opt(state.dom, cell.node_id, "width") ?? 0.0
+        } else {
+            0.0
+        }
+
+        // A percentage goes to the columns that have none yet, shared by how wide they want to be.
+        if cell_pct > 0.0 {
+            let left = cell_pct
+            let want = 0.0
+            let open: u64 = 0
+            for c in c0..end_c {
+                if col_pct[c] is .Some(p) {
+                    left = left - p
+                } else {
+                    want = want + std.f64.max(col_max[c], col_fixed[c] ?? 0.0)
+                    open = open + 1u64
+                }
+            }
+            if left > 0.0 && open > 0u64 {
+                for c in c0..end_c {
+                    if col_pct[c] is .None {
+                        let share = if want > 0.0 { std.f64.max(col_max[c], col_fixed[c] ?? 0.0) / want } else { 1.0 / open.to_f64() }
+                        col_pct[c] = .Some(left * share)
+                        col_min[c] = col_min[c] - soft_min[c]
+                        soft_min[c] = 0.0
+                    }
+                }
+            }
+        }
+
+        let cur_min = 0.0
+        let cur_max = 0.0
+        let cur_pct = 0.0
+        let auto_cnt: u64 = 0
+        let all_pct = true
+        for c in c0..end_c {
+            cur_min = cur_min + col_min[c]
+            cur_max = cur_max + col_max[c]
+            if col_pct[c] is .Some(p) { cur_pct = cur_pct + p } else { all_pct = false }
+            if col_pct[c] is .None && col_fixed[c] is .None { auto_cnt = auto_cnt + 1u64 }
+        }
+        if auto_cnt > 0u64 {
+            if cell_min > cur_min {
+                let add = (cell_min - cur_min) / auto_cnt.to_f64()
+                let soft = (cell_min - std.f64.max(content_min, cur_min)) / auto_cnt.to_f64()
+                for c in c0..end_c {
+                    if col_pct[c] is .None && col_fixed[c] is .None {
+                        col_min[c] = col_min[c] + add
+                        soft_min[c] = soft_min[c] + soft
+                    }
+                }
+            }
+            if cell_max > cur_max {
+                let add = (cell_max - cur_max) / auto_cnt.to_f64()
+                for c in c0..end_c {
+                    if col_pct[c] is .None && col_fixed[c] is .None { col_max[c] = col_max[c] + add }
+                }
+            }
+        } else if all_pct && cur_pct > 0.0 && content_min > cur_min {
+            // The words still have to fit when every column has a percentage.
+            for c in c0..end_c {
+                col_min[c] = col_min[c] + (content_min - cur_min) * ((col_pct[c] ?? 0.0) / cur_pct)
+            }
+        }
+    }
+}
+
+priv fn table_span_key(cell: TableCellInfo) -> u64 {
+    cell.colspan.to_u64() * 4294967296u64 + cell.col.to_u64()
+}
+
+// Smallest width a cell needs for its content, whatever its own width says.
+priv fn measure_cell_content_min(state: LayoutState, fonts: FontRegistry, node_id: u32) -> f64 {
+    let s = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]
+    let pad = resolve_padding(s, 0.0)
+    let border = resolve_border(s)
+    let widest = 0.0
+    let cid = state.dom.first_child(node_id)
+    while cid != DOM_NONE {
+        widest = std.f64.max(widest, measure_node_intrinsic(state, fonts, cid, 1u32).min_w)
+        cid = state.dom.next_sibling(cid)
+    }
+    widest + pad.left + pad.right + border.left + border.right
 }
 
 priv fn table_clamp_border_side(b: BorderSide) -> BorderSide {

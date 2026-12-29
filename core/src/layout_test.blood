@@ -2626,14 +2626,29 @@ test "gh15 block-in-inline splitting exact repro, nesting, links, tables, chrome
     assert w_atom.children[0].kind == BoxKind.TextLine
 }
 
+// Every expected number below was measured in Chrome on the same table.
+priv fn lt_assert_col_pcts(rows: str, ids: [str], pcts: [f64]) -> () {
+    let html = "<!DOCTYPE html><html><body><table id=\"t\" width=\"600\" style=\"width:100%; border-collapse:collapse\">${rows}</table></body></html>"
+    let lo = lt_run_layout(html, 595.0, 842.0)
+    let whole = lt_must_id(lo, "t").rect.w
+    for i in 0..ids.len() {
+        assert lt_approx(lt_must_id(lo, ids[i]).rect.w, whole * pcts[i] / 100.0, 1.5)
+    }
+}
 
+test "gh17 percentage widths on spanning cells win over pt widths in either row order" {
+    let pct = "<tr><td id=\"a\" colspan=\"2\" style=\"width:20%; border:1px solid black\">A</td><td id=\"b\" colspan=\"2\" style=\"width:20%; border:1px solid black\">B</td><td id=\"c\" colspan=\"2\" style=\"width:20%; border:1px solid black\">C</td><td id=\"d\" colspan=\"2\" style=\"width:20%; border:1px solid black\">D</td><td id=\"e\" style=\"width:20%; border:1px solid black\">E</td></tr>"
+    let pt = "<tr><td id=\"f\" colspan=\"3\" style=\"width:150pt; border:1px solid black\">F</td><td id=\"g\" colspan=\"2\" style=\"width:110pt; border:1px solid black\">G</td><td id=\"h\" colspan=\"2\" style=\"width:115pt; border:1px solid black\">H</td><td id=\"i\" colspan=\"2\" style=\"width:170pt; border:1px solid black\">I</td></tr>"
+    let ids = ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
+    let want = [20.0f64, 20.0, 20.0, 20.0, 20.0, 30.0, 30.0, 20.0, 20.0]
+    lt_assert_col_pcts("${pct}${pt}", ids, want)
+    lt_assert_col_pcts("${pt}${pct}", ids, want)
+}
 
-
-
-
-
-
-
-
-
-
+test "gh17 a spanning percentage only fills what its columns do not have yet" {
+    let two = "<tr><td id=\"a\" colspan=\"2\" style=\"width:40%\">A</td><td id=\"b\">B</td></tr><tr><td id=\"x\" style=\"width:10%\">x</td><td id=\"y\">x</td><td>c</td></tr>"
+    lt_assert_col_pcts(two, ["a", "b", "x", "y"], [40.0, 60.0, 10.0, 30.0])
+    // A column that already asks for more than the span keeps it
+    let three = "<tr><td id=\"a\" colspan=\"3\" style=\"width:60%\">A</td><td id=\"b\">B</td></tr><tr><td id=\"x\" colspan=\"2\" style=\"width:20%\">x</td><td id=\"y\">x</td><td>c</td></tr>"
+    lt_assert_col_pcts(three, ["a", "b", "x", "y"], [60.0, 40.0, 20.0, 40.0])
+}
