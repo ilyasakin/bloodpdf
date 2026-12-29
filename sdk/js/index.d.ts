@@ -109,6 +109,11 @@ export function parseMargin(
 export function resolvePageSize(
   pageSize?: PageSizeOption | null
 ): { width: number; height: number };
+/** Serialize a browser Document or Element without requiring DOM types in Node-only projects. */
+export function serializeRenderedHtml(source: {
+  readonly nodeType: number;
+  querySelectorAll(selector: string): ArrayLike<unknown>;
+}): string;
 
 export class BloodPdfEngine {
   readonly abiVersion: number;
@@ -123,6 +128,8 @@ export class BloodPdfEngine {
   reset(): void;
   render(html: string, options?: RenderOptions): Uint8Array;
   renderDetailed(html: string, options?: RenderOptions): RenderDetailedResult;
+  /** Render a supplied PNG screenshot as one zero-margin page at its native pixel dimensions. */
+  renderScreenshot(png: Uint8Array | ArrayBuffer | ArrayBufferView): Uint8Array;
   renderAsync(html: string, options?: RenderOptions): Promise<Uint8Array>;
   renderDetailedAsync(html: string, options?: RenderOptions): Promise<RenderDetailedResult>;
   dispose(): void;
@@ -151,6 +158,7 @@ declare const _default: {
   parseLengthPt: typeof parseLengthPt;
   parseMargin: typeof parseMargin;
   resolvePageSize: typeof resolvePageSize;
+  serializeRenderedHtml: typeof serializeRenderedHtml;
 };
 
 export default _default;

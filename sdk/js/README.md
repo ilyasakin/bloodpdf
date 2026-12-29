@@ -90,6 +90,32 @@ const url = URL.createObjectURL(new Blob([pdf], { type: 'application/pdf' }));
 document.querySelector('iframe').src = url;
 ```
 
+### Canvas charts and screenshots
+
+When your chart has finished drawing, call `serializeRenderedHtml` in the browser. It copies the document or element, replaces each canvas with a PNG and removes script elements. The original page stays intact. Surrounding HTML text remains selectable in the PDF.
+
+```js
+import { createEngine, serializeRenderedHtml } from 'bloodpdf';
+
+await document.fonts.ready;
+const engine = await createEngine();
+const html = serializeRenderedHtml(document);
+const pdf = engine.render(html, { pageSize: 'A4', margin: '10mm' });
+```
+
+BloodPDF still lays out the HTML using its own CSS engine. Include styles in the markup and register fonts as usual. The helper does not fetch assets, execute scripts or sanitize HTML. Empty dimensions or a canvas blocked by cross-origin restrictions cause an error.
+
+To preserve the entire screen layout, pass a PNG screenshot to `renderScreenshot`. It creates one image-only page with no margins. Each pixel occupies 0.75 PDF points, so a 960 × 600 screenshot produces a 720 × 450 pt page. The minimum page size requires at least 96 pixels on each axis. Text in this mode cannot be selected.
+
+```js
+import { readFileSync, writeFileSync } from 'node:fs';
+import { createEngine } from 'bloodpdf';
+
+const engine = await createEngine();
+const pdf = engine.renderScreenshot(readFileSync('dashboard.png'));
+writeFileSync('dashboard.pdf', pdf);
+```
+
 ## API Reference
 
 - **`createEngine(wasmSourceOrOptions?, options?)`**: Loads `bloodpdf.wasm` (`Uint8Array | ArrayBuffer | WebAssembly.Module | URL | Response | string`), verifies `WebAssembly.Module.imports(mod).length === 0`, supports optional `{ maxMemoryBytes, imageDecoder }`, and returns a `BloodPdfEngine`.
@@ -97,6 +123,8 @@ document.querySelector('iframe').src = url;
 - **`engine.registerImage(name, data)` / `engine.clearImages()`**: Persistently registers & pre-encodes a PNG/JPEG/BMP/GIF image on the engine handle (reference via `<img src="name">` or `<img src="bloodpdf://name">`) for ~0 ms reuse across invoice/report batches.
 - **`engine.clearFonts()` / `engine.reset()` / `engine.dispose()`**: Manage registered resources and release Wasm memory.
 - **`engine.render(html, options?) -> Uint8Array`**: Synchronous deterministic PDF 1.7 rendering (`options.compress = false` disables Flate compression for maximum raw throughput).
+- **`serializeRenderedHtml(documentOrElement) -> string`**: Browser-only helper that serializes an already rendered document or subtree, replaces canvases with PNG images, and omits scripts. It does not fetch assets or evaluate page code.
+- **`engine.renderScreenshot(png) -> Uint8Array`**: Places a caller-supplied PNG on one zero-margin page sized to its native pixels.
 - **`engine.renderDetailed(html, options?) -> { pdf, pageCount, renderMs, bytes, warnings }`**: Synchronous rendering with telemetry and warnings.
 - **`engine.renderAsync(html, options?)` / `engine.renderDetailedAsync(html, options?)`**: Async rendering with optional `imageDecoder` hook (for AVIF / lossy WebP transcoding without bloating Wasm).
 - **`renderPdf(html, options?) -> Promise<Uint8Array>`**: One-shot async helper using a cached default engine.

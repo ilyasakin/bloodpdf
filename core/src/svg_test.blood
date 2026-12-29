@@ -492,6 +492,24 @@ test "svg viewbox intrinsic size and preserveaspectratio modes" {
     }
 }
 
+test "svg uses the CSS oklch parser for paint attributes" {
+    let reg = FontRegistry.new()
+    let markup = """
+    <svg viewBox="0 0 10 10" overflow="visible">
+      <rect width="10" height="10" fill="oklch(58% 0.19 35)" stroke="oklch(50% 0.1 90 / 50%)"/>
+    </svg>
+    """
+    let cmds = render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, mut reg, Color.black())
+    assert cmds.len() == 1
+    match cmds[0] {
+        DrawCommand.DrawPath { path } => {
+            assert path.fill_color == .Some(Color.rgb(210, 63, 24))
+            assert path.stroke_color == .Some(Color.rgba(121, 96, 6, 128))
+        }
+        _ => assert false
+    }
+}
+
 test "svg paint colors stroke styles dasharray opacities and fill rule" {
     let markup = """
     <svg viewBox="0 0 100 100" overflow="visible">

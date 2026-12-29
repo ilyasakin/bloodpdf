@@ -39,6 +39,56 @@ test "css3 colors hex rgb rgba hsl hsla named and gradients" {
     }
 }
 
+test "absolute oklch colors use sRGB bytes, CSS hue units and slash alpha" {
+    assert parse_color("oklch(58% 0.19 35)") == .Some(Color.rgb(210, 63, 24))
+    assert parse_color("OKLCH(.58 47.5% -325deg / 50%)") == .Some(Color.rgba(210, 63, 24, 128))
+    assert parse_color("oklch(0.5 0.1 0.25turn/.25)") == .Some(Color.rgba(121, 96, 6, 64))
+    assert parse_color("oklch(50% 25% 100grad)") == .Some(Color.rgb(121, 96, 6))
+    assert parse_color("oklch(50% 0.1 1.570796327rad)") == .Some(Color.rgb(121, 96, 6))
+    assert parse_color("oklch(50% 0.1 none / none)") == .Some(Color.rgba(144, 73, 97, 0))
+    assert parse_color("oklch(50% none none)") == .Some(Color.rgb(99, 99, 99))
+    assert parse_color("oklch(50% 0 270)") == .Some(Color.rgb(99, 99, 99))
+    assert parse_color("oklch(50% -0.2 90 / 120%)") == .Some(Color.rgb(99, 99, 99))
+    assert parse_color("oklch(none 0.1 45)") == .Some(Color.rgb(0, 0, 0))
+    assert parse_color("oklch(120% 0.1 180 / -1)") == .Some(Color.rgba(255, 255, 255, 0))
+    assert parse_color("oklch(70% 0.4 40)") == .Some(Color.rgb(255, 0, 0))
+
+    let gradient = parse_linear_gradient("linear-gradient(oklch(58% .19 35), white)")
+    assert gradient is .Some(_)
+    if gradient is .Some(g) {
+        assert g.stops[0].color == Color.rgb(210, 63, 24)
+    }
+}
+
+test "oklch rejects malformed channels and legacy color syntax" {
+    assert parse_color("oklch()") is .None
+    assert parse_color("oklch(60% 0.2)") is .None
+    assert parse_color("oklch(60%, 0.2, 45)") is .None
+    assert parse_color("oklch(60% 0.2 45 0.5)") is .None
+    assert parse_color("oklch(60% 0.2 45 /)") is .None
+    assert parse_color("oklch(60% 0.2 45 / .5 / .5)") is .None
+    assert parse_color("oklch(60% 0.2 45%)") is .None
+    assert parse_color("oklch(60% 1px 45)") is .None
+    assert parse_color("oklch(60px 0.2 45)") is .None
+    assert parse_color("oklch(60% NaN 45)") is .None
+    assert parse_color("oklch(60% 0.2 45 / bogus)") is .None
+}
+
+test "oklch works in custom properties and background shorthand" {
+    let tree = parse_html("<div id='card'>12</div>")
+    let sheet = parse_stylesheet("""
+        #card {
+            --accent: oklch(58% 0.19 35);
+            color: var(--accent);
+            background: oklch(50% 0.1 90 / 50%);
+        }
+    """)
+    let styled = compute_styles(tree, sheet, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let card = styled.style_of(css_find_id(tree, "card"))
+    assert card.color == Color.rgb(210, 63, 24)
+    assert card.background_color == Color.rgba(121, 96, 6, 128)
+}
+
 test "css3 units and calc expression evaluator" {
     let px = parse_length_value("16px", 12.0, 12.0, 600.0, 800.0)
     assert px is .Some(_)

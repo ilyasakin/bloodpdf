@@ -79,6 +79,8 @@ writeFileSync('invoice.pdf', pdf);
 console.log(`Rendered ${pageCount} page(s) in ${renderMs.toFixed(2)} ms`);
 ```
 
+The [browser capture examples](sdk/js/README.md#canvas-charts-and-screenshots) show how to keep text selectable around a JavaScript chart or embed a PNG screenshot as a single PDF page. The browser draws the chart before capture. BloodPDF runs no page scripts.
+
 ### Python (PyPI)
 
 ```sh
@@ -171,7 +173,7 @@ export default {
 | Subsystem | Capabilities Implemented (100% Pure Blood, `caps: []`) |
 |---|---|
 | **HTML5 Parser** | Tolerant tokenizer & tree builder, void elements, optional/auto-closing tags, raw-text `<style>`, foreign `<svg>` case preservation (`viewBox`, `strokeWidth`), full named + decimal/hex UTF-8 entities, `<title>` / `<meta>` metadata, `data:` URIs |
-| **CSS3 & Paged Media** | Specificity `(a,b,c)`, combinators (` `, `>`, `+`, `~`), attribute selectors, `:first-child`/`:last-child`/`:nth-child`/`:not`, `::before`/`::after`, CSS custom properties (`--var` / `var()`), `calc()`, `linear-gradient()`, `@media print`, `@font-face`, `@page` / `:first` / `:left` / `:right`, `@top-*` / `@bottom-*` margin boxes with `counter(page)` & `counter(pages)` |
+| **CSS3 & Paged Media** | Specificity `(a,b,c)`, combinators (` `, `>`, `+`, `~`), attribute selectors, `:first-child`/`:last-child`/`:nth-child`/`:not`, `::before`/`::after`, CSS custom properties (`--var` / `var()`), `calc()`, absolute `oklch()` colors (clipped to 8-bit sRGB), `linear-gradient()`, `@media print`, `@font-face`, `@page` / `:first` / `:left` / `:right`, `@top-*` / `@bottom-*` margin boxes with `counter(page)` & `counter(pages)` |
 | **Layout Engine** | Block & Inline formatting contexts, **Flexbox** (`row`/`column`, `wrap`, `justify-content`, `align-items`, `flex-grow`/`shrink`/`basis`, `gap`, `order`), **CSS Grid** (`fr`, `repeat()`, `minmax()`, explicit spans, auto-flow), **Tables** (`table-layout: auto|fixed`, `colspan`/`rowspan`, `border-collapse`, **repeating `<thead>` across page breaks**), `column-count` multicol, `float`, `border-radius`, dashed/dotted/double borders, Gaussian `box-shadow`, isolated `opacity` groups, `overflow: hidden`, `position`, `transform`, native form controls |
 | **Pagination & Navigation** | Smart page fragmentation, `break-before`/`break-after`/`break-inside: avoid`, `orphans`/`widows`, automatic PDF `/Outlines` bookmarks from `<h1>`–`<h6>`, clickable `/Annots` external `/URI` links and internal `#anchor` jumps |
 | **UTF-8 Typography** | Standard 14 PDF fonts **plus** pure-Blood TrueType (`.ttf`) SFNT parser, GSUB ligatures & minimal glyph subsetter emitting `Type0 / CIDFontType2 (Identity-H)` with `/W` widths and lossless `/ToUnicode` CMap — full Latin/Turkish (`ğüşiöçĞÜŞİÖÇ`, `₺`), EUR (`€`), GBP (`£`), JPY (`¥`), symbols (`—`, `•`, `✓`) render and copy-paste cleanly |

@@ -145,7 +145,7 @@ priv fn push_num_8(mut b: std.bytes.Bytes, v: f64) -> () {
     push_num_prec(mut b, v, 100000000.0, 100000000u64, 10000000u64, false)
 }
 
-priv fn push_color_comp(mut b: std.bytes.Bytes, c: u8) -> () {
+priv fn push_rgb_comp(mut b: std.bytes.Bytes, c: u8) -> () {
     if c == 0u8 {
         b.push_byte(48u8)
         return
@@ -154,7 +154,9 @@ priv fn push_color_comp(mut b: std.bytes.Bytes, c: u8) -> () {
         b.push_byte(49u8)
         return
     }
-    let frac = ((c.to_u32() * 1000u32 + 127u32) / 255u32).to_u64()
+    // Some PDF readers truncate DeviceRGB * 255, others round it. Round up
+    // to the next thousandth so both recover c (the excess is < 0.255 byte).
+    let frac = ((c.to_u32() * 1000u32 + 254u32) / 255u32).to_u64()
     let d1 = frac / 100u64
     let d2 = (frac / 10u64) % 10u64
     let d3 = frac % 10u64
@@ -164,11 +166,11 @@ priv fn push_color_comp(mut b: std.bytes.Bytes, c: u8) -> () {
 }
 
 priv fn push_rgb_triplet(mut b: std.bytes.Bytes, c: Color) -> () {
-    push_color_comp(mut b, c.r)
+    push_rgb_comp(mut b, c.r)
     b.push_byte(32u8)
-    push_color_comp(mut b, c.g)
+    push_rgb_comp(mut b, c.g)
     b.push_byte(32u8)
-    push_color_comp(mut b, c.b)
+    push_rgb_comp(mut b, c.b)
 }
 
 priv fn push_u64_padded10(mut b: std.bytes.Bytes, val: u64) -> () {
@@ -857,9 +859,9 @@ priv fn expand_gradient_stops(stops: [GradientStop], repeating: bool) -> Vec<Gra
 priv fn emit_grad_fn2_obj(mut w: PdfWriter, c0: Color, c1: Color, is_alpha: bool) -> u32 {
     let fb = std.bytes.Bytes.new()
     fb.push_str("<< /FunctionType 2 /Domain [0 1] /C0 [")
-    if is_alpha { push_color_comp(mut fb, c0.a) } else { push_rgb_triplet(mut fb, c0) }
+    if is_alpha { push_num(mut fb, c0.a.to_f64() / 255.0) } else { push_rgb_triplet(mut fb, c0) }
     fb.push_str("] /C1 [")
-    if is_alpha { push_color_comp(mut fb, c1.a) } else { push_rgb_triplet(mut fb, c1) }
+    if is_alpha { push_num(mut fb, c1.a.to_f64() / 255.0) } else { push_rgb_triplet(mut fb, c1) }
     fb.push_str("] /N 1 >>")
     pdf_add_object(mut w, std.bytes.Bytes.into_vec(move fb))
 }

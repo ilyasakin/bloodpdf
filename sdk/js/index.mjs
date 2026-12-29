@@ -158,6 +158,115 @@ export function resolvePageSize(pageSize) {
   throw new TypeError('Invalid pageSize option');
 }
 
+const CANVAS_LAYOUT_PROPERTIES = [
+  'display', 'position', 'box-sizing', 'width', 'height', 'min-width', 'min-height',
+  'max-width', 'max-height', 'margin', 'padding', 'vertical-align', 'float',
+  'top', 'right', 'bottom', 'left', 'object-fit', 'object-position', 'flex',
+  'align-self', 'justify-self', 'background-color', 'border', 'border-radius',
+];
+
+function canvasesIn(root) {
+  return root.tagName.toLowerCase() === 'canvas' ? [root] : root.querySelectorAll('canvas');
+}
+
+/**
+ * Serialize a caller-owned rendered document or element to HTML, replacing live
+ * canvases with PNG images and omitting script elements. The source tree is not
+ * modified and no scripts are evaluated.
+ * @param {Document | Element} source
+ * @returns {string}
+ */
+export function serializeRenderedHtml(source) {
+  if (!source || (source.nodeType !== 9 && source.nodeType !== 1)) {
+    throw new TypeError('source must be a Document or Element');
+  }
+  const isDocument = source.nodeType === 9;
+  const root = isDocument ? source.documentElement : source;
+  if (!root?.ownerDocument?.implementation || typeof root.querySelectorAll !== 'function') {
+    throw new TypeError('source must have a document and a root element');
+  }
+  if (root.tagName.toLowerCase() === 'script') return '';
+
+  // Use a detached document so cloning markup cannot start loading its assets.
+  const target = root.ownerDocument.implementation.createHTMLDocument('');
+  let clonedRoot = target.importNode(root, true);
+  const originalCanvases = canvasesIn(root);
+  const clonedCanvases = canvasesIn(clonedRoot);
+  if (originalCanvases.length !== clonedCanvases.length) {
+    throw new TypeError('Unable to clone the source canvas elements');
+  }
+
+  for (let index = 0; index < originalCanvases.length; index++) {
+    const canvas = originalCanvases[index];
+    const clonedCanvas = clonedCanvases[index];
+    if (!(canvas.width > 0) || !(canvas.height > 0)) {
+      throw new TypeError(`Cannot serialize a zero-sized canvas at index ${index}`);
+    }
+
+    let dataUrl;
+    try {
+      dataUrl = canvas.toDataURL('image/png');
+    } catch (cause) {
+      throw new TypeError(`Cannot serialize canvas at index ${index}; it may be tainted or inaccessible`, { cause });
+    }
+    if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/png;base64,')) {
+      throw new TypeError(`Canvas at index ${index} did not produce a PNG data URL`);
+    }
+
+    const image = target.createElement('img');
+    for (const attribute of canvas.attributes) {
+      if (['src', 'srcset', 'sizes'].includes(attribute.name)) continue;
+      image.setAttribute(attribute.name, attribute.value);
+    }
+    image.setAttribute('width', String(canvas.width));
+    image.setAttribute('height', String(canvas.height));
+    image.setAttribute('src', dataUrl);
+
+    const view = canvas.ownerDocument.defaultView;
+    if (view && canvas.isConnected) {
+      const computed = view.getComputedStyle(canvas);
+      for (const property of CANVAS_LAYOUT_PROPERTIES) {
+        const value = computed.getPropertyValue(property);
+        if (value) image.style.setProperty(property, value);
+      }
+    }
+
+    if (clonedCanvas === clonedRoot) {
+      clonedRoot = image;
+    } else if (clonedCanvas.parentNode) {
+      clonedCanvas.parentNode.replaceChild(image, clonedCanvas);
+    } else {
+      throw new TypeError(`Unable to replace canvas at index ${index}`);
+    }
+  }
+
+  for (const script of clonedRoot.querySelectorAll('script')) script.remove();
+  const doctype = isDocument && source.doctype ? '<!DOCTYPE html>' : '';
+  return doctype + clonedRoot.outerHTML;
+}
+
+function readPngDimensions(input) {
+  const bytes = toUint8Array(input);
+  const signature = [137, 80, 78, 71, 13, 10, 26, 10];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes.length < 24 || signature.some((byte, index) => bytes[index] !== byte) ||
+      view.getUint32(8) !== 13 || view.getUint32(12) !== 0x49484452 /* IHDR */) {
+    throw new TypeError('screenshot must be a valid PNG with an IHDR header');
+  }
+  // The core PNG decoder checks the chunks and CRCs but tolerates a missing IEND.
+  if (bytes.length < 45 || view.getUint32(bytes.length - 12) !== 0 ||
+      view.getUint32(bytes.length - 8) !== 0x49454e44 /* IEND */) {
+    throw new TypeError('screenshot PNG is incomplete');
+  }
+  const width = view.getUint32(16);
+  const height = view.getUint32(20);
+  // The paginator falls back to A4 below 72 pt on either axis.
+  if (width < 96 || height < 96) {
+    throw new RangeError('screenshot PNG dimensions must be at least 96 pixels on each axis');
+  }
+  return { bytes, width, height };
+}
+
 /**
  * Normalize binary font/Wasm inputs into a `Uint8Array`.
  * @param {Uint8Array | ArrayBuffer | ArrayBufferView} input
@@ -1171,6 +1280,31 @@ export class BloodPdfEngine {
   }
 
   /**
+   * Place a caller-provided PNG screenshot on one PDF page at its native pixel
+   * dimensions, with zero page margins.
+   * @param {Uint8Array | ArrayBuffer | ArrayBufferView} png
+   * @returns {Uint8Array}
+   */
+  renderScreenshot(png) {
+    const { bytes, width, height } = readPngDimensions(png);
+    const source = `data:image/png;base64,${bytesToBase64(bytes)}`;
+    const html = `<style>html,body{margin:0;padding:0}img{display:block;width:${width}px;height:${height}px}</style>` +
+      `<img src="${source}">`;
+    const result = this.renderDetailed(html, {
+      pageSize: { width: `${width}px`, height: `${height}px` },
+      margin: 0,
+    });
+    // The renderer normally treats a failed image as a recoverable warning.
+    // For screenshot output the image is the entire page.
+    if (result.warnings.length || result.pageCount !== 1) {
+      throw new BloodPdfError('Screenshot PNG could not be rendered as an embedded image', {
+        warnings: result.warnings,
+      });
+    }
+    return result.pdf;
+  }
+
+  /**
    * Async render supporting async `imageDecoder` or browser `createImageBitmap` for AVIF / lossy WebP.
    * @param {string} html
    * @param {Parameters<BloodPdfEngine['renderDetailed']>[1]} [options]
@@ -1346,4 +1480,5 @@ export default {
   parseLengthPt,
   parseMargin,
   resolvePageSize,
+  serializeRenderedHtml,
 };
