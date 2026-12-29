@@ -1,5 +1,18 @@
 namespace bloodpdf
 
+test "DeviceRGB bytes survive both truncation and rounding in PDF readers" {
+    for i in 0u64..256u64 {
+        let buf = std.bytes.Bytes.new()
+        push_rgb_comp(mut buf, i.to_u8())
+        let value = std.num.parse_f64(std.text.from_utf8_lossy(buf.view_of())) catch {
+            std.Malformed { .. } => -1.0
+        }
+        assert value >= 0.0 && value <= 1.0
+        assert (value * 255.0).to_u64() == i
+        assert std.f64.round(value * 255.0).to_u64() == i
+    }
+}
+
 priv fn bytes_contains_ascii(haystack: [u8], needle: str) -> bool {
     let nlen = needle.len()
     if nlen == 0 {
