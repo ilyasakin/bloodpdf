@@ -35,6 +35,7 @@ import {
   renderPdf,
   renderPdfDetailed,
   resolvePageSize,
+  serializeRenderedHtml,
 } from './index.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -299,6 +300,77 @@ function buildSyntheticRgbaPng(width, height) {
   return png;
 }
 
+function makeTestDom() {
+  class Node {
+    constructor(tagName, attributes = {}, children = []) {
+      this.nodeType = 1;
+      this.tagName = tagName.toUpperCase();
+      this.ownerDocument = doc;
+      this._attributes = { ...attributes };
+      this.attributes = Object.entries(this._attributes).map(([name, value]) => ({ name, value }));
+      this.children = [];
+      this.parentNode = null;
+      this.style = { setProperty() {} };
+      this.width = Number(attributes.width ?? 0);
+      this.height = Number(attributes.height ?? 0);
+      for (const child of children) this.appendChild(child);
+    }
+    appendChild(child) {
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+    setAttribute(name, value) {
+      this._attributes[name] = String(value);
+      this.attributes = Object.entries(this._attributes).map(([key, entry]) => ({ name: key, value: entry }));
+    }
+    querySelectorAll(selector) {
+      const tag = selector.toUpperCase();
+      const found = [];
+      const visit = (node) => {
+        for (const child of node.children) {
+          if (child.tagName === tag) found.push(child);
+          visit(child);
+        }
+      };
+      visit(this);
+      return found;
+    }
+    replaceChild(next, previous) {
+      const index = this.children.indexOf(previous);
+      if (index < 0) throw new Error('missing child');
+      next.parentNode = this;
+      previous.parentNode = null;
+      this.children[index] = next;
+      return previous;
+    }
+    remove() {
+      const siblings = this.parentNode.children;
+      siblings.splice(siblings.indexOf(this), 1);
+      this.parentNode = null;
+    }
+    cloneNode(deep) {
+      const clone = new Node(this.tagName, this._attributes);
+      clone.width = this.width;
+      clone.height = this.height;
+      clone.toDataURL = this.toDataURL;
+      if (deep) for (const child of this.children) clone.appendChild(child.cloneNode(true));
+      return clone;
+    }
+    get outerHTML() {
+      const attributes = Object.entries(this._attributes).map(([key, value]) => ` ${key}="${value}"`).join('');
+      const children = this.children.map((child) => child.outerHTML).join('');
+      return `<${this.tagName.toLowerCase()}${attributes}>${children}</${this.tagName.toLowerCase()}>`;
+    }
+  }
+  const doc = {
+    implementation: { createHTMLDocument: () => doc },
+    importNode: (node, deep) => node.cloneNode(deep),
+    createElement: (tag) => new Node(tag),
+  };
+  return { Node, doc };
+}
+
 function loadBundledFont(filename) {
   const p = join(fontsDir, filename);
   assert.ok(existsSync(p), `Missing bundled font: ${p}`);
@@ -390,10 +462,74 @@ async function main() {
     assert.throws(() => resolvePageSize({ width: 100 }), TypeError);
   });
 
+  await test('Browser helper: serializes a clone, snapshots canvases, and omits scripts', async () => {
+    const { Node, doc } = makeTestDom();
+    const canvas = new Node('canvas', { width: '8', height: '4', class: 'chart' });
+    const png = Buffer.from(buildSyntheticRgbaPng(8, 4)).toString('base64');
+    canvas.toDataURL = () => 'data:image/png;base64,' + png;
+    const script = new Node('script');
+    const root = new Node('section', { id: 'report' }, [canvas, script]);
+
+    const html = serializeRenderedHtml(root);
+    assert.match(html, /<img[^>]*class="chart"/);
+    assert.ok(html.includes('src="data:image/png;base64,' + png + '"'));
+    assert.match(html, /<img[^>]*width="8"/);
+    assert.match(html, /<img[^>]*height="4"/);
+    assert.doesNotMatch(html, /<script/i);
+    assert.match(root.outerHTML, /<canvas/);
+    assert.match(root.outerHTML, /<script/);
+    assert.equal(serializeRenderedHtml(script), '');
+    assert.match(serializeRenderedHtml(canvas), /^<img/);
+    const document = { ...doc, nodeType: 9, doctype: {}, documentElement: root };
+    assert.equal(serializeRenderedHtml(document), '<!DOCTYPE html>' + html);
+    const engine = await createEngine();
+    try {
+      const result = engine.renderDetailed(html);
+      assert.deepEqual(result.warnings, []);
+      assert.match(latin1.decode(result.pdf), /\/Width 8 \/Height 4/);
+    } finally {
+      engine.dispose();
+    }
+
+    const zeroCanvas = new Node('canvas', { width: '0', height: '4' });
+    assert.throws(() => serializeRenderedHtml(zeroCanvas), /zero-sized canvas/);
+
+    const taintedCanvas = new Node('canvas', { width: '4', height: '4' });
+    taintedCanvas.toDataURL = () => { throw new Error('SecurityError'); };
+    assert.throws(() => serializeRenderedHtml(taintedCanvas), /tainted or inaccessible/);
+    assert.throws(() => serializeRenderedHtml({}), TypeError);
+  });
+
   // --------------------------------------------------------------------------
   // 2. Wasm loading modes & zero-import security gate
   // --------------------------------------------------------------------------
   const rawWasmBytes = readFileSync(distWasmPath);
+
+  await test('Screenshot helper: embeds a PNG at native pixel dimensions with no margins', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const png = buildSyntheticRgbaPng(800, 400);
+      const pdf = engine.renderScreenshot(png);
+      const { text } = assertValidPdf(pdf, 'renderScreenshot');
+      assert.deepEqual(extractMediaBoxes(pdf), [[0, 0, 600, 300]]);
+      assert.match(text, /\/Subtype \/Image/);
+      assert.match(text, /\/Width 800 \/Height 400/);
+      assert.match(extractPageContentStreams(pdf)[0], /600 0 0 300 0 0 cm\s+\/Im\d+ Do/);
+      assert.throws(() => engine.renderScreenshot(new Uint8Array([1, 2, 3])), /valid PNG/);
+      assert.throws(() => engine.renderScreenshot(png.subarray(0, 24)), /incomplete/);
+      assert.throws(() => engine.renderScreenshot(png.subarray(0, -12)), /incomplete/);
+      const undecodablePng = png.slice();
+      const idatOffset = Buffer.from(undecodablePng).indexOf('IDAT');
+      assert.ok(idatOffset >= 0, 'synthetic PNG must contain IDAT');
+      undecodablePng[idatOffset + 4] ^= 0xff;
+      assert.throws(() => engine.renderScreenshot(undecodablePng), /Screenshot PNG could not be rendered|PNG/i);
+      assert.throws(() => engine.renderScreenshot(buildSyntheticRgbaPng(95, 100)), /at least 96/);
+      const smallest = engine.renderScreenshot(buildSyntheticRgbaPng(96, 96));
+      assert.deepEqual(extractMediaBoxes(smallest), [[0, 0, 72, 72]]);
+    } finally {
+      engine.dispose();
+    }
+  });
 
   await test('Wasm load mode: default auto-load & zero-import security invariants', async () => {
     const engine = await createEngine();
