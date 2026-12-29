@@ -510,19 +510,25 @@ priv fn img_pow_01(x: f64, exp: f64) -> f64 {
     std.f64.clamp(er, 0.0, 1.0)
 }
 
+// Shared by PNG gamma correction and CSS color conversion. The PDF color
+// model stores 8-bit sRGB, so clip out-of-gamut channels before encoding.
+priv fn linear_to_srgb_u8(lin: f64) -> u8 {
+    if lin <= 0.0 { return 0 }
+    if lin >= 1.0 { return 255 }
+    let srgb = if lin <= 0.0031308 {
+        12.92 * lin
+    } else {
+        1.055 * img_pow_01(lin, 1.0 / 2.4) - 0.055
+    }
+    std.f64.round(srgb * 255.0).to_u8()
+}
+
 priv fn img_build_gama_to_srgb_lut(gama_val: u32) -> Vec<u8> {
     let lut = Vec.filled<u8>(256, 0)
     let inv_gamma = 100000.0 / gama_val.to_f64()
     for i in 0u64..256u64 {
         let x = i.to_f64() / 255.0
-        let lin = img_pow_01(x, inv_gamma)
-        let srgb = if lin <= 0.0031308 {
-            12.92 * lin
-        } else {
-            1.055 * img_pow_01(lin, 1.0 / 2.4) - 0.055
-        }
-        let q = std.f64.round(std.f64.clamp(srgb, 0.0, 1.0) * 255.0).to_i32()
-        lut[i] = if q < 0 { 0u8 } else if q > 255 { 255u8 } else { q.to_u8() }
+        lut[i] = linear_to_srgb_u8(img_pow_01(x, inv_gamma))
     }
     lut
 }

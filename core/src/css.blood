@@ -368,6 +368,60 @@ priv fn css_parse_func_color_args(inner: str) -> Vec<str> {
     parts
 }
 
+// CSS Color 4 absolute oklch(). Outside interpolation, missing channels
+// resolve to zero. A chroma of 100% represents 0.4, not the maximum chroma.
+priv fn css_oklch_channel(token: str, scale: f64) -> Option<f64> {
+    if token == "none" { return .Some(0.0) }
+    if token.ends_with("%") {
+        let .Some(pct) = css_parse_f64(css_slice(token, 0, token.len() - 1)) else { return .None }
+        return .Some(pct / 100.0 * scale)
+    }
+    css_parse_f64(token)
+}
+
+priv fn css_parse_oklch(inner: str) -> Option<Color> {
+    let parts = css_split_top_level(inner, '/')
+    if parts.is_empty() || parts.len() > 2 || inner.contains(",") { return .None }
+    let args = css_split_ws_tokens(parts[0])
+    if args.len() != 3 { return .None }
+    let .Some(lightness) = css_oklch_channel(args[0], 1.0) else { return .None }
+    let .Some(chroma) = css_oklch_channel(args[1], 0.4) else { return .None }
+    let hue = if args[2] == "none" {
+        0.0
+    } else {
+        let .Some(deg) = css_parse_angle_deg(args[2]) else { return .None }
+        if std.f64.is_infinite(deg) { return .None }
+        deg
+    }
+    let alpha: u8 = if parts.len() == 1 {
+        255
+    } else if parts[1] == "none" {
+        0
+    } else {
+        let .Some(av) = css_parse_alpha(parts[1]) else { return .None }
+        av
+    }
+    if lightness <= 0.0 { return .Some(Color.rgba(0, 0, 0, alpha)) }
+    if lightness >= 1.0 { return .Some(Color.rgba(255, 255, 255, alpha)) }
+
+    // Polar OKLCH -> OKLab -> linear sRGB (https://bottosson.github.io/posts/oklab/).
+    let c = if chroma < 0.0 { 0.0 } else { chroma }
+    let (sn, cs) = std.f64.sin_cos(std.f64.rem_euclid(hue, 360.0) * 0.017453292519943295)
+    let a = c * cs
+    let b = c * sn
+    let l_root = lightness + 0.3963377774 * a + 0.2158037573 * b
+    let m_root = lightness - 0.1055613458 * a - 0.0638541728 * b
+    let s_root = lightness - 0.0894841775 * a - 1.2914855480 * b
+    let l = l_root * l_root * l_root
+    let m = m_root * m_root * m_root
+    let s = s_root * s_root * s_root
+    let red = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+    let green = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+    let blue = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    if std.f64.is_nan(red) || std.f64.is_nan(green) || std.f64.is_nan(blue) { return .None }
+    .Some(Color.rgba(linear_to_srgb_u8(red), linear_to_srgb_u8(green), linear_to_srgb_u8(blue), alpha))
+}
+
 pub fn parse_color(raw: str) -> Option<Color> {
     let t = std.text.ascii_lower_str(raw.trim())
     if t.is_empty() {
@@ -457,6 +511,10 @@ pub fn parse_color(raw: str) -> Option<Color> {
         let g = css_clamp_u8(css_hue_to_rgb(p, q, h) * 255.0)
         let b = css_clamp_u8(css_hue_to_rgb(p, q, h - 1.0 / 3.0) * 255.0)
         return .Some(Color.rgba(r, g, b, a))
+    }
+
+    if t.starts_with("oklch(") && t.ends_with(")") {
+        return css_parse_oklch(css_slice(t, 6, t.len() - 1))
     }
 
     css_named_color(t)
