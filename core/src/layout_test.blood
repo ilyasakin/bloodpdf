@@ -7347,3 +7347,23 @@ test "td max-width clamps column min-content width like Chrome and td flex keeps
     // Flex <td> keeps its 1-line content height instead of stretching to the 3-line sibling height
     assert fcell.h + 15.0 < tcell.h
 }
+
+// Auto table layout uses every row: a wide cell in row 180 of 200 widens its column.
+priv fn lt_long_table_html(long_at: u64) -> str {
+    let s = "<html><head><style>body { margin: 0 } td { padding: 0 }</style></head><body><div><table style=\"border-spacing:0\"><tbody>"
+    for i in 0..200u64 {
+        let first = if i == long_at { "a considerably longer first cell" } else { "x" }
+        let id_attr = if i == 0u64 { " id=\"c2\"" } else { "" }
+        s.push("<tr><td>$first</td><td$id_attr>y</td></tr>")
+    }
+    s.push("</tbody></table></div></body></html>")
+    s
+}
+
+test "table columns are sized from all rows not the first 128" {
+    let lo_early = lt_run_layout(lt_long_table_html(0u64), 500.0, 800.0)
+    let lo_late = lt_run_layout(lt_long_table_html(180u64), 500.0, 800.0)
+    let x_early = lt_must_id(lo_early, "c2").rect.x
+    assert x_early > 50.0
+    assert lt_approx(lt_must_id(lo_late, "c2").rect.x, x_early, 0.01)
+}

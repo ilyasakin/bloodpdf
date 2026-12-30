@@ -292,6 +292,8 @@ priv struct LayoutState {
     lazy_tables_enabled: bool
     allow_lazy_table_here: bool
     lazy_sections: Vec<LazyTableSection>
+    // Widths measured over the rows of a streamed <tbody> after its first batch (TableColHint).
+    streamed_col_hints: Vec<TableColHint> = []
     sid_font_cache: Vec<SidFontMetrics>
     edge_mru_a: BoxEdges
     edge_mru_a_id: u32
@@ -20612,6 +20614,108 @@ priv fn parse_attr_pct_opt(dom: DomTree, node_id: u32, name: str) -> Option<f64>
     if v > 0.0 { .Some(v) } else { .None }
 }
 
+// Adds the widths the measuring pass found for the later rows of streamed <tbody> `sec_nid`.
+priv fn merge_streamed_col_hint(
+    hints: [TableColHint],
+    sec_nid: u32,
+    mut col_pct: Vec<Option<f64>>,
+    mut col_fixed: Vec<Option<f64>>,
+    mut col_min: Vec<f64>,
+    mut col_max: Vec<f64>,
+    mut col_pct_bp: Vec<f64>,
+) -> () {
+    for hi in 0..hints.len() {
+        if hints[hi].tbody_node != sec_nid {
+            continue
+        }
+        let n = std.num.min(col_min.len(), hints[hi].col_min.len())
+        for c in 0..n {
+            col_min[c] = std.f64.max(col_min[c], hints[hi].col_min[c])
+            col_max[c] = std.f64.max(col_max[c], hints[hi].col_max[c])
+            if hints[hi].col_pct[c] > 0.0 {
+                if col_pct[c] is .None {
+                    col_pct[c] = .Some(hints[hi].col_pct[c])
+                }
+                col_pct_bp[c] = std.f64.max(col_pct_bp[c], hints[hi].col_pct_bp[c])
+            } else if hints[hi].col_fixed[c] > 0.0 {
+                let prev_f = col_fixed[c] ?? 0.0
+                col_fixed[c] = .Some(std.f64.max(prev_f, hints[hi].col_fixed[c]))
+            }
+        }
+    }
+}
+
+// Measuring pass (TableColHint): adds the column widths asked for by the rows of streamed
+// section `sec_idx` that are loaded in `lazy` to `hint`, with the same rules as the layout's
+// measure_section_cols, without laying the rows out. Not inlined: its LayoutState would sit in
+// the frames of the streaming renderer's batch steps, under every render (the Wasm stack is
+// 256 KiB).
+@inline(never)
+pub fn lazy_table_measure_rows(
+    mut lazy: LazyTableContext,
+    sec_idx: u64,
+    mut hint: TableColHint,
+    mut style_pool: StylePool,
+    mut edge_pool: EdgePool,
+    mut run_pool: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+    mut images: Vec<DecodedImage>,
+    mut fonts: FontRegistry,
+) -> () {
+    if sec_idx >= lazy.sections.len() || lazy.sections[sec_idx].rows.is_empty() {
+        return
+    }
+    let num_cols = lazy.sections[sec_idx].col_w.len()
+    while hint.col_min.len() < num_cols {
+        hint.col_min.push(0.0)
+        hint.col_max.push(0.0)
+        hint.col_fixed.push(0.0)
+        hint.col_pct.push(0.0)
+        hint.col_pct_bp.push(0.0)
+    }
+    let col_pct: Vec<Option<f64>> = Vec.filled<Option<f64>>(num_cols, .None)
+    let col_fixed: Vec<Option<f64>> = Vec.filled<Option<f64>>(num_cols, .None)
+    let col_min: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
+    let col_max: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
+    let col_pct_bp: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
+    let is_collapse = lazy.sections[sec_idx].is_collapse
+    let avail_cols_w = lazy.sections[sec_idx].table_w
+    let spacing_h = lazy.sections[sec_idx].spacing_h
+    let tbl_bl_w = border_side_w(lazy.sections[sec_idx].tbl_bl)
+    let tbl_br_w = border_side_w(lazy.sections[sec_idx].tbl_br)
+    let secs: Vec<TableSectionInfo> = [TableSectionInfo {
+        kind: BoxKind.TableBodyGroup
+        node_id: .Some(hint.tbody_node)
+        style_id: 0u32
+        rows: std.mem.take(mut lazy.sections[sec_idx].rows)
+    }]
+    let state = lazy_ctx_into_layout_state(
+        mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, 1u32,
+    )
+    let no_anon: Vec<u32> = []
+    measure_section_cols(
+        state, fonts, secs.view_of(), no_anon.view_of(), avail_cols_w, spacing_h, is_collapse, false,
+        tbl_bl_w, tbl_br_w, .None, 1u32,
+        mut col_pct, mut col_fixed, mut col_min, mut col_max, mut col_pct_bp,
+    )
+    layout_state_back_to_lazy_ctx(
+        move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
+    )
+    lazy.sections[sec_idx].rows = std.mem.take(mut secs[0].rows)
+    for c in 0..num_cols {
+        hint.col_min[c] = std.f64.max(hint.col_min[c], col_min[c])
+        hint.col_max[c] = std.f64.max(hint.col_max[c], col_max[c])
+        if col_pct[c] is .Some(p) {
+            if hint.col_pct[c] <= 0.0 {
+                hint.col_pct[c] = p
+            }
+            hint.col_pct_bp[c] = std.f64.max(hint.col_pct_bp[c], col_pct_bp[c])
+        } else if col_fixed[c] is .Some(f) {
+            hint.col_fixed[c] = std.f64.max(hint.col_fixed[c], f)
+        }
+    }
+}
+
 priv fn measure_section_cols(
     state: LayoutState,
     fonts: FontRegistry,
@@ -20644,8 +20748,9 @@ priv fn measure_section_cols(
             break
         }
         // TBL-05: In table-layout: fixed, only inspect the first row of the first non-empty section!
-        // In auto layout, cap column width sampling at first 128 rows so 128-row streaming matches full-DOM 1:1.
-        let sample_end = if is_fixed_layout { 1u64 } else if n_rows > 128u64 { 128u64 } else { n_rows }
+        // In auto layout every row counts, as in Chrome. The rows of a streamed <tbody> that are
+        // parsed after it is laid out come from the measuring pass (state.streamed_col_hints).
+        let sample_end = if is_fixed_layout { 1u64 } else { n_rows }
         if is_fixed_layout {
             fixed_scanned = true
         }
@@ -20787,6 +20892,14 @@ priv fn measure_section_cols(
                     col_min[c] = std.f64.max(col_min[c], cell_min)
                     col_max[c] = std.f64.max(col_max[c], cell_max)
                 }
+            }
+        }
+        if !is_fixed_layout {
+            if sections[si].node_id is .Some(sec_nid) {
+                merge_streamed_col_hint(
+                    state.streamed_col_hints.view_of(), sec_nid,
+                    mut col_pct, mut col_fixed, mut col_min, mut col_max, mut col_pct_bp,
+                )
             }
         }
         sec_global_r = sec_global_r + n_rows
@@ -24167,6 +24280,7 @@ priv fn layout_document_impl(
     move target_pages: Map<str, u32> = Map.new(),
     always_return_lazy_ctx: bool = false,
     record_toc_nodes: bool = false,
+    col_hints: [TableColHint] = [],
 ) -> LayoutOutput {
     let base_scale = normalize_print_scale(user_scale)
     let body_id = dom_find_body(dom)
@@ -24212,6 +24326,9 @@ priv fn layout_document_impl(
     state.record_toc_nodes = record_toc_nodes
     state.footnote_w_inset = footnote_w_inset
     state.target_pages = move target_pages
+    for h in col_hints {
+        state.streamed_col_hints.push(h.clone())
+    }
 
     let root_box = layout_block_box_inner(
         mut state,
@@ -24242,6 +24359,7 @@ priv fn layout_document_impl(
             next.runs.retain_all_text = state.runs.retain_all_text
             next.named_page_dims = move state.named_page_dims
             next.lazy_tables_enabled = enable_lazy_tables
+            next.streamed_col_hints = move state.streamed_col_hints
             next.images = move state.images
             next.image_cache = move state.image_cache
             next.warnings = move state.warnings
@@ -24738,6 +24856,7 @@ pub fn layout_document_with_pages_streaming_and_cache(
         move target_pages,
         false,
         record_toc_nodes,
+        options.table_col_hints.view_of(),
     )
 }
 

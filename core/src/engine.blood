@@ -65,6 +65,34 @@ priv fn parse_and_resolve_sheets(
     (move sheet, viewport_w, viewport_h, content_w, content_h)
 }
 
+// Moves the option fonts into `fonts` and returns a warning for each that failed. `options.fonts`
+// is left empty, so a caller that renders twice (a measuring pass, then the render) registers
+// them once and copies no font data when it clones the options.
+pub fn register_option_fonts_once(mut options: RenderOptions, mut fonts: FontRegistry) -> Vec<str> {
+    let warnings: Vec<str> = []
+    let opt_fonts = std.mem.take(mut options.fonts)
+    for fi in move opt_fonts {
+        let fam = fi.family.clone()
+        let res = try {
+            let _ = fonts.register_ttf_owned(move fi)?
+            ""
+        } catch {
+            PdfError { message } => message
+        }
+        if !res.is_empty() {
+            warnings.push("font '$fam': $res")
+        }
+    }
+    warnings
+}
+
+// A caller that brings its own registry ignores the option fonts: drop them before cloning the
+// options for a second pass.
+priv fn take_ignored_option_fonts(mut options: RenderOptions) -> Vec<str> {
+    options.fonts = []
+    []
+}
+
 priv fn register_doc_fonts(
     mut options: RenderOptions,
     mut sheet: Stylesheet,
@@ -73,18 +101,9 @@ priv fn register_doc_fonts(
     mut warnings: Vec<str>,
 ) -> () {
     if register_option_fonts {
-        let opt_fonts = std.mem.take(mut options.fonts)
-        for fi in move opt_fonts {
-            let fam = fi.family.clone()
-            let res = try {
-                let _ = fonts.register_ttf_owned(move fi)?
-                ""
-            } catch {
-                PdfError { message } => message
-            }
-            if !res.is_empty() {
-                warnings.push("font '$fam': $res")
-            }
+        let font_warnings = register_option_fonts_once(mut options, mut fonts)
+        for w in move font_warnings {
+            warnings.push(move w)
         }
     } else {
         options.fonts = []
@@ -487,6 +506,10 @@ pub struct StreamingRenderer {
     priv fallback_page_count: u32
     priv finish_stage: u8
     priv templates: PageTemplates
+    // Measuring pass (TableColHint): the rows of a streamed <tbody> after its first batch are
+    // measured, not laid out, and the output is thrown away.
+    priv measure_only: bool = false
+    priv col_hint: Option<TableColHint> = .None
 }
 
 priv fn streaming_renderer_new_impl(move options: RenderOptions, register_option_fonts: bool) -> StreamingRenderer {
@@ -538,6 +561,12 @@ priv fn sr_process_batch(
     let more_rows = if is_table_rows { r.parser.rows_after_batch() } else { 1u32 }
     let more_rows_parent = if more_rows > 0u32 { container_id } else { DOM_NONE }
     if !r.active {
+        if r.measure_only && !is_table_rows {
+            // The measuring pass is for the rows of a streamed <tbody>: a document whose blocks
+            // stream has none (its tables are laid out whole), so the pass ends without a render.
+            r.parser.disable_streaming()
+            return
+        }
         let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(r.parser.styles(), r.options)
         let dom = r.parser.preview_dom()
         register_doc_fonts(mut r.options, mut sheet, mut fonts, r.register_option_fonts, mut r.warnings)
@@ -672,6 +701,16 @@ priv fn sr_process_batch(
                     css.after_styles = move af_back
                     css.rewind(mark.nodes_len)
                 }
+                if r.measure_only {
+                    r.col_hint = .Some(TableColHint {
+                        tbody_node: container_id
+                        col_min: []
+                        col_max: []
+                        col_fixed: []
+                        col_pct: []
+                        col_pct_bp: []
+                    })
+                }
                 r.css = .Some(move css)
                 r.sess = .Some(move sess)
                 r.images = move imgs
@@ -721,9 +760,13 @@ priv fn sr_process_batch(
                     false,
                 )
                 sess.collect_anchor_texts(batch_node_start)
-                swap_streamed_images(mut sess, mut ext_images)
-                sess.stream_loaded_rows(mut fonts, mut r.images)
-                swap_streamed_images(mut sess, mut ext_images)
+                if r.measure_only {
+                    sr_measure_loaded_rows(mut r, mut sess, mut fonts)
+                } else {
+                    swap_streamed_images(mut sess, mut ext_images)
+                    sess.stream_loaded_rows(mut fonts, mut r.images)
+                    swap_streamed_images(mut sess, mut ext_images)
+                }
             }
             sess.drain_layout_warnings(mut r.warnings)
             if sess.take_lazy_dom_and_styles() is .Some((dom_back, ns_back, bs_back, af_back)) {
@@ -738,6 +781,14 @@ priv fn sr_process_batch(
         r.css = .Some(move css)
     }
     r.last_mark = mark
+}
+
+@inline(never)
+priv fn sr_measure_loaded_rows(mut r: StreamingRenderer, mut sess: StreamingPaginatorSession, mut fonts: FontRegistry) -> () {
+    if std.mem.take(mut r.col_hint) is .Some(h) {
+        sess.measure_loaded_rows(mut h, mut fonts, mut r.images)
+        r.col_hint = .Some(move h)
+    }
 }
 
 pub fn StreamingRenderer.push_html_chunk_with_registries(
@@ -796,6 +847,29 @@ pub fn StreamingRenderer.push_html_chunk(mut r: StreamingRenderer, chunk: [u8]) 
     r.fonts = move fonts
 }
 
+// The end of a measuring pass: measures the last rows of the streamed <tbody>. Not inlined, so
+// its locals stay out of finish_step_with_registries' frame, which is on the stack under every
+// render (the Wasm stack is 256 KiB).
+@inline(never)
+priv fn sr_measure_eof(mut r: StreamingRenderer, move dom: DomTree, min_nid: u32, mut fonts: FontRegistry) -> () {
+    let row_off = r.parser.streamed_row_offset()
+    if std.mem.take(mut r.css) is .Some(css) {
+        if std.mem.take(mut r.sess) is .Some(sess) {
+            sess.style_trailing(mut css, dom, min_nid, r.tbody_id, row_off)
+            let ns = std.mem.take(mut css.node_style)
+            let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
+            let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
+            let prev_b = std.mem.take(mut r.prev_row_bot)
+            let empty_next: Vec<BorderSide> = []
+            let _ = sess.load_batch(move dom, move ns, move bs, move af, r.tbody_id, move prev_b, move empty_next, true)
+            sr_measure_loaded_rows(mut r, mut sess, mut fonts)
+            sess.clear_output()
+            r.sess = .Some(move sess)
+        }
+        r.css = .Some(move css)
+    }
+}
+
 // Advances finalization in bounded <= 64 KiB output chunks. Returns `true` while more steps remain.
 pub fn StreamingRenderer.finish_step_with_registries(
     mut r: StreamingRenderer,
@@ -817,6 +891,12 @@ pub fn StreamingRenderer.finish_step_with_registries(
                 }
             }
         }
+        if !r.active && r.measure_only {
+            // No table streamed: a measuring pass has nothing to measure, and the document is
+            // rendered by the pass after it.
+            r.finish_stage = 3u8
+            return false
+        }
         if !r.active {
             let dom = r.parser.finish_dom()
             let opts = std.mem.replace(mut r.options, RenderOptions.default())
@@ -830,6 +910,12 @@ pub fn StreamingRenderer.finish_step_with_registries(
 
         let dom = r.parser.finish_dom()
         let min_nid = r.last_mark.nodes_len.to_u32()
+        if r.measure_only {
+            // Measure the last rows of the streamed <tbody>: the measuring pass ends here.
+            sr_measure_eof(mut r, move dom, min_nid, mut fonts)
+            r.finish_stage = 3u8
+            return false
+        }
         if std.mem.take(mut r.css) is .Some(css) {
             if std.mem.take(mut r.sess) is .Some(sess) {
                 if r.block_mode {
@@ -970,6 +1056,39 @@ pub fn StreamingRenderer.clear_output(mut r: StreamingRenderer) -> () {
     }
 }
 
+// A measuring pass (TableColHint) over a document that is fed again afterwards: the rows of a
+// streamed <tbody> after its first batch are styled and measured, not laid out, and nothing is
+// rendered (output is thrown away; a document without a streamed table is not rendered at all).
+// Register the option fonts first (register_option_fonts_once): this pass uses the registry as
+// given.
+pub fn StreamingRenderer.new_measuring(move options: RenderOptions) -> StreamingRenderer {
+    let r = streaming_renderer_new_impl(move options, false)
+    r.measure_only = true
+    r
+}
+
+// What a measuring pass found: the column widths of its streamed <tbody>, if one streamed.
+pub fn StreamingRenderer.take_table_col_hints(mut r: StreamingRenderer) -> Vec<TableColHint> {
+    if !r.active {
+        return []
+    }
+    if std.mem.take(mut r.col_hint) is .Some(h) { [h] } else { [] }
+}
+
+// The render after a measuring pass: `options` without fonts (they are in the registry, which
+// the caller resets with FontRegistry.reset_render_state), the pass's hints, and the warnings
+// of option fonts that failed to register.
+pub fn StreamingRenderer.new_measured(
+    move options: RenderOptions,
+    move hints: Vec<TableColHint>,
+    move font_warnings: Vec<str>,
+) -> StreamingRenderer {
+    options.table_col_hints = move hints
+    let r = streaming_renderer_new_impl(move options, false)
+    r.warnings = move font_warnings
+    r
+}
+
 pub fn StreamingRenderer.page_count(r: StreamingRenderer) -> u32 {
     if r.active {
         if r.sess is .Some(sess) { sess.page_count() } else { 0u32 }
@@ -982,6 +1101,87 @@ pub fn StreamingRenderer.warnings(r: StreamingRenderer) -> [str] {
     r.warnings.view_of()
 }
 
+// Counts </tr> end tags in HTML given in pieces. The parser streams a <tbody> only after
+// STREAM_BATCH_ROWS of them, so with fewer no table streams and a measuring pass would find
+// nothing: the document is parsed once.
+@derive(Copy)
+pub struct RowEndTagCounter {
+    priv count: u64 = 0
+    priv state: u8 = 0u8
+}
+
+pub fn RowEndTagCounter.new() -> RowEndTagCounter {
+    RowEndTagCounter {}
+}
+
+pub fn RowEndTagCounter.feed(mut c: RowEndTagCounter, bytes: [u8]) {
+    let state = c.state
+    let count = c.count
+    for i in 0..bytes.len() {
+        let b = ascii_lower_byte(bytes[i])
+        state = match state {
+            0u8 => if b == '<' { 1u8 } else { 0u8 }
+            1u8 => if b == '/' { 2u8 } else if b == '<' { 1u8 } else { 0u8 }
+            2u8 => if b == 't' { 3u8 } else if b == '<' { 1u8 } else { 0u8 }
+            3u8 => if b == 'r' { 4u8 } else if b == '<' { 1u8 } else { 0u8 }
+            _ => {
+                // "</tr" ends the tag name here unless a letter or digit follows ("</track>").
+                if !std.text.is_ascii_alnum(b) { count += 1 }
+                if b == '<' { 1u8 } else { 0u8 }
+            }
+        }
+    }
+    c.state = state
+    c.count = count
+}
+
+// Whether a <tbody> in the HTML counted so far could stream.
+pub fn RowEndTagCounter.may_stream(c: RowEndTagCounter) -> bool {
+    c.count >= STREAM_BATCH_ROWS.to_u64()
+}
+
+priv fn html_may_stream_table(html: str) -> bool {
+    let c = RowEndTagCounter.new()
+    c.feed(html)
+    c.may_stream()
+}
+
+// The measuring pass of render_html_impl over `html` (fed in 64 KiB pieces, as the CLI and the
+// Wasm engine feed it): puts the column widths of its streamed tables in `options` and moves
+// the option fonts into `fonts` (so the render copies no font data); returns the warnings of
+// option fonts that failed to register. Not inlined: render_html_impl's frame stays on the
+// stack under the whole render (the Wasm stack is 256 KiB).
+@inline(never)
+priv fn sr_measure_html_col_hints(
+    html: str,
+    mut options: RenderOptions,
+    register_option_fonts: bool,
+    mut fonts: FontRegistry,
+    mut ext_images: ImageCache,
+) -> Vec<str> {
+    let font_warnings = if register_option_fonts { register_option_fonts_once(mut options, mut fonts) } else { take_ignored_option_fonts(mut options) }
+    let m = StreamingRenderer.new_measuring(options.clone())
+    let n = html.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = std.num.min(n, pos + 65536u64)
+        while end < n && (html.byte(end) & 0xC0u8) == 0x80u8 {
+            end = end + 1u64
+        }
+        let sub: view str = html[pos..end]
+        let chunk = std.bytes.of_str(sub)
+        m.push_html_chunk_with_registries(chunk.view_of(), mut fonts, mut ext_images)
+        m.clear_output()
+        pos = end
+    }
+    while m.finish_step_with_registries(mut fonts, mut ext_images) {
+        m.clear_output()
+    }
+    fonts.reset_render_state()
+    options.table_col_hints = m.take_table_col_hints()
+    font_warnings
+}
+
 priv fn render_html_impl(
     move html: str,
     move options: RenderOptions,
@@ -991,7 +1191,23 @@ priv fn render_html_impl(
 ) -> RenderResult {
     // Unified streaming pipeline: guarantees 100% bit-for-bit CLI === Wasm SHA-256
     // on ALL documents (51p, 101p, 1,001p, and all small docs) with ZERO raw-text fallbacks!
-    let r = streaming_renderer_new_impl(move options, register_option_fonts)
+    //
+    // A <tbody> long enough to stream is laid out as soon as its first rows are parsed, but the
+    // automatic table layout sizes columns from every row. So when a table may stream, a
+    // measuring pass first styles the later rows and measures their cells (no layout, no
+    // output), and the render gets those widths (RenderOptions.table_col_hints). The option
+    // fonts are registered once for both passes, so no font data is copied.
+    let measured = options.table_col_hints.is_empty() && html_may_stream_table(html)
+    let font_warnings: Vec<str> = if measured {
+        sr_measure_html_col_hints(html, mut options, register_option_fonts, mut fonts, mut ext_images)
+    } else {
+        []
+    }
+    // One renderer value in this frame, which stays on the stack under the whole render.
+    let r = streaming_renderer_new_impl(move options, register_option_fonts && !measured)
+    if measured {
+        r.warnings = move font_warnings
+    }
     r.push_html_owned_with_registries(move html, mut fonts, mut ext_images)
     // The whole PDF accumulates in the writer's own buffer and is moved out once at the end
     // (taking chunks into a second growing buffer would hold the output twice).

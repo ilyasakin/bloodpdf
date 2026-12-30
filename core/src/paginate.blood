@@ -14412,6 +14412,22 @@ pub fn StreamingPaginatorSession.tag_batch(
     }
 }
 
+// Measuring pass (TableColHint): adds the column widths the loaded rows ask for to `hint`.
+pub fn StreamingPaginatorSession.measure_loaded_rows(
+    mut sess: StreamingPaginatorSession,
+    mut hint: TableColHint,
+    mut fonts: FontRegistry,
+    mut images: Vec<DecodedImage>,
+) -> () {
+    if std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
+        lazy_table_measure_rows(
+            mut lazy, sess.sec_idx, mut hint, mut sess.p.style_pool, mut sess.p.edge_pool,
+            mut sess.p.run_pool, mut sess.p.extras, mut images, mut fonts,
+        )
+        sess.p.lazy_ctx = .Some(move lazy)
+    }
+}
+
 pub fn StreamingPaginatorSession.load_batch(
     mut sess: StreamingPaginatorSession,
     move dom: DomTree,

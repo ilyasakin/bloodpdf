@@ -3154,3 +3154,126 @@ test "gh271 engine falls back to Standard 14 for WinAnsi chars missing from embe
     assert res.warnings.len() == 1u64
     assert res.warnings[0] == "no glyph for U+2212"
 }
+
+// Rows of a long table: the notes cell of row `long_at` is very long.
+priv fn engine_test_long_table(n_rows: u64, long_at: u64) -> str {
+    let s = "<html><head><style>td { border-bottom: 1px solid #ccc }</style></head><body><table><thead><tr><th>Item</th><th>Desc</th><th>Price</th><th>Notes</th></tr></thead><tbody>"
+    for i in 0..n_rows {
+        let note = if i == long_at {
+            "a much longer note that keeps going with many more words so that the notes column needs far more room than every other column of this table put together"
+        } else {
+            "note"
+        }
+        s.push("<tr><td>Item number $i</td><td>medium description text</td><td>$i.00</td><td>$note</td></tr>")
+    }
+    s.push("</tbody></table><p>after</p></body></html>")
+    s
+}
+
+// The x of the first text drawn as `(text) Tj`, from the `x y Td` before it.
+priv fn engine_test_text_x(pdf: [u8], text: str) -> f64 {
+    let needle = " Td\n($text) Tj"
+    let n = needle.len()
+    let i: u64 = 0u64
+    while i + n <= pdf.len() {
+        let ok = for j in 0..n {
+            if pdf[i + j] != needle.byte(j) { break false }
+        } else { true }
+        if ok {
+            // "x y Td": skip y, then read x
+            let k = i
+            while k > 0u64 && pdf[k - 1u64] != ' ' { k -= 1u64 }
+            let y_start = k
+            let k2 = y_start - 1u64
+            while k2 > 0u64 && pdf[k2 - 1u64] != ' ' && pdf[k2 - 1u64] != '\n' { k2 -= 1u64 }
+            let x_s = std.text.from_utf8_lossy(pdf[k2..(y_start - 1u64)])
+            return try { std.num.parse_f64(x_s)? } catch { std.Malformed { .. } => -1.0 }
+        }
+        i += 1u64
+    }
+    -1.0
+}
+
+test "streamed long table sizes its columns from every row" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    // 300 rows stream in batches of 128: the long cell in row 210 is parsed after the table is
+    // laid out, but must widen its column just as the same cell in row 0 does.
+    let early = render_html_to_pdf(engine_test_long_table(300u64, 0u64), opts)
+    let late = render_html_to_pdf(engine_test_long_table(300u64, 210u64), opts)
+    assert early.page_count > 1u32
+    assert late.page_count == early.page_count
+    let x_early = engine_test_text_x(early.pdf_bytes.view_of(), "Notes")
+    let x_late = engine_test_text_x(late.pdf_bytes.view_of(), "Notes")
+    assert x_early > 0.0
+    assert std.f64.abs(x_late - x_early) < 0.01
+    // The same table rendered whole (in a <div>, which does not stream) has the same columns.
+    let whole = render_html_to_pdf(engine_test_long_table(300u64, 210u64).replace("<body><table>", "<body><div><table>"), opts)
+    assert std.f64.abs(engine_test_text_x(whole.pdf_bytes.view_of(), "Notes") - x_early) < 0.01
+}
+
+test "a measuring pass renders nothing when no table streams" {
+    // The render after it does that: a measuring pass that rendered the document too would
+    // lay it out and encode it twice.
+    let opts = RenderOptions.default()
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    let m = StreamingRenderer.new_measuring(opts.clone())
+    m.push_html_chunk_with_registries(std.bytes.of_str("<p>one page</p><table><tr><td>a</td></tr></table>").view_of(), mut fonts, mut imgs)
+    assert !m.finish_step_with_registries(mut fonts, mut imgs)
+    assert m.page_count() == 0u32
+    assert m.output_len() == 0u64
+    assert m.take_table_col_hints().is_empty()
+    // A streamed table gives one hint, for its <tbody>.
+    let m2 = StreamingRenderer.new_measuring(opts.clone())
+    m2.push_html_chunk_with_registries(std.bytes.of_str(engine_test_long_table(300u64, 210u64)).view_of(), mut fonts, mut imgs)
+    while m2.finish_step_with_registries(mut fonts, mut imgs) { m2.clear_output() }
+    assert m2.take_table_col_hints().len() == 1u64
+    // When the document's blocks stream, no <tbody> streams (its tables are laid out whole), so
+    // the measuring pass stops without a render there too.
+    let doc = std.bytes.Bytes.new()
+    doc.push_str("<html><body>")
+    for i in 0..260u64 {
+        doc.push_str("<div>Block ")
+        doc.push_u64(i)
+        doc.push_str("</div>")
+    }
+    doc.push_str("<table><tbody>")
+    for i in 0..200u64 {
+        doc.push_str("<tr><td>R")
+        doc.push_u64(i)
+        doc.push_str("</td></tr>")
+    }
+    doc.push_str("</tbody></table></body></html>")
+    let blocks = doc.into_str_lossy()
+    let m3 = StreamingRenderer.new_measuring(opts.clone())
+    m3.push_html_chunk_with_registries(std.bytes.of_str(blocks).view_of(), mut fonts, mut imgs)
+    assert m3.output_len() == 0u64
+    assert !m3.finish_step_with_registries(mut fonts, mut imgs)
+    assert m3.page_count() == 0u32
+    assert m3.output_len() == 0u64
+    assert m3.take_table_col_hints().is_empty()
+    // and the document still renders (and its blocks stream)
+    let plain = opts.clone()
+    plain.compress = false
+    let res = render_html_to_pdf(blocks, plain)
+    assert res.page_count > 1u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "(R199)") == 1u32
+}
+
+test "a streamed table's two passes register the option fonts once" {
+    // The font data is moved into the registry before the options are cloned for the render:
+    // the face is used, and a font that fails is reported once.
+    let good = FontInput { family: "TwoPassFace", weight: 400, style: FontStyle.Normal,
+        data: font_test_build_custom_ttf("TwoPassFace", "TwoPassFace-Regular", 1000, false, 400, false, false, 8) }
+    let bad = FontInput { family: "Broken", weight: 400, style: FontStyle.Normal, data: [1u8, 2u8, 3u8] }
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.fonts = [good, bad]
+    let html = engine_test_long_table(300u64, 210u64).replace("<body>", "<body style=\"font-family: TwoPassFace\">")
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count > 1u32
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "TwoPassFace-Regular")
+    let font_warnings = res.warnings.filter(|w| w.starts_with("font 'Broken'"))
+    assert font_warnings.len() == 1u64
+}

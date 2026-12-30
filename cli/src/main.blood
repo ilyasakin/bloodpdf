@@ -333,6 +333,75 @@ priv fn write_output_chunk(out_fd: Option<std.os.Fd>, bytes: [u8]) -> Result<(),
     }
 }
 
+// Whether the input is a regular file (read_at can read it again, at any offset, without moving
+// its offset) holding enough </tr> end tags for a <tbody> to stream. Pipes, FIFOs, terminals and
+// /dev/stdin or /dev/fd/N naming one of them are read once, by the render.
+priv fn cli_file_may_stream_table(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let regular: bool = try {
+        std.sys.Fs.stat_fd(fd)?.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !regular {
+        return false
+    }
+    let counter = bloodpdf.RowEndTagCounter.new()
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let at: u64 = 0u64
+    while !counter.may_stream() {
+        buf.clear()
+        let n: u64 = try {
+            std.sys.Fs.read_at(fd, at, 65536u64, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 {
+            break
+        }
+        counter.feed(buf.view_of())
+        at += n
+    }
+    counter.may_stream()
+}
+
+// The measuring pass over the open input file, read with read_at so the render still reads it
+// from its start (empty when no table streamed or a read fails).
+priv fn cli_measure_table_cols(
+    fd: std.os.Fd,
+    move opts: bloodpdf.RenderOptions,
+    mut fonts: bloodpdf.FontRegistry,
+    mut ext_images: bloodpdf.ImageCache,
+) -> Vec<bloodpdf.TableColHint> needs { std.sys.Fs } {
+    let r = bloodpdf.StreamingRenderer.new_measuring(move opts)
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let at: u64 = 0u64
+    let failed = false
+    while true {
+        buf.clear()
+        let n: u64 = try {
+            std.sys.Fs.read_at(fd, at, 65536u64, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => {
+                failed = true
+                0u64
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        r.push_html_chunk_with_registries(buf.view_of(), mut fonts, mut ext_images)
+        r.clear_output()
+        at += n
+    }
+    if failed {
+        return []
+    }
+    while r.finish_step_with_registries(mut fonts, mut ext_images) {
+        r.clear_output()
+    }
+    r.take_table_col_hints()
+}
+
 priv fn stream_render_cli(
     use_stdin: bool,
     input_path: Option<str>,
@@ -376,8 +445,23 @@ priv fn stream_render_cli(
         }
     }
 
-    let renderer = bloodpdf.StreamingRenderer.new(move render_opts)
+    // A regular file can be read twice: when a table in it may stream, a measuring pass sizes
+    // the columns of a long streamed table from all its rows (RenderOptions.table_col_hints), as
+    // render_html_to_pdf does. The option fonts are registered once, for both passes.
     let font_reg = bloodpdf.FontRegistry.new()
+    let two_pass = if in_fd is .Some(ifd) { cli_file_may_stream_table(ifd) } else { false }
+    let renderer = if two_pass {
+        let font_warnings = bloodpdf.register_option_fonts_once(mut render_opts, mut font_reg)
+        let hints: Vec<bloodpdf.TableColHint> = if in_fd is .Some(ifd) {
+            cli_measure_table_cols(ifd, render_opts.clone(), mut font_reg, mut ext_images)
+        } else {
+            []
+        }
+        font_reg.reset_render_state()
+        bloodpdf.StreamingRenderer.new_measured(move render_opts, move hints, move font_warnings)
+    } else {
+        bloodpdf.StreamingRenderer.new(move render_opts)
+    }
     let pdf_len: u64 = 0u64
     let err_msg = ""
 

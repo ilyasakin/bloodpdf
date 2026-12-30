@@ -844,6 +844,36 @@ async function main() {
       assert.equal(sha256(stdinStdoutBytes), sha256(fileBytes), '--stdin -o - must match byte-for-byte');
     });
 
+    await test('CLI: a long table read from a pipe named as /dev/stdin is read once, like --stdin', async () => {
+      // A regular input file gets a measuring pass for a streamed table (read again with
+      // read_at); a pipe named by a path must not be read twice, or the render gets nothing.
+      let rows = '';
+      for (let i = 0; i < 300; i++) {
+        const note = i === 210 ? 'a much longer note that needs far more room than the other cells of the table' : 'note';
+        rows += `<tr><td>Item ${i}</td><td>${i}.00</td><td>${note}</td></tr>`;
+      }
+      const longHtml = `<!doctype html><html><body><table><tbody>${rows}</tbody></table><p>LAST-PARAGRAPH</p></body></html>`;
+      const longPath = join(workDir, 'long-table.html');
+      writeFileSync(longPath, longHtml, 'utf8');
+      const rStdin = runCli(['--stdin', '-o', '-'], { input: longHtml });
+      assert.equal(rStdin.status, 0, `--stdin failed: ${rStdin.stderr}`);
+      // A shell pipe (spawnSync's own stdin can be a socket, which /dev/stdin cannot open).
+      const rPipe = spawnSync('sh', ['-c', 'cat "$1" | "$2" /dev/stdin -o -', 'sh', longPath, nativeBin], {
+        cwd: repoRoot,
+        timeout: 60_000,
+        maxBuffer: 64 * 1024 * 1024,
+      });
+      assert.equal(rPipe.status, 0, `/dev/stdin pipe failed: ${rPipe.stderr}`);
+      assertValidPdf(new Uint8Array(rPipe.stdout), '/dev/stdin pipe output');
+      assert.equal(sha256(new Uint8Array(rPipe.stdout)), sha256(new Uint8Array(rStdin.stdout)), 'a pipe named /dev/stdin must render like --stdin');
+      // The same document from a file (two passes) keeps every row too.
+      const longOut = join(workDir, 'long-table.pdf');
+      const rFile = runCli([longPath, '-o', longOut, '--json'], { encoding: 'utf8' });
+      assert.equal(rFile.status, 0, `file input failed: ${rFile.stderr}`);
+      assertValidPdf(new Uint8Array(readFileSync(longOut)), 'long table file output');
+      assert.ok(JSON.parse(rFile.stdout.trim()).pages > 1, 'the long table spans pages');
+    });
+
     await test('CLI: --css single & multiple stylesheets apply in cascade order', async () => {
       const css1 = join(workDir, 'one.css');
       const css2 = join(workDir, 'two.css');

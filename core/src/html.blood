@@ -1248,7 +1248,7 @@ pub fn StreamingHtmlParser.new() -> StreamingHtmlParser {
         stream_rowspan_zero: false
         stream_nested_table: 0u32
         stream_disabled: false
-        batch_row_limit: 128u32
+        batch_row_limit: STREAM_BATCH_ROWS
     }
 }
 
@@ -2101,6 +2101,9 @@ pub fn StreamingHtmlParser.preview_dom(p: StreamingHtmlParser) -> DomTree {
 // table section) and at most STREAM_ROWS_AHEAD_MAX; rows of nested tables and comments are
 // skipped. At the end of the input fed so far with no end seen, at least 1. The batch's rows then
 // know their place from the end for :last-child, :nth-last-child and the like.
+// Rows of a <tbody> (counted at their </tr> end tags) after which its first batch streams.
+pub const STREAM_BATCH_ROWS: u32 = 128u32
+
 pub const STREAM_ROWS_AHEAD_MAX: u32 = 512u32
 
 pub fn StreamingHtmlParser.rows_after_batch(p: StreamingHtmlParser) -> u32 {

@@ -4389,6 +4389,21 @@ pub fn PdfStandardConfig.default() -> PdfStandardConfig {
 // Top-Level Render Options & Result
 // ============================================================================
 
+// Column widths asked for by the rows of a long table body that are parsed after it starts to
+// stream. The automatic table layout sizes columns from every cell (as Chrome does), but a
+// streamed <tbody> is laid out as soon as its first rows are parsed. So the renderer first runs
+// a measuring pass over the whole document and hands what it measured to the real pass, keyed
+// by the <tbody> node (the same in both passes).
+pub struct TableColHint {
+    pub tbody_node: u32
+    pub col_min: Vec<f64>
+    pub col_max: Vec<f64>
+    // 0 when no cell of the column has a fixed width / a percentage
+    pub col_fixed: Vec<f64>
+    pub col_pct: Vec<f64>
+    pub col_pct_bp: Vec<f64>
+}
+
 pub struct RenderOptions {
     pub tagged: bool = false
     pub pdf_standard: PdfStandard = PdfStandard.None
@@ -4417,6 +4432,8 @@ pub struct RenderOptions {
     pub header_template: str
     /// HTML printed in the bottom margin of every page, as Chrome's `footerTemplate`
     pub footer_template: str
+    /// Set by the renderer's measuring pass (TableColHint); empty otherwise.
+    pub table_col_hints: Vec<TableColHint> = []
 }
 
 pub fn normalize_print_scale(scale: f64) -> f64 {
