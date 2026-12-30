@@ -11148,6 +11148,32 @@ priv fn span_list_contains(list: [OpenInlineRec], sid: u32) -> bool {
 // Full paragraph-level UAX #9 BiDi (§3.4) + per-line L1/L2 across mixed fonts, spans & atomic boxes
 // TXT-21: coalesces visual chrome spans after L2 reordering so borders aren't duplicated and physical
 // padding-left/border-left attach to the visual-left edge and padding-right/border-right to visual-right!
+// The text to shape for one bidi level run, so the shaper draws it in visual order: an odd
+// (RTL) level run without RTL letters is forced right to left, and RTL letters at an even
+// level are forced left to right.
+pub fn bidi_level_run_text(fonts: FontRegistry, font_id: u32, text: str, odd_level: bool) -> str {
+    let has_rtl = text_has_rtl_chars(text)
+    if odd_level {
+        if has_rtl || text == " " {
+            return text.clone()
+        }
+        if fonts.is_truetype(font_id) {
+            let wrapped = "\u{202E}"
+            wrapped.push(text)
+            wrapped.push("\u{200F}\u{202C}")
+            return wrapped
+        }
+        return reverse_and_mirror_rtl_neutral(text)
+    }
+    if has_rtl {
+        let wrapped = "\u{202D}"
+        wrapped.push(text)
+        wrapped.push("\u{202C}")
+        return wrapped
+    }
+    text.clone()
+}
+
 priv fn emit_bidi_line_atoms(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -11542,29 +11568,8 @@ priv fn emit_bidi_line_atoms(
                         item_va = props.vertical_align
                     }
                 }
-                let has_rtl = text_has_rtl_chars(text)
-                let eff_txt = if props.emoji_gid != 0 { text.clone() } else if (item.level & 1u8) == 1u8 {
-                    if !has_rtl {
-                        if text == " " {
-                            text.clone()
-                        } else if fonts.is_truetype(font_id) {
-                            let wrapped = "\u{202E}"
-                            wrapped.push(text)
-                            wrapped.push("\u{200F}\u{202C}")
-                            wrapped
-                        } else {
-                            reverse_and_mirror_rtl_neutral(text)
-                        }
-                    } else {
-                        text.clone()
-                    }
-                } else if has_rtl {
-                    let wrapped = "\u{202D}"
-                    wrapped.push(text)
-                    wrapped.push("\u{202C}")
-                    wrapped
-                } else {
-                    text.clone()
+                let eff_txt = if props.emoji_gid != 0 { text.clone() } else {
+                    bidi_level_run_text(fonts, font_id, text, (item.level & 1u8) == 1u8)
                 }
                 pen_x = emit_line_text_to_target(
                     mut state, mut fonts, font_id, eff_txt, actual, props, span_style_id, link_href,

@@ -14536,31 +14536,70 @@ priv fn margin_text_width(fonts: FontRegistry, font_id: u32, s: ComputedStyle, t
     w
 }
 
-// Width of a wrapped margin box line with font fallback (wrap_text measures one font).
-priv fn margin_line_width(fonts: FontRegistry, font_id: u32, s: ComputedStyle, line: WrappedLine) -> f64 {
-    if fonts.text_all_in_font(font_id, line.text) {
-        return line.width
-    }
-    margin_text_width(fonts, font_id, s, line.text)
+// Whether margin box text needs UAX #9 reordering.
+priv fn margin_text_needs_bidi(mb: PageMarginBox, text: str) -> bool {
+    mb.direction == Direction.Rtl || text_has_rtl_chars(text) || text_has_bidi_controls(text)
 }
 
-// Draws margin box text from x, each character with the first font of the box's
-// font-family list that has it, as in body text, so a footer in another script keeps
-// its letters. Returns the x after the text.
-priv fn draw_margin_text(mut cmds: Vec<DrawCommand>, mut fonts: FontRegistry, font_id: u32, s: ComputedStyle, mb: PageMarginBox, text: str, x0: f64, y: f64, word_spacing: f64) -> f64 {
+// Margin box text shaped into runs in visual order, at x = 0. The text gets UAX #9
+// levels and is reordered (rule L2), then each level run is split by font fallback over the
+// box's font-family list and shaped like body text's bidi runs (bidi_level_run_text).
+priv fn margin_text_runs(mut fonts: FontRegistry, font_id: u32, s: ComputedStyle, mb: PageMarginBox, text: str, word_spacing: f64) -> Vec<TextRun> {
+    let cps = decode_utf8_codepoints(text)
+    let spans: Vec<BidiRunSpan> = if margin_text_needs_bidi(mb, text) {
+        bidi_split_visual_runs(cps.view_of(), mb.direction == Direction.Rtl)
+    } else {
+        [BidiRunSpan { start: 0u64, end: cps.len(), is_rtl: false }]
+    }
+    let runs: Vec<TextRun> = []
+    for span in spans {
+        let seg_cps: Vec<u32> = []
+        for k in span.start..span.end { seg_cps.push(cps[k]) }
+        let seg = encode_utf8_codepoints(seg_cps)
+        let parts: Vec<(u32, u64, u64)> = []
+        let pos: u64 = 0
+        while pos < seg.len() {
+            let (fid, end, _) = fallback_run(fonts, font_id, s, seg, pos)
+            parts.push((fid, pos, end))
+            pos = end
+        }
+        let np = parts.len()
+        for pi in 0..np {
+            // Right to left, the logically first font run is drawn last
+            let (fid, p0, p1) = if span.is_rtl { parts[np - 1 - pi] } else { parts[pi] }
+            let part: view str = seg[p0..p1]
+            let txt = part.to_owned()
+            if is_all_format_ignorable(txt) { continue }
+            let eff = bidi_level_run_text(fonts, fid, txt, span.is_rtl)
+            runs.push(fonts.shape_run(fid, eff, mb.font_size, mb.color, 0.0, 0.0,
+                mb.letter_spacing, word_spacing, mb.ligatures, mb.numeric))
+        }
+    }
+    runs
+}
+
+// Width of a wrapped margin box line drawn as `runs`. wrap_text measures one font in
+// logical order, so its width is kept only when that is exactly what is drawn.
+priv fn margin_line_width(fonts: FontRegistry, font_id: u32, mb: PageMarginBox, line: WrappedLine, runs: [TextRun]) -> f64 {
+    if fonts.text_all_in_font(font_id, line.text) && !margin_text_needs_bidi(mb, line.text) {
+        return line.width
+    }
+    let w = 0.0
+    for r in runs { w += r.width }
+    w
+}
+
+// Draws runs from margin_text_runs one after another from x.
+priv fn draw_margin_runs(mut cmds: Vec<DrawCommand>, fonts: FontRegistry, move runs: Vec<TextRun>, x0: f64, y: f64) -> () {
     let x = x0
-    let pos: u64 = 0
-    while pos < text.len() {
-        let (fid, end, _) = fallback_run(fonts, font_id, s, text, pos)
-        let part: view str = text[pos..end]
-        let run = fonts.shape_run(fid, part.to_owned(), mb.font_size, mb.color, x, y,
-            mb.letter_spacing, word_spacing, mb.ligatures, mb.numeric)
-        x += run.width
+    for run in move runs {
+        let rw = run.width
+        run.x = x
+        run.y = y
+        x += rw
         paint_color_glyphs(fonts, mut run)
         cmd_draw_text(mut cmds, move run)
-        pos = end
     }
-    x
 }
 
 priv fn paint_margin_boxes(
@@ -14673,7 +14712,8 @@ priv fn paint_margin_boxes_with_running(
                 let s = margin_text_style(mb)
                 let lines = wrap_text(fonts, font_id, text, mb.font_size, 1.0e12, s)
                 for line in lines {
-                    natural = f64_max(natural, margin_line_width(fonts, font_id, s, line))
+                    let runs = margin_text_runs(mut fonts, font_id, s, mb, line.text, line.word_spacing)
+                    natural = f64_max(natural, margin_line_width(fonts, font_id, mb, line, runs.view_of()))
                 }
             }
             let pad = inset.left + inset.right
@@ -14729,7 +14769,10 @@ priv fn paint_margin_boxes_with_running(
         }
         let y = rect.y + item.inset.top + dy + ascent + lead
         let y_eff = if ttf { blink_snap_px_pt(y) } else { y }
+        // Each content token is its own text item, as in Blink, unless the line needs
+        // bidi reordering, which works on the whole line.
         let split_tokens = lines.len() == 1u64 && mb.content.len() > 1u64 && ttf && lines[0].word_spacing == 0.0
+            && !margin_text_needs_bidi(mb, item.text)
         if split_tokens {
             let parts: Vec<str> = []
             let part_ws: Vec<f64> = []
@@ -14744,15 +14787,20 @@ priv fn paint_margin_boxes_with_running(
             }
             let cur_x = align_line_x(rect.x + item.inset.left, w, total_lu_w, mb.text_align)
             for pi in 0..parts.len() {
-                draw_margin_text(mut cmds, mut fonts, font_id, s, mb, parts[pi], cur_x, y_eff, 0.0)
+                let runs = margin_text_runs(mut fonts, font_id, s, mb, parts[pi], 0.0)
+                draw_margin_runs(mut cmds, fonts, move runs, cur_x, y_eff)
                 cur_x = cur_x + part_ws[pi]
             }
         } else {
             for line in lines {
-                let line_w = margin_line_width(fonts, font_id, s, line)
+                let runs = margin_text_runs(mut fonts, font_id, s, mb, line.text, line.word_spacing)
+                let line_w = margin_line_width(fonts, font_id, mb, line, runs.view_of())
                 let x = align_line_x(rect.x + item.inset.left, w, line_w, mb.text_align)
-                draw_margin_text(mut cmds, mut fonts, font_id, s, mb, line.text, x,
-                    if ttf { blink_snap_px_pt(y) } else { y }, line.word_spacing)
+                // An RTL line too wide for its box starts at the box's right edge (CSS Text 3 §7.1)
+                if mb.direction == Direction.Rtl && line_w > w {
+                    x = rect.x + item.inset.left + w - line_w
+                }
+                draw_margin_runs(mut cmds, fonts, move runs, x, if ttf { blink_snap_px_pt(y) } else { y })
                 y += line_h
             }
         }
