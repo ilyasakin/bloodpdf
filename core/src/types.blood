@@ -1943,6 +1943,9 @@ pub struct ComputedStyle {
     pub line_height_is_normal: bool = true
     pub letter_spacing: f64
     pub word_spacing: f64
+    // A percentage word-spacing (0.0 when it is a length): the used value follows the
+    // element's font-size, also when inherited (Blink).
+    pub word_spacing_pct: f64 = 0.0
     pub text_align: TextAlign
     pub text_transform: TextTransform
     pub text_indent: f64

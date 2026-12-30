@@ -5091,7 +5091,7 @@ priv fn font_shape_devanagari_cluster(
             orig_gid: ttf_cmap_lookup(ttf, cp)
             to_uni_cp: cp
             is_mark: !is_z && text_is_combining_mark(cp)
-            is_space: cp == 32u32
+            is_space: font_is_word_separator_cp(cp)
             has_gpos: false
             lig_comp_idx: 0u8
             feat_mask: 0u8
@@ -5844,7 +5844,7 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
                     orig_gid: base_gid
                     to_uni_cp: cp
                     is_mark: eff_mk
-                    is_space: cp == 32u32
+                    is_space: font_is_word_separator_cp(cp)
                     has_gpos: false
                     lig_comp_idx: 0u8
                     feat_mask: fmask
@@ -6027,7 +6027,7 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
                             orig_gid: ttf_cmap_lookup(ttf, cp)
                             to_uni_cp: cp
                             is_mark: text_is_combining_mark(cp)
-                            is_space: cp == 32u32
+                            is_space: font_is_word_separator_cp(cp)
                             has_gpos: false
                             lig_comp_idx: 0u8
                             feat_mask: 0u8
@@ -6065,7 +6065,7 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
                         orig_gid: gid
                         to_uni_cp: to_uni
                         is_mark: is_mk
-                        is_space: cp == 32u32
+                        is_space: font_is_word_separator_cp(cp)
                         has_gpos: false
                         lig_comp_idx: 0u8
                         feat_mask: 0u8
@@ -6348,6 +6348,11 @@ priv fn font_shape_complex_cached(mut entry: RegisteredTtf, text: str, allow_lig
         }
     }
     out
+}
+
+// CSS Text 3 word-separator characters that receive `word-spacing` (Blink: space and no-break space).
+pub fn font_is_word_separator_cp(cp: u32) -> bool {
+    cp == 32u32 || cp == 0xA0u32
 }
 
 pub fn FontRegistry.measure_text_mut(
@@ -7263,7 +7268,9 @@ pub fn FontRegistry.shape_run_into(
                     pool.push_kern(0.0f32)
                 }
                 let cur_adv = if cur_ascii != 0u8 { reg.ttfs[idx].ttf.ascii_adv[cur_ascii.to_u64()] } else { ttf_glyph_advance_1000(reg.ttfs[idx].ttf, cur_orig_gid) }
-                let space = if !is_liga && cp == 32u32 { word_spacing } else { 0.0 }
+                // Embedded (Identity-H) fonts use 2-byte codes, so the PDF `Tw` operator never applies:
+                // word-spacing goes into the TJ adjustment after each word separator (U+0020, U+00A0).
+                let space = if !is_liga && font_is_word_separator_cp(cp) { word_spacing } else { 0.0 }
                 let drawn = if subpixel {
                     subpixel_advance_pt(reg.ttfs[idx].ttf, cur_orig_gid, em)
                 } else {

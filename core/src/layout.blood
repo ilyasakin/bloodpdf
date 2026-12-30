@@ -2925,16 +2925,36 @@ priv fn fallback_run(fonts: FontRegistry, primary: u32, s: ComputedStyle, text: 
     (fid, i, 0)
 }
 
+// `word-spacing` on the word separators of a measured string, as the shaper draws it: every
+// U+0020, and every U+00A0 in an embedded font (Standard-14 text draws word-spacing with `Tw`,
+// which only widens the single-byte space).
+priv fn text_word_spacing_extra(fonts: FontRegistry, font_id: u32, text: str, word_spacing: f64) -> f64 {
+    if word_spacing == 0.0 {
+        return 0.0
+    }
+    let nbsp = fonts.is_truetype(font_id)
+    let n: u64 = 0
+    let len = text.len()
+    for i in 0..len {
+        let b = text.byte(i)
+        if b == 32u8 || (nbsp && b == 0xC2u8 && i + 1u64 < len && text.byte(i + 1u64) == 0xA0u8) {
+            n = n + 1u64
+        }
+    }
+    word_spacing * n.to_f64()
+}
+
 priv fn measure_text_with_fallback(
     fonts: FontRegistry,
     primary_fid: u32,
     s: ComputedStyle,
     text: str,
 ) -> f64 {
+    let ws_extra = text_word_spacing_extra(fonts, primary_fid, text, s.word_spacing)
     if fonts.text_all_in_font(primary_fid, text) {
-        return fonts.measure_text(primary_fid, text, s.font_size, s.letter_spacing, s.ligatures, s.numeric)
+        return fonts.measure_text(primary_fid, text, s.font_size, s.letter_spacing, s.ligatures, s.numeric) + ws_extra
     }
-    let total = 0.0
+    let total = ws_extra
     let n = text.len()
     let i: u64 = 0
     while i < n {
@@ -3159,6 +3179,7 @@ priv fn measure_text_intrinsic(
         let one_font = fonts.text_all_in_font(font_id, line)
         let lw = if one_font {
             fonts.measure_text(font_id, line, s.font_size, s.letter_spacing, s.ligatures, s.numeric)
+                + text_word_spacing_extra(fonts, font_id, line, s.word_spacing)
         } else {
             measure_text_with_fallback(fonts, font_id, s, line)
         }
@@ -3234,7 +3255,9 @@ priv fn measure_text_intrinsic(
                     let width = add_h + (if seg_e - seg_s == line.len() {
                         lw
                     } else if one_font {
-                        let base_w = fonts.measure_text(font_id, word[seg_s..seg_e], s.font_size, s.letter_spacing, s.ligatures, s.numeric)
+                        let seg: view str = word[seg_s..seg_e]
+                        let base_w = fonts.measure_text(font_id, seg, s.font_size, s.letter_spacing, s.ligatures, s.numeric)
+                            + text_word_spacing_extra(fonts, font_id, seg, s.word_spacing)
                         // Blink ComputeMinMaxSizes slices the whole-word ShapeResult at soft break
                         // points (e.g. after '-'), so the segment's trailing glyph keeps its kerning
                         // against the following glyph before the break.
@@ -5900,7 +5923,7 @@ priv fn push_small_caps_word_atoms(
         let seg_ascent = fonts.ascent_pt(font_id, s.font_size)
         let seg_descent = -fonts.descent_pt(font_id, s.font_size)
         let seg_lh = resolve_line_height_for_font(fonts, font_id, s)
-        let ww = fonts.measure_text_mut(font_id, txt_seg, eff_sz, s.letter_spacing, s.ligatures, s.numeric)
+        let ww = fonts.measure_text_mut(font_id, txt_seg, eff_sz, s.letter_spacing, s.ligatures, s.numeric) + text_word_spacing_extra(fonts, font_id, txt_seg, s.word_spacing)
         push_atom(mut atoms, InlineAtom {
             kind: InlineAtomKind.Word { text: txt_seg }
             props: seg_props
@@ -6047,7 +6070,7 @@ priv fn push_word_atom_fallback(
                     let cut = lead + hpts[hi]
                     if cut > prev_off && cut < word.len() {
                         let seg = word[prev_off..cut].clone()
-                        let sw = fonts.measure_text_mut(primary_fid, seg, s.font_size, s.letter_spacing, s.ligatures, s.numeric)
+                        let sw = fonts.measure_text_mut(primary_fid, seg, s.font_size, s.letter_spacing, s.ligatures, s.numeric) + text_word_spacing_extra(fonts, primary_fid, seg, s.word_spacing)
                         push_styled_atom(mut atoms, InlineAtomKind.Word { text: seg }, props, sp_sid, dec_sid, primary_fid, sw, ascent, descent, lh, pctx, link_href, span_chrome, pad_t, pad_b)
                         push_styled_atom(mut atoms, InlineAtomKind.SoftBreak, props, sp_sid, dec_sid, sb_fid, hw, ascent, descent, lh, pctx, link_href, span_chrome, pad_t, pad_b)
                         prev_off = cut
@@ -6055,7 +6078,7 @@ priv fn push_word_atom_fallback(
                 }
                 if prev_off < word.len() {
                     let seg = word[prev_off..word.len()].clone()
-                    let sw = fonts.measure_text_mut(primary_fid, seg, s.font_size, s.letter_spacing, s.ligatures, s.numeric)
+                    let sw = fonts.measure_text_mut(primary_fid, seg, s.font_size, s.letter_spacing, s.ligatures, s.numeric) + text_word_spacing_extra(fonts, primary_fid, seg, s.word_spacing)
                     push_styled_atom(mut atoms, InlineAtomKind.Word { text: seg }, props, sp_sid, dec_sid, primary_fid, sw, ascent, descent, lh, pctx, link_href, span_chrome, pad_t, pad_b)
                 }
                 return
@@ -6069,7 +6092,7 @@ priv fn push_word_atom_fallback(
         if s.font_variant == FontVariant.SmallCaps || s.font_variant == FontVariant.AllSmallCaps {
             push_small_caps_word_atoms(mut atoms, mut fonts, word, s, style_id, primary_fid, link_href, span_chrome, dec_sid, pctx, 0.0, 0.0, pad_t, pad_b)
         } else {
-            let ww = fonts.measure_text_mut(primary_fid, word, s.font_size, s.letter_spacing, s.ligatures, s.numeric)
+            let ww = fonts.measure_text_mut(primary_fid, word, s.font_size, s.letter_spacing, s.ligatures, s.numeric) + text_word_spacing_extra(fonts, primary_fid, word, s.word_spacing)
             push_styled_atom(mut atoms, InlineAtomKind.Word { text: word }, props, sp_sid, dec_sid, primary_fid, ww, ascent, descent, lh, pctx, link_href, span_chrome, pad_t, pad_b)
         }
         return
@@ -6098,7 +6121,7 @@ priv fn push_word_atom_fallback(
             run_props.synthetic_oblique_x2000 = scaled.to_i16()
         }
         let ww = if gid != 0 { emoji_width(fonts, fid, gid, s.font_size, s.letter_spacing) }
-            else { fonts.measure_text_mut(fid, seg, s.font_size, s.letter_spacing, s.ligatures, s.numeric) }
+            else { fonts.measure_text_mut(fid, seg, s.font_size, s.letter_spacing, s.ligatures, s.numeric) + text_word_spacing_extra(fonts, fid, seg, s.word_spacing) }
         push_styled_atom(mut atoms, InlineAtomKind.Word { text: seg }, run_props, sp_sid, dec_sid, fid, ww, seg_asc, seg_desc, seg_lh, pctx, link_href, span_chrome, pad_t, pad_b)
     }
 }

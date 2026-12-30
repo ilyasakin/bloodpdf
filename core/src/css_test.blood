@@ -5058,3 +5058,12 @@ test "test_reg190_layer_ranks_deep_name_no_collision" {
     let st3 = compute_styles(tree3, sheet3, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     assert st3.style_of(css_find_id(tree3, "t")).color == Color.rgb(0, 170, 0)
 }
+
+test "css word-spacing percentage follows each element's font-size like Blink" {
+    let html = "<html><body><div id=\"p\" style=\"font-size: 10pt; word-spacing: 50%\"><span id=\"c\" style=\"font-size: 20pt\">x</span></div><div id=\"n\" style=\"word-spacing: normal\">y</div></body></html>"
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_approx(st.style_of(css_find_id(tree, "p")).word_spacing, 5.0)
+    assert css_test_approx(st.style_of(css_find_id(tree, "c")).word_spacing, 10.0)
+    assert css_test_approx(st.style_of(css_find_id(tree, "n")).word_spacing, 0.0)
+}

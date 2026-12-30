@@ -1750,7 +1750,7 @@ priv fn text_measure_slice(
             w += reg.measure_pair_adjust(font_id, prev_cp, cp, font_size, allow_liga, numeric)
         }
         w += reg.measure_codepoint(font_id, cp, font_size, allow_liga, numeric) + letter_spacing
-        if cp == 32u32 {
+        if cp == 32u32 || (cp == 0xA0u32 && reg.is_truetype(font_id)) {
             w += word_spacing
         }
         prev_cp = cp
@@ -1960,7 +1960,7 @@ priv fn text_wrap_paragraph(
                 continue
             }
             let step: f64 = reg.measure_codepoint(font_id, cp, font_size, allow_liga, style.numeric) + style.letter_spacing
-            if cp == 32u32 {
+            if cp == 32u32 || (cp == 0xA0u32 && reg.is_truetype(font_id)) {
                 step += style.word_spacing
             }
             if prev_cp != 0u32 {

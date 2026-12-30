@@ -9197,7 +9197,7 @@ priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32
         65 => { dst.font_variant = src.font_variant; dst.ligatures = src.ligatures; dst.numeric = src.numeric }
         49 => { dst.line_height = src.line_height; dst.line_height_is_mult = src.line_height_is_mult; dst.line_height_is_normal = src.line_height_is_normal }
         50 => dst.letter_spacing = src.letter_spacing
-        51 => dst.word_spacing = src.word_spacing
+        51 => { dst.word_spacing = src.word_spacing; dst.word_spacing_pct = src.word_spacing_pct }
         52 => dst.text_align = src.text_align
         64 => dst.text_align_last = src.text_align_last
         53 => dst.text_transform = src.text_transform
@@ -10951,12 +10951,19 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
             } else { false }
         }
         49 => css_apply_line_height(mut style, val, ctx.em_pt, ctx)
-        50 | 51 => {
-            let v = if v_lower == "normal" { 0.0 }
-                else if css_pt(val, ctx) is .Some(pv) { pv }
-                else { return false }
-            if pid == 50 { style.letter_spacing = v } else { style.word_spacing = v }
-            true
+        50 => {
+            if v_lower == "normal" { style.letter_spacing = 0.0; true }
+            else if css_pt(val, ctx) is .Some(v) { style.letter_spacing = v; true }
+            else { false }
+        }
+        51 => {
+            if v_lower == "normal" { style.word_spacing = 0.0; style.word_spacing_pct = 0.0; true }
+            else if css_len(val, ctx) is .Some(l) {
+                if l.kind == LengthKind.Pt { style.word_spacing = l.value; style.word_spacing_pct = 0.0; true }
+                else if l.kind == LengthKind.Percent { style.word_spacing_pct = l.pct; style.word_spacing = l.pct / 100.0 * style.font_size; true }
+                else { false }
+            }
+            else { false }
         }
         52 => {
             let idx = packed_str_idx(";left;start;center;right;end;justify;inherit;-webkit-center;-internal-center;", v_lower)
@@ -12128,6 +12135,7 @@ priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
     s.line_height_is_normal = parent.line_height_is_normal
     s.letter_spacing = parent.letter_spacing
     s.word_spacing = parent.word_spacing
+    s.word_spacing_pct = parent.word_spacing_pct
     s.text_align = parent.text_align
     s.text_align_last = parent.text_align_last
     s.text_transform = parent.text_transform
@@ -12963,6 +12971,10 @@ priv fn css_apply_matched_list(
     // align=center); its text starts at the start edge again.
     if style.text_align == TextAlign.WebkitCenter && tree.node_tag_is(node_id, "table") {
         style.text_align = TextAlign.Start
+    }
+    // A percentage word-spacing (own or inherited) follows this element's font-size, like Blink.
+    if style.word_spacing_pct != 0.0 {
+        style.word_spacing = style.word_spacing_pct / 100.0 * style.font_size
     }
     css_finalize_borders_and_outline(mut style)
     defined_custom_props

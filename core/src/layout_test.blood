@@ -9361,3 +9361,22 @@ test "test_reg182_ellipsis_child_span_does_not_rewind_ellipsis_over_text" {
     }
     assert ell_x > 65.0
 }
+
+priv fn lt_runs_width(b: LayoutBox, lo: LayoutOutput) -> f64 {
+    let w = 0.0
+    for r in lt_runs(b, lo) { w = w + r.width }
+    for c in b.children { w = w + lt_runs_width(c, lo) }
+    w
+}
+
+test "layout word-spacing widens spaces and no-break spaces, also in shrink-to-fit widths" {
+    let html = """
+    <html><body style="font: 10pt Helvetica"><p id="a">aa bb cc dd</p><p id="b" style="word-spacing: 5pt">aa bb cc dd</p><div id="c" style="display: inline-block; word-spacing: 5pt">aa bb</div><div id="d" style="display: inline-block">aa bb</div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let wa = lt_runs_width(lt_must_id(lo, "a"), lo)
+    let wb = lt_runs_width(lt_must_id(lo, "b"), lo)
+    assert std.f64.abs(wb - wa - 15.0) < 0.01
+    // shrink-to-fit (intrinsic) width includes it too
+    assert std.f64.abs(lt_must_id(lo, "c").rect.w - lt_must_id(lo, "d").rect.w - 5.0) < 0.01
+}
