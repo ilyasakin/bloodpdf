@@ -12258,6 +12258,16 @@ priv struct CssWalkItem {
     cp_scope: u32
 }
 
+// Marks the rules in `ids` as matched by an element (CssStyleSession.rule_hit).
+priv fn css_mark_rule_hits(mut rule_hit: Vec<u8>, ids: [u32]) {
+    for id in ids {
+        let i = id.to_u64()
+        if i < rule_hit.len() && rule_hit[i] == RULE_HIT_NONE {
+            rule_hit[i] = RULE_HIT_NEW
+        }
+    }
+}
+
 priv fn css_compute_single_element(
     tree: DomTree,
     dom: CssDomIndex,
@@ -12300,6 +12310,7 @@ priv fn css_compute_single_element(
     mut matched_first_letter: Vec<CssMatchedDecl>,
     mut matched_footnote_call: Vec<CssMatchedDecl>,
     mut matched_footnote_marker: Vec<CssMatchedDecl>,
+    mut rule_hit: Vec<u8>,
 ) -> bool {
     let idx = node_id.to_u64()
     let parent_sid = node_style[parent_id.to_u64()]
@@ -12443,6 +12454,16 @@ priv fn css_compute_single_element(
     }
     if !index.universal.is_empty() {
         css_collect_matching_rule_ids(index.universal.view_of(), tree, dom, index, node_id, containers, mut main_ids, mut before_ids, mut after_ids, mut marker_ids, mut first_line_ids, mut first_letter_ids, mut footnote_call_ids, mut footnote_marker_ids, mut any_custom_prop)
+    }
+    if !rule_hit.is_empty() {
+        css_mark_rule_hits(mut rule_hit, main_ids.view_of())
+        css_mark_rule_hits(mut rule_hit, before_ids.view_of())
+        css_mark_rule_hits(mut rule_hit, after_ids.view_of())
+        css_mark_rule_hits(mut rule_hit, marker_ids.view_of())
+        css_mark_rule_hits(mut rule_hit, first_line_ids.view_of())
+        css_mark_rule_hits(mut rule_hit, first_letter_ids.view_of())
+        css_mark_rule_hits(mut rule_hit, footnote_call_ids.view_of())
+        css_mark_rule_hits(mut rule_hit, footnote_marker_ids.view_of())
     }
 
     let style_span = css_node_find_attr_span(tree, node_id, dom.style_name_id)
@@ -12732,7 +12753,15 @@ pub struct CssStyleSession {
     matched_footnote_call: Vec<CssMatchedDecl>
     matched_footnote_marker: Vec<CssMatchedDecl>
     child_tmp: Vec<u32>
+    // Per rule of `index`: RULE_HIT_NONE until an element (or one of its pseudo-elements) matches
+    // it, then RULE_HIT_NEW until warn_unsupported_props has checked its declarations, then
+    // RULE_HIT_CHECKED. Only the rules a page uses warn about the properties they hold.
+    rule_hit: Vec<u8>
 }
+
+const RULE_HIT_NONE: u8 = 0u8
+const RULE_HIT_NEW: u8 = 1u8
+const RULE_HIT_CHECKED: u8 = 2u8
 
 pub fn CssStyleSession.new(stylesheet: Stylesheet, viewport_w: f64, viewport_h: f64) -> CssStyleSession {
     let index = css_index_rules(stylesheet)
@@ -12745,6 +12774,7 @@ pub fn CssStyleSession.new(stylesheet: Stylesheet, viewport_w: f64, viewport_h: 
     } else {
         .None
     }
+    let rule_hit = Vec.filled<u8>(index.rules.len(), RULE_HIT_NONE)
     CssStyleSession {
         index
         container_sheet
@@ -12783,6 +12813,7 @@ pub fn CssStyleSession.new(stylesheet: Stylesheet, viewport_w: f64, viewport_h: 
         matched_footnote_call: []
         matched_footnote_marker: []
         child_tmp: []
+        rule_hit
     }
 }
 
@@ -12835,6 +12866,7 @@ priv fn css_session_walk_subtree(
             if !has_body {
                 let doc_style = ComputedStyle.default()
                 doc_style.display = Display.Block
+                let doc_hits: Vec<u32> = []
                 if !has_html {
                     let h_matched: Vec<CssMatchedDecl> = []
                     if s.index.by_tag.lookup("html") is .Some(bi) {
@@ -12842,6 +12874,7 @@ priv fn css_session_walk_subtree(
                             let r = s.index.rules[rid.to_u64()]
                             if !r.is_ua && r.sel.compounds.len() == 1 && css_compound_is_plain(r.sel.compounds[0]) {
                                 css_push_rule_decls(mut h_matched, r)
+                                doc_hits.push(rid)
                             }
                         }
                     }
@@ -12852,6 +12885,7 @@ priv fn css_session_walk_subtree(
                             && r.sel.compounds[0].ids.is_empty() && r.sel.compounds[0].classes.is_empty()
                         {
                             css_push_rule_decls(mut h_matched, r)
+                            doc_hits.push(rid)
                         }
                     }
                     if !h_matched.is_empty() {
@@ -12874,6 +12908,7 @@ priv fn css_session_walk_subtree(
                         {
                             if !r.is_ua { has_author_body = true }
                             css_push_rule_decls(mut b_matched, r)
+                            doc_hits.push(rid)
                         }
                     }
                 }
@@ -12887,6 +12922,7 @@ priv fn css_session_walk_subtree(
                 if has_author_body || !has_html {
                     s.node_style[idx] = pool.intern(move doc_style)
                 }
+                css_mark_rule_hits(mut s.rule_hit, doc_hits.view_of())
             }
             if item.depth < CSS_MAX_DEPTH {
                 s.child_tmp.truncate(0)
@@ -12956,6 +12992,7 @@ priv fn css_session_walk_subtree(
             mut s.matched_first_letter,
             mut s.matched_footnote_call,
             mut s.matched_footnote_marker,
+            mut s.rule_hit,
         )
         let next_cp_scope = if defined_cp { item.node_id } else { item.cp_scope }
 
@@ -13194,6 +13231,8 @@ pub fn restyle_subtree_for_containers(
     let matched_first_letter: Vec<CssMatchedDecl> = []
     let matched_footnote_call: Vec<CssMatchedDecl> = []
     let matched_footnote_marker: Vec<CssMatchedDecl> = []
+    // Restyles under container queries do not track matched rules (CssStyleSession.rule_hit)
+    let no_rule_hit: Vec<u8> = []
     let ai = anc.len()
     while ai > 0 {
         ai -= 1
@@ -13225,6 +13264,7 @@ pub fn restyle_subtree_for_containers(
                 mut node_props, mut sig_cache, mut sig_entries, mut fast_elem_slots, mut fast_elem_entries,
                 mut main_ids, mut before_ids, mut after_ids, mut marker_ids, mut first_line_ids, mut first_letter_ids, mut footnote_call_ids, mut footnote_marker_ids,
                 mut matched_main, mut matched_before, mut matched_after, mut matched_marker, mut matched_first_line, mut matched_first_letter, mut matched_footnote_call, mut matched_footnote_marker,
+                mut no_rule_hit,
             )
         }
     }
@@ -13262,6 +13302,7 @@ pub fn restyle_subtree_for_containers(
             mut node_props, mut sig_cache, mut sig_entries, mut fast_elem_slots, mut fast_elem_entries,
             mut main_ids, mut before_ids, mut after_ids, mut marker_ids, mut first_line_ids, mut first_letter_ids, mut footnote_call_ids, mut footnote_marker_ids,
             mut matched_main, mut matched_before, mut matched_after, mut matched_marker, mut matched_first_line, mut matched_first_letter, mut matched_footnote_call, mut matched_footnote_marker,
+            mut no_rule_hit,
         )
         if item.depth < CSS_MAX_DEPTH {
             let cur_sid = styled.node_style[idx]
@@ -13659,4 +13700,204 @@ pub fn resolve_page_style(
         default_ml,
         landscape,
     )
+}
+
+// ============================================================================
+// Properties the engine does not read: one warning each per render
+// ============================================================================
+
+// Properties with no effect on a printed page (or that bloodpdf draws like Chrome without
+// reading them: empty-cells). Skipping them draws what Chrome draws, so they get no warning.
+// font-variation-settings and font-optical-sizing only pick values on a variable font's axes,
+// and the fonts bloodpdf embeds have none (Tailwind's preflight sets
+// `font-variation-settings: normal` on every page).
+const CSS_NO_PAPER_PROPS: str = ";font-variation-settings;font-optical-sizing;cursor;pointer-events;user-select;print-color-adjust;color-adjust;transition;transition-property;transition-duration;transition-timing-function;transition-delay;transition-behavior;font-smoothing;font-smooth;text-size-adjust;text-rendering;caret-color;accent-color;appearance;resize;touch-action;tap-highlight-color;touch-callout;overflow-scrolling;scrollbar-width;scrollbar-color;scrollbar-gutter;speak;empty-cells;"
+
+// Properties the cascade reads outside CSS_DECL_PROPS and CSS_BDR_PROPS (css_apply_declaration)
+const CSS_READ_EXTRA_PROPS: str = ";all;background-clip;-webkit-background-clip;box-decoration-break;-webkit-box-decoration-break;text-underline-offset;anchor-name;"
+
+// Whether the engine reads a property, or skipping it changes nothing on paper. `svg`: the
+// declaration may reach an SVG element, which also reads the SVG properties. Custom properties
+// are read through var(); -moz-, -ms- and -o- names Chrome ignores.
+pub fn css_prop_is_read(prop: str, svg: bool) -> bool {
+    if prop.starts_with("--") || prop.starts_with("-moz-") || prop.starts_with("-ms-") || prop.starts_with("-o-") {
+        return true
+    }
+    if packed_str_has(CSS_DECL_PROPS, prop) || packed_str_has(CSS_BDR_PROPS, prop) || packed_str_has(CSS_READ_EXTRA_PROPS, prop) {
+        return true
+    }
+    if prop.starts_with("-webkit-") {
+        // Prefixed names with no paper effect (-webkit-transition, -webkit-font-smoothing, ...),
+        // and -webkit-text-decoration*, which Chrome does not draw either.
+        let base = css_slice(prop, 8, prop.len())
+        return packed_str_has(CSS_NO_PAPER_PROPS, base) || base.starts_with("transition")
+            || base.starts_with("user-select") || base.starts_with("text-decoration")
+    }
+    if packed_str_has(CSS_NO_PAPER_PROPS, prop) || prop.starts_with("scroll-") || prop.starts_with("overscroll-") {
+        return true
+    }
+    let r = css_resolve_logical_prop(prop, false)
+    if packed_str_has(CSS_DECL_PROPS, r) || packed_str_has(CSS_BDR_PROPS, r) {
+        return true
+    }
+    svg && (packed_str_has(CSS_SVG_PRES_ATTRS, prop) || packed_str_has(SVG_PROP_NAMES, prop))
+}
+
+// Whether a value leaves an unread property at its initial value, so skipping the declaration
+// draws what Chrome draws: a CSS-wide reset, or `none` / `normal`, the initial value of nearly
+// every property the engine skips (Tailwind's preflight writes `font-feature-settings: normal`
+// on every page). font-synthesis: none is not its initial value.
+priv fn css_value_is_noop(prop: str, value: str) -> bool {
+    let v = std.text.ascii_lower_str(value.trim())
+    if v == "initial" || v == "unset" || v == "revert" || v == "revert-layer" { return true }
+    (v == "none" || v == "normal") && !prop.ends_with("font-synthesis")
+}
+
+priv fn css_note_unsupported(prop: str, svg: bool, mut checked: Vec<str>, mut warnings: Vec<str>) {
+    for c in checked {
+        if c == prop { return }
+    }
+    checked.push(prop.clone())
+    if css_prop_is_read(prop, svg) { return }
+    let msg = "unsupported CSS property: $prop"
+    for w in warnings {
+        if w == msg { return }
+    }
+    warnings.push(move msg)
+}
+
+// The property names of a style="" value with no comment, checked without parsing the values.
+priv fn css_note_inline_prop_names(text: str, svg: bool, mut checked: Vec<str>, mut warnings: Vec<str>) {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (css_is_space(text.byte(i)) || text.byte(i) == ';') { i += 1 }
+        let start = i
+        while i < n && text.byte(i) != ':' && text.byte(i) != ';' { i += 1 }
+        let name_end = i
+        let has_colon = i < n && text.byte(i) == ':'
+        if has_colon { i += 1 }
+        let value_start = i
+        // Skip the value: up to the next `;` outside quotes and brackets.
+        let depth: i32 = 0
+        let q: u8 = 0
+        while i < n {
+            let c = text.byte(i)
+            if q != 0 {
+                if c == '\\' { i += 1 } else if c == q { q = 0 }
+            } else if c == '"' || c == '\'' {
+                q = c
+            } else if c == '(' {
+                depth += 1
+            } else if c == ')' && depth > 0 {
+                depth -= 1
+            } else if c == ';' && depth == 0 {
+                break
+            }
+            i += 1
+        }
+        if has_colon {
+            let raw = css_slice(text, start, name_end).trim()
+            if !raw.is_empty() && !raw.starts_with("--") {
+                let name = std.text.ascii_lower_str(raw)
+                let value = css_slice(text, value_start, i)
+                let bang = for k in 0..value.len() { if value.byte(k) == '!' { break k } } else { value.len() }
+                if !css_value_is_noop(name, css_slice(value, 0, bang)) {
+                    css_note_unsupported(name, svg, mut checked, mut warnings)
+                }
+            }
+        }
+    }
+}
+
+// Adds a warning "unsupported CSS property: <name>" (once per name) for each property the
+// engine does not read in the author rules that an element or one of its pseudo-elements has
+// matched since the last call (rule_hit), so a caller can tell that the PDF may lack something
+// Chrome draws. A rule no element matches (most of a framework's style sheet) draws nothing in
+// Chrome either, so it does not warn. Call after each styling pass: a streamed table's later
+// rows can match rules for the first time. Page rules reach SVG elements too, so their SVG
+// properties count as read.
+pub fn CssStyleSession.warn_unsupported_props(mut s: CssStyleSession, mut warnings: Vec<str>) {
+    let checked: Vec<str> = []
+    for i in 0..s.rule_hit.len() {
+        if s.rule_hit[i] != RULE_HIT_NEW { continue }
+        s.rule_hit[i] = RULE_HIT_CHECKED
+        if s.index.rules[i].is_ua { continue }
+        for d in s.index.rules[i].declarations {
+            if css_value_is_noop(d.property, d.value) { continue }
+            if css_var_fallback_noop(d.property, d.value, s.index.rules.view_of()) { continue }
+            css_note_unsupported(d.property, true, mut checked, mut warnings)
+        }
+    }
+}
+
+// Whether a value is `var(--name, <fallback>)` with a no-op fallback (css_value_is_noop) and no
+// author rule sets --name, so the fallback is what applies. Tailwind v4's preflight writes
+// `font-feature-settings: var(--default-font-feature-settings, normal)` on every page.
+priv fn css_var_fallback_noop(prop: str, value: str, rules: [CssCompiledRule]) -> bool {
+    let v = value.trim()
+    if !v.starts_with("var(") || !v.ends_with(")") { return false }
+    let n = v.len()
+    let depth: i32 = 0
+    let comma: u64 = 0
+    for k in 4u64..(n - 1) {
+        let c = v.byte(k)
+        if c == '(' { depth += 1 }
+        else if c == ')' { if depth == 0 { return false }; depth -= 1 }
+        else if c == ',' && depth == 0 { comma = k; break }
+    }
+    if comma == 0 { return false }
+    let name = css_slice(v, 4, comma).trim()
+    if !css_value_is_noop(prop, css_slice(v, comma + 1, n - 1)) { return false }
+    for r in rules {
+        if r.is_ua || !r.has_custom_prop { continue }
+        for d in r.declarations {
+            if d.property == name { return false }
+        }
+    }
+    true
+}
+
+// Adds a warning "unsupported CSS property: <name>" (once per name) for each property the
+// engine does not read in the style="" attributes of the elements from `from_node` on. SVG
+// elements' style="" may also hold SVG properties. Each distinct style="" text is checked once
+// (the rows of a long table repeat them), and only the names are read.
+pub fn css_warn_unsupported_inline_props(dom: DomTree, from_node: u64, mut warnings: Vec<str>) {
+    let checked: Vec<str> = []
+    let checked_svg: Vec<str> = []
+    let seen_texts: Vec<str> = []
+    let style_id = for k in 0..dom.tag_pool.len() { if dom.tag_pool[k] == "style" { break k } } else { dom.tag_pool.len() }
+    if style_id >= dom.tag_pool.len() { return }
+    for i in from_node..dom.nodes.len() {
+        let n = dom.nodes[i]
+        if n.kind != NodeKind.Element || n.data_len == 0u32 { continue }
+        let a0 = n.data_start.to_u64()
+        let a1 = std.num.min(a0 + n.data_len.to_u64(), dom.attrs.len())
+        for ai in a0..a1 {
+            if dom.attrs[ai].name_id.to_u64() != style_id { continue }
+            let vs = dom.attrs[ai].val_start.to_u64()
+            let ve = vs + dom.attrs[ai].val_len.to_u64()
+            if ve > dom.text_buf.len() || ve == vs { continue }
+            let text: view str = dom.text_buf[vs..ve]
+            if !n.is_svg {
+                let seen = for t in seen_texts { if t == text { break true } } else { false }
+                if seen { continue }
+                if seen_texts.len() < 32 { seen_texts.push(text.to_owned()) }
+            }
+            if text.contains("/*") {
+                for d in parse_inline_declarations(text) {
+                    if css_value_is_noop(d.property, d.value) { continue }
+                    if n.is_svg {
+                        css_note_unsupported(d.property, true, mut checked_svg, mut warnings)
+                    } else {
+                        css_note_unsupported(d.property, false, mut checked, mut warnings)
+                    }
+                }
+            } else if n.is_svg {
+                css_note_inline_prop_names(text, true, mut checked_svg, mut warnings)
+            } else {
+                css_note_inline_prop_names(text, false, mut checked, mut warnings)
+            }
+        }
+    }
 }

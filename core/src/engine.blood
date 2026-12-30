@@ -269,7 +269,11 @@ priv fn render_dom_impl(
     fonts.set_forbid_std14(std_cfg.standard.requires_embedded_fonts())
     fonts.set_require_unicode(std_cfg.standard.requires_unicode())
 
-    let styled = compute_styles(dom, sheet, viewport_w, viewport_h)
+    let sess = CssStyleSession.new(sheet, viewport_w, viewport_h)
+    sess.style_initial(dom)
+    sess.warn_unsupported_props(mut warnings)
+    css_warn_unsupported_inline_props(dom, 0u64, mut warnings)
+    let styled = sess.into_styled_tree()
     sheet.rules = []
     let meta = build_doc_meta(dom, options)
 
@@ -579,6 +583,11 @@ priv fn sr_process_batch(
 
         let css = CssStyleSession.new(sheet, viewport_w, viewport_h)
         css.style_initial(dom)
+        // Added to r.warnings only if streaming starts: otherwise the whole document is
+        // rendered again and warns itself.
+        let css_warnings: Vec<str> = []
+        css.warn_unsupported_props(mut css_warnings)
+        css_warn_unsupported_inline_props(dom, 0u64, mut css_warnings)
         sheet.rules = []
 
         let styled = StyledTree {
@@ -652,6 +661,9 @@ priv fn sr_process_batch(
                 r.tbody_id = container_id
                 r.options.extra_css = ""
                 r.active = true
+                for w in move css_warnings {
+                    r.warnings.push(move w)
+                }
             }
         }
         if !r.active {
@@ -666,6 +678,9 @@ priv fn sr_process_batch(
     if std.mem.take(mut r.css) is .Some(css) {
         if std.mem.take(mut r.sess) is .Some(sess) {
             sess.style_batch(mut css, dom, container_id, batch_node_start, base_elem_index)
+            // A rule first matched by these rows warns now.
+            css.warn_unsupported_props(mut r.warnings)
+            css_warn_unsupported_inline_props(dom, batch_node_start.to_u64(), mut r.warnings)
             sess.tag_batch(mut r.tags, mut dom, batch_node_start, css)
             let ns = std.mem.take(mut css.node_style)
             let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
@@ -777,6 +792,8 @@ pub fn StreamingRenderer.finish_step_with_registries(
         if std.mem.take(mut r.css) is .Some(css) {
             if std.mem.take(mut r.sess) is .Some(sess) {
                 sess.style_trailing(mut css, dom, min_nid, r.tbody_id, row_off)
+                css.warn_unsupported_props(mut r.warnings)
+                css_warn_unsupported_inline_props(dom, min_nid.to_u64(), mut r.warnings)
                 sess.tag_batch(mut r.tags, mut dom, min_nid, css)
                 let ns = std.mem.take(mut css.node_style)
                 let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
