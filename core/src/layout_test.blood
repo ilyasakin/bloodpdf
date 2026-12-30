@@ -9361,3 +9361,26 @@ test "test_reg182_ellipsis_child_span_does_not_rewind_ellipsis_over_text" {
     }
     assert ell_x > 65.0
 }
+
+test "an empty inline box adds its strut to the line height" {
+    // Blink HandleOpenTag: every inline box on a line adds its strut, so an empty 40px span makes
+    // the line as tall as a 40px line, and an empty span raised by vertical-align raises the line
+    // top (Chrome: 28px instead of 15px). A line holding only empty boxes without inline padding,
+    // border or margin has no height (CSS 2.1 §9.4.2); a margin makes it a line.
+    let html = """
+    <html><head><style>body{margin:0;font:10pt Helvetica}p,div{margin:0}</style></head><body>
+    <p id="a">Line <span style="font-size:40pt"></span> after</p>
+    <p id="b">Plain line</p>
+    <p id="v">Line <span style="vertical-align:10pt"></span> after</p>
+    <div id="e"><span></span></div>
+    <div id="m"><span style="margin-left:10pt"></span></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    let a = lt_must_id(lo, "a").rect
+    let b = lt_must_id(lo, "b").rect
+    assert a.h > b.h * 3.0
+    assert lt_must_id(lo, "v").rect.h > b.h * 1.5
+    assert lt_approx(lt_must_id(lo, "e").rect.h, 0.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "m").rect.h, b.h, 0.01)
+}

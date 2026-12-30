@@ -5712,6 +5712,10 @@ priv enum InlineAtomKind {
     // A floated child element, or (ps_sid != STYLE_NONE) a floated ::before / ::after of element
     // node_id with style ps_sid and text ps_text
     Float { node_id: u32, float_kind: FloatKind, clear_kind: ClearKind, href: str, ps_sid: u32, ps_text: str }
+    // An inline box with no content (push_empty_inline_strut): no width of its own, but its strut
+    // (font metrics and line-height) counts in its line's height. `empty`: no inline-start/end
+    // padding, border or margin, so on its own it leaves the line empty (zero height).
+    Strut { empty: bool }
 }
 
 priv struct InlineAtom {
@@ -6768,6 +6772,65 @@ priv fn push_open_inline_chrome(
     rec
 }
 
+// An inline box with no content still opens a box on its line (Blink InlineLayoutAlgorithm::
+// HandleOpenTag): its strut (font metrics and line-height) counts in the line's height, so
+// `<span style="font-size:40px"></span>` makes its line taller. Inline-start/end padding, border
+// or margin make it content (Blink IsInlineBoxStartEmpty / IsInlineBoxEndEmpty): a line holding
+// only empty boxes without them has no height (CSS 2.1 §9.4.2). Padding and border are drawn by
+// the OpenInline / CloseInline atoms around it.
+priv fn push_empty_inline_strut(
+    mut atoms: Vec<InlineAtom>,
+    fonts: FontRegistry,
+    s: ComputedStyle,
+    sid: u32,
+    parent: ComputedStyle,
+    href: str,
+    avail_w: f64,
+) -> () {
+    let edged = s.padding_left.resolve(avail_w) + border_side_w(s.border_left) > 0.0
+        || s.padding_right.resolve(avail_w) + border_side_w(s.border_right) > 0.0
+    let has_margin = (!s.margin_left.is_auto() && s.margin_left.resolve(avail_w) != 0.0)
+        || (!s.margin_right.is_auto() && s.margin_right.resolve(avail_w) != 0.0)
+    let pctx = parent_font_ctx_of(fonts, parent)
+    let fid = fonts.resolve(s.font_family, s.font_weight, s.font_style)
+    let lh = resolve_line_height_for_font(fonts, fid, s)
+    atoms.push(InlineAtom {
+        kind: InlineAtomKind.Strut { empty: !edged && !has_margin }
+        props: extract_inline_props(s)
+        span_style_id: sid
+        dec_style_id: STYLE_NONE
+        font_id: fid
+        width: 0.0
+        ascent: fonts.ascent_pt(fid, s.font_size)
+        descent: -fonts.descent_pt(fid, s.font_size)
+        line_height: lh
+        css_line_height: lh
+        parent_font_size: pctx.font_size
+        parent_ascent: pctx.ascent
+        parent_descent: pctx.descent
+        parent_x_height: pctx.x_height
+        link_href: href.clone()
+        has_span_chrome: false
+        span_pad_left: 0.0
+        span_pad_right: 0.0
+        span_pad_top: 0.0
+        span_pad_bottom: 0.0
+        rel_dx: 0.0
+        rel_dy: 0.0
+    })
+}
+
+// Whether atoms[from..] hold anything but inline box boundaries and empty-box struts.
+priv fn inline_atoms_have_content(atoms: [InlineAtom], from: u64) -> bool {
+    for i in from..atoms.len() {
+        match atoms[i].kind {
+            InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } | InlineAtomKind.Strut { .. } => continue
+            _ => return true
+        }
+    }
+    false
+}
+
 priv fn push_close_inline_chrome(mut atoms: Vec<InlineAtom>, rec: OpenInlineRec) -> () {
     let end_w = if rec.is_rtl { rec.mar_l + rec.pad_l } else { rec.pad_r + rec.mar_r }
     let pctx = ParentFontCtx { font_size: rec.parent_font_size, ascent: rec.parent_ascent, descent: rec.parent_descent, x_height: rec.parent_x_height }
@@ -7553,6 +7616,9 @@ priv fn collect_inline_atoms_inner(
     let has_tall_strut = st_in.font_size > p_st_in.font_size + 0.01
         || st_in.resolved_line_height() > p_st_in.resolved_line_height() + 0.01
     let has_chrome = inline_has_chrome_w(st_in, avail_w) || is_inline_cb
+    // Where D-02 below puts its zero-width strut word (none: u64 max): an empty box turns it into
+    // its Strut atom
+    let tall_word_at = if !has_chrome && has_tall_strut { atoms.len() } else { 0xFFFF_FFFF_FFFF_FFFFu64 }
     let open_rec_opt: Option<OpenInlineRec> = if has_chrome {
         .Some(push_open_inline_chrome(mut state, fonts, mut atoms, sid, parent_sid, avail_w, href))
     } else {
@@ -7576,6 +7642,7 @@ priv fn collect_inline_atoms_inner(
             vpush_u32(mut state.inline_cb_stack, rec.span_id)
         }
     }
+    let content_start = atoms.len()
     let ub = state.styled.pool.styles[sid.to_u64()].unicode_bidi
     let bidi_close = ""
     if ub != UnicodeBidi.Normal {
@@ -7669,6 +7736,15 @@ priv fn collect_inline_atoms_inner(
 
     if state.styled.after_style_id(node_id).is_some() {
         push_inline_pseudo_atoms(mut state, mut fonts, mut atoms, node_id, sid, false, avail_w, avail_h, rel_cb_h, cb_is_rtl, href, mut cap_word_start)
+    }
+    if !inline_atoms_have_content(atoms.view_of(), content_start) {
+        if tall_word_at < atoms.len() && atoms[tall_word_at].kind is InlineAtomKind.Word { .. } {
+            // D-02 already gave the empty box its strut, as a zero-width word: make it a Strut, so
+            // it is not content and a block holding only empty boxes gets no line (no chrome here)
+            atoms[tall_word_at].kind = InlineAtomKind.Strut { empty: true }
+        } else {
+            push_empty_inline_strut(mut atoms, fonts, state.styled.pool.styles[sid.to_u64()], sid, state.styled.pool.styles[parent_sid.to_u64()], href, avail_w)
+        }
     }
     if !bidi_close.is_empty() {
         push_bidi_ctrl_atom(mut atoms, fonts, state.styled.pool.styles[sid.to_u64()], bidi_close)
@@ -7844,6 +7920,9 @@ priv fn has_cross_span_whitespace(src: [InlineAtom]) -> bool {
             InlineAtomKind.Tab { .. } | InlineAtomKind.Leader { .. } | InlineAtomKind.AtomicBox { .. } => {
                 prev_coll_space = false
             }
+            // Empty inline boxes need the pass: spaces next to them collapse, and a block holding
+            // only empty boxes drops their struts.
+            InlineAtomKind.Strut { .. } => return true
             _ => {}
         }
     }
@@ -7891,10 +7970,16 @@ priv fn normalize_cross_span_whitespace(move src: Vec<InlineAtom>) -> Vec<Inline
     let out: Vec<InlineAtom> = Vec.with_capacity<InlineAtom>(src.len())
     let prev_coll_space = false
     let prev_coll_nowrap = false
+    let seen_content = false
+    let seen_strut = false
     for a in move src {
         match a.kind {
             InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } | InlineAtomKind.SoftBreak | InlineAtomKind.Float { .. } => {
                 push_atom(mut out, move a)
+            }
+            InlineAtomKind.Strut { .. } => {
+                seen_strut = true
+                out.push(move a)
             }
             InlineAtomKind.HardBreak => {
                 // Remove any collapsible spaces immediately preceding a forced break (ignoring intervening close/open? stop at non-space)
@@ -7912,6 +7997,11 @@ priv fn normalize_cross_span_whitespace(move src: Vec<InlineAtom>) -> Vec<Inline
                 prev_coll_nowrap = false
             }
             InlineAtomKind.Space { collapsible, .. } => {
+                if collapsible && !seen_content && seen_strut {
+                    // a space after empty inline boxes at the block start collapses away, as at
+                    // any line start (the boxes stay for their struts)
+                    continue
+                }
                 if collapsible {
                     let cur_nowrap = a.props.white_space == WhiteSpace.Nowrap || a.props.white_space == WhiteSpace.Pre
                     if prev_coll_space {
@@ -7949,8 +8039,55 @@ priv fn normalize_cross_span_whitespace(move src: Vec<InlineAtom>) -> Vec<Inline
                 prev_coll_nowrap = false
             }
         }
+        if !seen_content && !out.is_empty() {
+            seen_content = match out[out.len() - 1u64].kind {
+                InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } | InlineAtomKind.SoftBreak
+                | InlineAtomKind.Float { .. } | InlineAtomKind.Strut { .. } => false
+                _ => true
+            }
+        }
+    }
+    if seen_strut {
+        empty_strut_fixup(mut out, seen_content)
     }
     out
+}
+
+// After empty inline boxes at the block end a collapsible space is trimmed like any line-end
+// space; with no content at all, boxes without inline padding, border or margin make no line
+// (CSS 2.1 §9.4.2), so their struts go.
+priv fn empty_strut_fixup(mut out: Vec<InlineAtom>, has_content: bool) -> () {
+    if !has_content {
+        let kept: Vec<InlineAtom> = Vec.with_capacity<InlineAtom>(out.len())
+        let all = std.mem.take(mut out)
+        for a in move all {
+            if !(a.kind is InlineAtomKind.Strut { empty: true }) {
+                kept.push(move a)
+            }
+        }
+        out = move kept
+        return
+    }
+    let k = out.len()
+    let seen_strut = false
+    while k > 0u64 {
+        match out[k - 1u64].kind {
+            InlineAtomKind.Strut { .. } => {
+                seen_strut = true
+                k = k - 1u64
+            }
+            InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } | InlineAtomKind.Float { .. } => {
+                k = k - 1u64
+            }
+            InlineAtomKind.Space { collapsible: true, .. } => {
+                if seen_strut {
+                    let _ = try { out.remove(k - 1u64)? } catch { std.NotFound { .. } => return }
+                }
+                return
+            }
+            _ => return
+        }
+    }
 }
 
 priv fn compute_atom_va_shift(
@@ -10464,7 +10601,7 @@ priv fn emit_ltr_line_atoms(
                 prev_emit_word_k = 0xFFFF_FFFF_FFFF_FFFFu64
                 k = k + 1u64
             }
-            InlineAtomKind.HardBreak | InlineAtomKind.SoftBreak | InlineAtomKind.Float { .. } => {
+            InlineAtomKind.HardBreak | InlineAtomKind.SoftBreak | InlineAtomKind.Float { .. } | InlineAtomKind.Strut { .. } => {
                 k = k + 1u64
             }
             InlineAtomKind.Word { .. } | InlineAtomKind.Space { .. } => {
@@ -11176,7 +11313,8 @@ priv fn emit_bidi_line_atoms(
         lk = lk - 1u64
         match atoms[placed[lk]].kind {
             InlineAtomKind.SoftBreak | InlineAtomKind.HardBreak | InlineAtomKind.Float { .. }
-            | InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } => continue
+            | InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. }
+            | InlineAtomKind.Strut { .. } => continue
             InlineAtomKind.Space { .. } | InlineAtomKind.Tab { .. } => {
                 l1_tail_start = atom_cp_starts[lk]
             }
