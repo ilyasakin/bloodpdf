@@ -352,6 +352,8 @@ pub struct DomTree {
     pub tag_pool: Vec<str>
     pub styles: Vec<str>
     pub meta: DocumentMeta
+    // Lay the document out in quirks mode (RenderOptions.quirks): Blink's line height quirk.
+    pub quirks: bool = false
 }
 
 pub fn DomTree.node_tag(tree: DomTree, node_id: u32) -> str {
@@ -4370,6 +4372,12 @@ pub struct RenderOptions {
     /// When false, `page_width`/`page_height` win (matching Chrome `preferCSSPageSize: false`),
     /// while CSS `@page` orientation and margins still apply.
     pub prefer_css_page_size: bool = true
+    /// Lay the document out the way Chrome does a page without `<!DOCTYPE html>` (quirks mode).
+    /// Only the line height quirk (quirks.spec.whatwg.org §3.3) is applied: a line box gets the
+    /// block's strut only from the block's own text, a `<br>` on an empty line or a list item.
+    /// Quirks-mode style rules (tables not inheriting font sizes, body and cell margins) are
+    /// left to the caller's CSS.
+    pub quirks: bool = false
     pub extra_css: str
     pub fonts: Vec<FontInput>
     pub title: str

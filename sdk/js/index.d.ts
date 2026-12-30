@@ -136,6 +136,11 @@ export interface RenderOptions {
   compress?: boolean;
   /** Include PDF structure tags for assistive technology (default: false). */
   tagged?: boolean;
+  /**
+   * Lay the document out in quirks mode, as Chrome does a page without `<!DOCTYPE html>` (default: false).
+   * Applies Blink's line height quirk only; quirks-mode style rules are the caller's CSS.
+   */
+  quirks?: boolean;
   /** ISO PDF standard compliance profile (e.g. `'pdfa-2b'`, `'pdfa-3a'`, `'pdfua-1'`). */
   pdfStandard?: PdfStandard;
   /** Embedded file attachments (`/EmbeddedFiles` + `/AF`) to include in this render. */
