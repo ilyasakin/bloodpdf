@@ -1996,6 +1996,10 @@ pub struct ComputedStyle {
     pub background_repeat: BackgroundRepeat
     pub isolation_isolate: bool = false
     pub vertical_align_offset: Length
+    // Quirks mode: margin-top is the UA stylesheet's quirky margin (Chromium html.css `__qem`:
+    // p, h1-h6, ul, ol, dl, menu, dir, blockquote, pre, listing, xmp, plaintext), which Blink
+    // drops where it collapses into the start of the body or a table cell.
+    pub margin_top_quirk: bool = false
     pub text_indent_pct: f64
     pub line_clamp: u32 = 0u32
     pub line_clamp_standard: bool = false
@@ -2682,6 +2686,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || !len_eq(a.background_position.y, b.background_position.y)
         || a.background_repeat != b.background_repeat
         || !len_eq(a.vertical_align_offset, b.vertical_align_offset)
+        || a.margin_top_quirk != b.margin_top_quirk
     {
         return false
     }
