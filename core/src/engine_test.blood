@@ -3154,3 +3154,44 @@ test "gh271 engine falls back to Standard 14 for WinAnsi chars missing from embe
     assert res.warnings.len() == 1u64
     assert res.warnings[0] == "no glyph for U+2212"
 }
+
+test "engine viewport units and width media queries use the page area" {
+    let html = """
+    <html><head><style>
+      @page { size: A4; margin: 72pt; }
+      body { margin: 0; }
+      .b { width: 50vw; height: 10pt; background: #ff0000; }
+      @media (min-width: 500pt) { .m::after { content: "WIDEVIEW"; } }
+      @media (max-width: 460pt) { .m::before { content: "PAGEAREA"; } }
+    </style></head><body>
+      <div class="b"></div><div class="m">x</div>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let bytes = res.pdf_bytes.view_of()
+    // Chrome's print viewport is the 451.5pt page area: 50vw = 225.75pt,
+    // not half the A4 page box.
+    assert engine_test_bytes_contains_ascii(bytes, "72 760.17 225.75 9.75 re")
+    assert engine_test_bytes_contains_ascii(bytes, "PAGEAREA")
+    assert !engine_test_bytes_contains_ascii(bytes, "WIDEVIEW")
+}
+
+test "engine @page lengths in vw are resolved on the paper before the page area is" {
+    // 10vw of the 480pt paper is 48pt: the layout's content box and the viewport come from the
+    // same 384pt page area as the pages, not from margins first read against another viewport.
+    let html = """
+    <html><head><style>
+      @page { size: 480pt 300pt; margin: 0 10vw; }
+      body { margin: 0; }
+      .a { height: 10pt; background: #ff0000; }
+      .b { width: 50vw; height: 10pt; background: #00ff00; }
+    </style></head><body><div class="a"></div><div class="b"></div></body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let bytes = render_html_to_pdf(html, opts).pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(bytes, "48 290.25 384 9.75 re")
+    assert engine_test_bytes_contains_ascii(bytes, "48 279.75 192 10.5 re")
+}

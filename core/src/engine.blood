@@ -12,57 +12,72 @@ namespace bloodpdf
 //         -> Font Subsetting -> Deterministic PDF 1.7 Bytes
 // ============================================================================
 
+// Chrome prints with the page area (page box minus @page margins, divided
+// by the print scale) as the viewport: vw/vh/vmin/vmax and width/height
+// media queries use it, as position: fixed boxes already do.
 priv fn parse_and_resolve_sheets(
     styles: [str],
     options: RenderOptions,
 ) -> (Stylesheet, f64, f64, f64, f64) {
-    let init_vw = if options.landscape { options.page_height } else { options.page_width }
-    let init_vh = if options.landscape { options.page_width } else { options.page_height }
-    let sheet = {
-        let sheets: Vec<Stylesheet> = []
-        let next_order: u32 = 1000u32
-
-        for i in 0..styles.len() {
-            let (sh, ord) = parse_stylesheet_with_order_vp(styles[i], next_order, init_vw, init_vh)
-            sheets.push(move sh)
-            next_order = ord
-        }
-        if !options.extra_css.is_empty() {
-            let (sh, ord) = parse_stylesheet_with_order_vp(options.extra_css, next_order, init_vw, init_vh)
-            sheets.push(move sh)
-            next_order = ord
-        }
-        let _ = next_order
-        merge_stylesheets(sheets)
-    }
-
-    let scale = normalize_print_scale(options.scale)
-    let page0 = measure_first_page(sheet, options)
-    // Like in Chrome, the viewport is in whole CSS pixels, rounded down. The size of the PDF page can be larger.
-    let raw0 = resolve_named_page_geometry_raw(sheet, options, 0u32, "", false, false)
-    let viewport = fixed_page_area(raw0.width / scale, raw0.height / scale)
-    let (viewport_w, viewport_h) = (viewport.w, viewport.h)
-    if std.f64.abs(viewport_w - init_vw) > 0.5 || std.f64.abs(viewport_h - init_vh) > 0.5 {
-        let vp_sheets: Vec<Stylesheet> = []
-        let vp_ord: u32 = 1000u32
-        for i in 0..styles.len() {
-            let (sh, ord) = parse_stylesheet_with_order_vp(styles[i], vp_ord, viewport_w, viewport_h)
-            vp_sheets.push(move sh)
-            vp_ord = ord
-        }
-        if !options.extra_css.is_empty() {
-            let (sh, ord) = parse_stylesheet_with_order_vp(options.extra_css, vp_ord, viewport_w, viewport_h)
-            vp_sheets.push(move sh)
-            vp_ord = ord
-        }
-        let _ = vp_ord
-        sheet = merge_stylesheets(vp_sheets)
-        if scale != 1.0 {
-            reparse_page_rules_for_paper(mut sheet, page0.width, page0.height)
-        }
+    let no_rules = Stylesheet { rules: [], page_rules: [], font_faces: [] }
+    let init_vp = print_viewport(no_rules, options)
+    let sheet = parse_sheets_for_viewport(styles, options.extra_css, init_vp.w, init_vp.h)
+    // Lengths in @page rules are relative to the paper: resolve them so before the page area
+    // (and with it the viewport and the layout's content box) is worked out from them.
+    reparse_first_page_rules_for_paper(mut sheet, options)
+    let vp = print_viewport(sheet, options)
+    // @page rules can change the page area: parse again with it when a sheet
+    // has something that depends on the viewport.
+    if (std.f64.abs(vp.w - init_vp.w) > 0.01 || std.f64.abs(vp.h - init_vp.h) > 0.01)
+        && sheets_depend_on_viewport(styles, options.extra_css)
+    {
+        sheet = parse_sheets_for_viewport(styles, options.extra_css, vp.w, vp.h)
+        reparse_first_page_rules_for_paper(mut sheet, options)
     }
     let (content_w, content_h) = resolve_page_content_area(sheet, options, 0u32, "", false)
-    (move sheet, viewport_w, viewport_h, content_w, content_h)
+    (move sheet, vp.w, vp.h, content_w, content_h)
+}
+
+// The viewport of the first page: its page area over the print scale, in whole CSS pixels
+// rounded down, as Chrome sizes it (and as position: fixed boxes see it). The flow gets the
+// rounded-up page area (resolve_page_content_area), so a box of 100vh fits on its page.
+priv fn print_viewport(sheet: Stylesheet, options: RenderOptions) -> Rect {
+    let scale = normalize_print_scale(options.scale)
+    let (w, h) = page_area_dimensions(sheet, options, 0u32, "", false)
+    fixed_page_area(w / scale, h / scale)
+}
+
+priv fn parse_sheets_for_viewport(styles: [str], extra_css: str, vw: f64, vh: f64) -> Stylesheet {
+    let sheets: Vec<Stylesheet> = []
+    let next_order: u32 = 1000u32
+    for i in 0..styles.len() {
+        let (sh, ord) = parse_stylesheet_with_order_vp(styles[i], next_order, vw, vh)
+        sheets.push(move sh)
+        next_order = ord
+    }
+    if !extra_css.is_empty() {
+        let (sh, ord) = parse_stylesheet_with_order_vp(extra_css, next_order, vw, vh)
+        sheets.push(move sh)
+        next_order = ord
+    }
+    let _ = next_order
+    merge_stylesheets(sheets)
+}
+
+// Resolve @page lengths against the first page's paper (its size before snapping).
+priv fn reparse_first_page_rules_for_paper(mut sheet: Stylesheet, options: RenderOptions) {
+    if sheet.page_rules.is_empty() { return }
+    let raw0 = resolve_named_page_geometry_raw(sheet, options, 0u32, "", false, false)
+    reparse_page_rules_for_paper(mut sheet, raw0.width, raw0.height)
+}
+
+priv fn sheets_depend_on_viewport(styles: [str], extra_css: str) -> bool {
+    for i in 0..styles.len() {
+        if css_text_depends_on_viewport(styles[i]) {
+            return true
+        }
+    }
+    css_text_depends_on_viewport(extra_css)
 }
 
 priv fn register_doc_fonts(

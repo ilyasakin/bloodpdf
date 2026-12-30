@@ -4164,3 +4164,11 @@ test "th internal center td nowrap img border and tables reset webkit center" {
     assert css_test_approx(im.border_left.width, 1.5) && im.border_left.style == BorderStyle.Solid
     assert st.style_of(css_find_id(tree, "im0")).border_left.style == BorderStyle.None
 }
+
+test "css text depends on viewport only with media rules or viewport units" {
+    assert css_text_depends_on_viewport(".a { width: 50vw }")
+    assert css_text_depends_on_viewport(".a { height: 10.5VH }")
+    assert css_text_depends_on_viewport(".a { font-size: 2vmin }")
+    assert css_text_depends_on_viewport("@media print and (min-width: 400px) { a { color: red } }")
+    assert !css_text_depends_on_viewport(".a { width: 50%; color: navy; overflow: visible }")
+}

@@ -2487,23 +2487,24 @@ export function generateStress50Html(rowCount = 2150, badgeLabel = '50+ PAGE') {
       font-weight: 700;
       font-size: 6.7pt;
     }
-    @media (max-width: 195mm) {
+    /* Width breakpoints are page-area widths (the print viewport): paper width minus the 24mm of side margins. */
+    @media (max-width: 171mm) {
       thead th { font-size: 6.3pt; padding: 4pt 3.5pt; }
       tbody td { font-size: 6.6pt; padding: 2.8pt 3.5pt; }
     }
-    @media (max-width: 165mm) {
+    @media (max-width: 141mm) {
       .banner { flex-direction: column; align-items: flex-start; gap: 3pt; padding: 7pt 9pt; }
       .banner h1 { font-size: 9.5pt; }
       thead th { font-size: 5.7pt; padding: 3.5pt 2.5pt; }
       tbody td { font-size: 6pt; padding: 2.4pt 2.5pt; }
       td.mono { white-space: normal; }
     }
-    @media (min-width: 245mm) {
+    @media (min-width: 221mm) {
       body { font-size: 8.6pt; }
       thead th { font-size: 7.6pt; padding: 6pt 7pt; }
       tbody td { font-size: 8pt; padding: 4pt 7pt; }
     }
-    @media (min-width: 340mm) {
+    @media (min-width: 316mm) {
       body { font-size: 9.4pt; }
       thead th { font-size: 8.2pt; padding: 7pt 9pt; }
       tbody td { font-size: 8.8pt; padding: 4.8pt 9pt; }

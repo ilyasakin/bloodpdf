@@ -5460,6 +5460,27 @@ pub fn reparse_page_rules_for_paper(mut sheet: Stylesheet, paper_w: f64, paper_h
     }
 }
 
+// Whether parsing `css` gives a different result for another viewport size:
+// it has an @media rule or a number with a viewport unit (vw, vh, vmin, ...).
+pub fn css_text_depends_on_viewport(css: str) -> bool {
+    let n = css.len()
+    let i: u64 = 0
+    while i + 1u64 < n {
+        let b = css.byte(i)
+        if b == '@' && i + 6u64 <= n && std.text.ascii_lower_str(css_slice(css, i, i + 6u64)) == "@media" {
+            return true
+        }
+        if ((b >= '0' && b <= '9') || b == '.') && i + 2u64 < n && (css.byte(i + 1u64) | 0x20u8) == 'v' {
+            let u = css.byte(i + 2u64) | 0x20u8
+            if u == 'w' || u == 'h' || u == 'm' {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
 pub fn parse_stylesheet_with_order_vp(css: str, start_order: u32, vw_pt: f64, vh_pt: f64) -> (Stylesheet, u32) {
     let clean = css_strip_comments(css)
     let rules: Vec<CssRule> = []
