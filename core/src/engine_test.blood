@@ -2052,3 +2052,113 @@ test "adversarial security bypasses and v170 regression guards" {
 
 
 
+
+// Warnings that start with "unsupported CSS property: ", in order, without that prefix.
+priv fn engine_test_unsupported(res: RenderResult) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in res.warnings {
+        if w.starts_with("unsupported CSS property: ") {
+            let b = std.bytes.Bytes.new()
+            for i in 26u64..w.len() { b.push_byte(w.byte(i)) }
+            out.push(std.text.from_utf8_lossy(b.view_of()))
+        }
+    }
+    out
+}
+
+test "engine warns once per render for each CSS property it does not read" {
+    let html = """
+    <html><head><style>
+      .a { zoom: 2; color: oklch(0.5 0.1 200); cursor: pointer; transition: all 1s; -webkit-font-smoothing: antialiased; filter: blur(1px) }
+      .b { zoom: 1; mask-image: linear-gradient(red, blue); --brand: red; -moz-user-select: none }
+      .c { -webkit-line-clamp: 2; user-select: none; print-color-adjust: exact; -webkit-print-color-adjust: exact; will-change: transform; pointer-events: none; text-size-adjust: 100%; -webkit-text-decoration: underline; font-variation-settings: normal }
+      .d { margin-inline-start: 4px; border-block-end-color: red; inset-inline-end: 0; inline-size: 10px; scroll-margin-top: 4px; text-underline-offset: 2px; font-feature-settings: normal; text-shadow: none; zoom: initial }
+      svg rect { fill: red; paint-order: stroke }
+      @media screen { .a { backdrop-filter: blur(2px) } }
+    </style></head><body>
+      <p class="a" style="writing-mode: vertical-rl; zoom: 2; background-repeat: space">x</p>
+      <p class="b">b</p><p class="c">c</p><p class="d">d</p>
+      <svg width="10" height="10"><rect width="10" height="10" style="fill: blue; stroke-width: 2; shape-rendering: crispEdges"/></svg>
+      <table><tr><td style="font-feature-settings: normal !important; text-wrap: balance">y</td><td style="font-feature-settings: 'tnum'">z</td></tr></table>
+    </body></html>
+    """
+    let res = render_html_to_pdf(html, RenderOptions.default())
+    let u = engine_test_unsupported(res)
+    // Matched rules first, then style="" attributes; each name once.
+    // A value that leaves the property at its initial value (none, normal, initial) does not
+    // warn, and does not hide a later value that is not.
+    assert u.len() == 6
+    assert u[0] == "zoom"
+    assert u[1] == "mask-image"
+    assert u[2] == "writing-mode"
+    assert u[3] == "shape-rendering"
+    assert u[4] == "text-wrap"
+    assert u[5] == "font-feature-settings"
+}
+
+test "engine warns only for unread CSS properties in rules an element matches" {
+    // A framework sheet holds many rules no element uses: Chrome draws nothing for them either.
+    let html = """
+    <html><head><style>
+      .text-balance { text-wrap: balance }
+      .zoomed { zoom: 2 }
+      p:hover { zoom: 2 }
+      input::placeholder { mask-image: none }
+      .used { color: red; font-feature-settings: var(--default-font-feature-settings, normal) }
+    </style></head><body><p class="used">x</p></body></html>
+    """
+    let res = render_html_to_pdf(html, RenderOptions.default())
+    assert engine_test_unsupported(res).is_empty()
+    // A rule matched by one element only, by a pseudo-element, or by the document node standing
+    // in for a missing <html> warns.
+    let used = """
+    <style>
+      html { zoom: 1 }
+      .one { writing-mode: vertical-lr }
+      .q::before { content: "a"; mask-image: linear-gradient(red, blue) }
+      li::marker { text-emphasis-style: dot }
+      .f::first-letter { hanging-punctuation: first }
+      .never::after { content: "b"; backdrop-filter: blur(1px) }
+      :root { --fvn: tabular-nums }
+      p { font-variant-numeric: var(--fvn, normal); font-feature-settings: var(--unset-ffs, normal) }
+    </style>
+    <p>a</p><p class="one">b</p><p class="q">c</p><ul><li>d</li></ul><p class="f">e</p>
+    """
+    let r2 = render_html_to_pdf(used, RenderOptions.default())
+    let u = engine_test_unsupported(r2)
+    // var(--x, normal) is a no-op only when no rule sets --x
+    assert u.len() == 6
+    assert u[0] == "zoom"
+    assert u[1] == "writing-mode"
+    assert u[2] == "mask-image"
+    assert u[3] == "text-emphasis-style"
+    assert u[4] == "hanging-punctuation"
+    assert u[5] == "font-variant-numeric"
+}
+
+test "engine warns for unread CSS properties first used by the late rows of a streamed table" {
+    // Rows after the first batch are styled batch by batch: a rule or a style="" they use first
+    // still warns, when that batch is styled (before the rule after the table, matched at the end).
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<html><head><style>td { padding: 2px } .tail { zoom: 2 } .late { writing-mode: vertical-rl } .none { text-wrap: balance }</style></head><body><table><tbody>")
+    for i in 1..401u64 {
+        if i == 333u64 {
+            sb.push_str("<tr class=\"late\"><td>R")
+        } else if i == 350u64 || i == 399u64 {
+            sb.push_str("<tr><td style=\"shape-outside: circle()\">R")
+        } else {
+            sb.push_str("<tr><td>R")
+        }
+        sb.push_u64(i)
+        sb.push_str("</td></tr>")
+    }
+    sb.push_str("</tbody></table><p class=\"tail\" style=\"hanging-punctuation: first\">tail</p></body></html>")
+    let res = render_html_to_pdf(std.text.from_utf8_lossy(sb.view_of()), RenderOptions.default())
+    assert res.page_count >= 3u32
+    let u = engine_test_unsupported(res)
+    assert u.len() == 4
+    assert u[0] == "writing-mode"
+    assert u[1] == "shape-outside"
+    assert u[2] == "zoom"
+    assert u[3] == "hanging-punctuation"
+}
