@@ -203,6 +203,13 @@ priv struct Paginator {
     reserved_bottom: f64
     page_is_empty: bool
     last_break_was_forced: bool = false
+    // Total end margin dropped at page breaks so far.
+    cut_margins: f64 = 0.0
+    // Room at the end of one page that a last child must leave free (see R2-PAG-06).
+    end_reserve: f64 = 0.0
+    end_reserve_page: u32 = 0u32
+    // The room is kept by breaking before the very last line, whatever `orphans` says.
+    end_reserve_splits_lines: bool = false
     abs_cb_page: u32
     abs_cb_y: f64
     abs_cb_orig_y: f64
@@ -1223,7 +1230,8 @@ priv fn flush_ready_pages(
 
 priv fn Paginator.remaining_h(p: Paginator) -> f64 {
     let pg = p.pages[p.cur_page.to_u64()]
-    std.f64.max(0.0, pg.fragment_h - pg.footnote_h - p.reserved_bottom - p.cursor_y)
+    let held = if p.cur_page == p.end_reserve_page { p.end_reserve } else { 0.0 }
+    std.f64.max(0.0, pg.fragment_h - pg.footnote_h - p.reserved_bottom - held - p.cursor_y)
 }
 
 priv fn Paginator.page_content_h(p: Paginator) -> f64 {
@@ -2243,6 +2251,261 @@ priv fn min_keep_height_for_next(b: LayoutBox, style_pool: StylePool, edge_pool:
     std.f64.min(b.rect.h, max_cap)
 }
 
+// A page holds what overflows it by less than this (rounding of layout units).
+priv const FIT_SLACK: f64 = 0.02
+// How far a page is cut short to keep a line that ends at its end off that page.
+priv const BREAK_BEFORE_END: f64 = 0.1
+
+// Where the last line or other content of a box ends, without the end margins below it.
+// With `at_break`: the end of what a page must not hold for its last break in the box.
+priv fn last_content_end(b: LayoutBox, at_break: bool, style_pool: StylePool, edge_pool: EdgePool, depth: u32) -> f64 {
+    let e = edge_pool.edges[b.edges_id.to_u64()]
+    let st = style_pool.styles[b.style_id.to_u64()]
+    let is_column = b.kind == BoxKind.Flex
+        && (st.flex_direction == FlexDirection.Column || st.flex_direction == FlexDirection.ColumnReverse)
+    let bottom = b.rect.y + b.rect.h
+    if at_break && b.kind == BoxKind.Block && (has_definite_block_size(st) || (b.children.is_empty() && b.run_len == 0u16)) {
+        // Before the box: what ends there still fits.
+        return b.rect.y + BREAK_BEFORE_END
+    }
+    if (b.kind != BoxKind.Block && !is_column) || b.children.is_empty()
+        || e.border.bottom + e.padding.bottom > 0.0 || has_definite_block_size(st) || depth >= MAX_PAGINATE_DEPTH
+    {
+        return bottom
+    }
+    if at_break && all_children_are_text_lines(b) {
+        // Moving one line of a short paragraph would leave a widow: move all of it.
+        let first = std.num.min(b.children.len(), std.num.max(st.orphans.to_u64(), 1u64))
+        if b.children.len() < first + st.widows.to_u64() {
+            return b.children[first - 1u64].rect.y + b.children[first - 1u64].rect.h
+        }
+    }
+    let end = b.rect.y
+    for ch in b.children {
+        let cst = style_pool.styles[ch.style_id.to_u64()]
+        if cst.position == Position.Absolute || cst.position == Position.Fixed { continue }
+        if cst.float != FloatKind.None { return bottom }
+        end = std.f64.max(end, last_content_end(ch, at_break, style_pool, edge_pool, depth + 1u32))
+    }
+    std.f64.min(end, bottom)
+}
+
+// Whether some lines are all that a box holds, however deep. When its end does not fit,
+// there is no other place to break it than between those lines.
+priv fn holds_only_lines(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, depth: u32) -> bool {
+    if b.kind != BoxKind.Block || depth >= MAX_PAGINATE_DEPTH { return false }
+    if all_children_are_text_lines(b) { return b.children.len() >= 2u64 }
+    if b.children.len() != 1u64 { return false }
+    let e = edge_pool.edges[b.children[0].edges_id.to_u64()]
+    let st = style_pool.styles[b.children[0].style_id.to_u64()]
+    e.border.bottom + e.padding.bottom <= 0.0 && !has_definite_block_size(st)
+        && st.break_inside != BreakValue.Avoid && !st.clone_decoration
+        && holds_only_lines(b.children[0], style_pool, edge_pool, depth + 1u32)
+}
+
+priv fn single_line_height(st: ComputedStyle) -> f64 {
+    if st.line_height_is_mult { st.font_size * st.line_height } else { st.line_height }
+}
+
+priv fn is_flex_row(b: LayoutBox, st: ComputedStyle) -> bool {
+    b.kind == BoxKind.Flex && (st.flex_direction == FlexDirection.Row || st.flex_direction == FlexDirection.RowReverse)
+}
+
+// The height of a box up to its last content, without its end padding and border and
+// however far it is stretched.
+priv fn content_height(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, depth: u32) -> f64 {
+    let st = style_pool.styles[b.style_id.to_u64()]
+    if b.children.is_empty() && b.run_len > 0u16 && !has_definite_block_size(st) {
+        let e = edge_pool.edges[b.edges_id.to_u64()]
+        let line_h = single_line_height(st)
+        let used = e.border.top + e.padding.top + line_h
+        let max_h = b.rect.h - e.padding.bottom - e.border.bottom
+        return if max_h - used < line_h * 0.5 { max_h } else { used }
+    }
+    if is_flex_row(b, st) && !has_definite_block_size(st) && depth < MAX_PAGINATE_DEPTH {
+        let h = 0.0
+        for ch in b.children {
+            h = std.f64.max(h, ch.rect.y - b.rect.y + content_height(ch, style_pool, edge_pool, depth + 1u32))
+        }
+        return h
+    }
+    if b.kind != BoxKind.Block || b.children.is_empty() || has_definite_block_size(st) || depth >= MAX_PAGINATE_DEPTH {
+        return last_content_end(b, false, style_pool, edge_pool, depth) - b.rect.y
+    }
+    let e = edge_pool.edges[b.edges_id.to_u64()]
+    let end = b.rect.y + e.border.top + e.padding.top
+    for ch in b.children {
+        let cst = style_pool.styles[ch.style_id.to_u64()]
+        if cst.position == Position.Absolute || cst.position == Position.Fixed { continue }
+        if cst.float != FloatKind.None { return b.rect.h }
+        end = std.f64.max(end, last_content_end(ch, false, style_pool, edge_pool, depth + 1u32))
+    }
+    std.f64.min(b.rect.h, end - b.rect.y)
+}
+
+// Where a box and the end margins below it end.
+priv fn margin_end(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, depth: u32) -> f64 {
+    let e = edge_pool.edges[b.edges_id.to_u64()]
+    let end = b.rect.y + b.rect.h + std.f64.max(0.0, e.margin.bottom)
+    if b.kind != BoxKind.Block || b.children.is_empty() || e.border.bottom + e.padding.bottom > 0.0
+        || depth >= MAX_PAGINATE_DEPTH || has_definite_block_size(style_pool.styles[b.style_id.to_u64()])
+    {
+        return end
+    }
+    std.f64.max(end, margin_end(b.children[b.children.len() - 1u64], style_pool, edge_pool, depth + 1u32))
+}
+
+// The height of a flex item before stretching. `used`: the height up to its last content.
+priv fn natural_height(b: LayoutBox, used: f64, style_pool: StylePool, edge_pool: EdgePool) -> f64 {
+    let e = edge_pool.edges[b.edges_id.to_u64()]
+    if has_definite_block_size(style_pool.styles[b.style_id.to_u64()]) { return b.rect.h }
+    let is_row = is_flex_row(b, style_pool.styles[b.style_id.to_u64()])
+    let end = b.rect.y + used
+    for ch in b.children {
+        let cst = style_pool.styles[ch.style_id.to_u64()]
+        if cst.position == Position.Absolute || cst.position == Position.Fixed { continue }
+        // A stretched row stretches its own items along.
+        if is_row { continue }
+        end = std.f64.max(end, margin_end(ch, style_pool, edge_pool, 0u32))
+    }
+    std.f64.min(b.rect.h, end - b.rect.y + e.padding.bottom + e.border.bottom)
+}
+
+// Whether a flex row has made the item higher than its content needs.
+priv fn is_stretched(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool) -> bool {
+    let used = content_height(b, style_pool, edge_pool, 0u32)
+    natural_height(b, used, style_pool, edge_pool) < b.rect.h - FIT_SLACK
+}
+
+// Whether a flex item passes the page end only with its end padding and the empty part
+// it is stretched by.
+priv fn only_stretch_overflows(b: LayoutBox, avail: f64, style_pool: StylePool, edge_pool: EdgePool) -> bool {
+    content_height(b, style_pool, edge_pool, 0u32) <= avail + FIT_SLACK && is_stretched(b, style_pool, edge_pool)
+}
+
+// How far down the box its first forced break is, or its height.
+priv fn forced_break_offset(b: LayoutBox, style_pool: StylePool, page_name: str, depth: u32) -> f64 {
+    if depth < MAX_PAGINATE_DEPTH {
+        for i in 0..b.children.len() {
+            let ch = b.children[i]
+            if !subtree_has_forced_break_depth(ch, style_pool, page_name, depth) { continue }
+            let st = style_pool.styles[ch.style_id.to_u64()]
+            if is_forced_break(st.break_before) || st.page_name != page_name { return ch.rect.y - b.rect.y }
+            return ch.rect.y - b.rect.y + forced_break_offset(ch, style_pool, page_name, depth + 1u32)
+        }
+    }
+    b.rect.h
+}
+
+// Whether `avail` leaves room for no more than the leading edges of the box. A flex
+// box also starts too late when all its items fit but its end does not.
+// `keep`: whether `break-inside: avoid` counts.
+priv fn Paginator.starts_too_late(p: Paginator, b: LayoutBox, avail: f64, keep: bool, in_row: bool, depth: u32) -> bool {
+    let is_flex = b.kind == BoxKind.Flex
+    if b.rect.h <= avail + FIT_SLACK || depth >= MAX_PAGINATE_DEPTH {
+        return false
+    }
+    let st = p.style_pool.styles[b.style_id.to_u64()]
+    if is_atomic_kind(b.kind)
+        || (keep && st.break_inside == BreakValue.Avoid && forced_break_offset(b, p.style_pool, p.cur_page_name, 0u32) > avail + FIT_SLACK)
+    {
+        return true
+    }
+    if (b.kind != BoxKind.Block && !is_flex) || st.clone_decoration {
+        return false
+    }
+    if in_row && only_stretch_overflows(b, avail, p.style_pool, p.edge_pool) {
+        return false
+    }
+    let e = p.edge_pool.edges[b.edges_id.to_u64()]
+    let bot_inset = e.border.bottom + e.padding.bottom
+    let is_definite = has_definite_block_size(st)
+    if b.children.is_empty() {
+        // The box holds its only line itself. Stretching can make it higher than that line.
+        let line_h = single_line_height(st)
+        let line_end = e.border.top + e.padding.top + line_h
+        let fits_box = b.rect.h - bot_inset - line_end < line_h * 0.5
+        return b.run_len > 0u16 && (line_end > avail + FIT_SLACK || (!is_definite && fits_box))
+    }
+    let is_row = is_flex_row(b, st)
+    let rem = avail
+    if !is_definite && bot_inset > 0.0 && !is_row {
+        // Its end border and padding take the last content to the next page with them.
+        let end = b.rect.y
+        let brk = b.rect.y
+        for ch in b.children {
+            end = std.f64.max(end, last_content_end(ch, false, p.style_pool, p.edge_pool, depth + 1u32))
+            brk = std.f64.max(brk, last_content_end(ch, true, p.style_pool, p.edge_pool, depth + 1u32))
+        }
+        let is_stretched = in_row && b.rect.h - bot_inset - (end - b.rect.y) > FIT_SLACK
+        if !is_stretched && end - b.rect.y <= avail + FIT_SLACK {
+            if holds_only_lines(b, p.style_pool, p.edge_pool, depth) { return false }
+            rem = brk - b.rect.y - BREAK_BEFORE_END
+        }
+    }
+    if all_children_are_text_lines(b) {
+        let n = b.children.len()
+        let first = std.num.min(n, std.num.max(st.orphans.to_u64(), 1u64))
+        let last = b.children[first - 1u64]
+        return last.rect.y + last.rect.h - b.rect.y > rem + FIT_SLACK
+    }
+    let items_fit = is_flex && !is_definite && (is_row || b.rect.h - bot_inset > avail + FIT_SLACK)
+    let checked = false
+    for i in 0..b.children.len() {
+        let ch = b.children[i]
+        let cst = p.style_pool.styles[ch.style_id.to_u64()]
+        if cst.position == Position.Absolute || cst.position == Position.Fixed { continue }
+        if cst.float != FloatKind.None { return false }
+        let top = ch.rect.y - b.rect.y
+        if !checked || (is_row && top < rem) {
+            // The space above a flex item can stay behind: the page breaks after it.
+            let inset = e.border.top + e.padding.top
+            let can_part = is_flex && inset <= rem + FIT_SLACK && top > inset + FIT_SLACK
+            if (!checked && top > rem + FIT_SLACK)
+                || p.starts_too_late(ch, rem - top, keep, is_row, depth + 1u32) {
+                if !can_part { return true }
+                if !is_row { return false }
+                items_fit = false
+            }
+            if !is_flex { return false }
+            checked = true
+        }
+        if items_fit && top + ch.rect.h > rem + FIT_SLACK {
+            // A row can stretch an item past its content. An item that ends below the page
+            // by itself breaks before its last content instead.
+            let used = content_height(ch, p.style_pool, p.edge_pool, depth + 1u32)
+            items_fit = is_row && used <= rem - top + FIT_SLACK
+                && natural_height(ch, used, p.style_pool, p.edge_pool) <= rem - top + FIT_SLACK
+        }
+        if !items_fit && !is_row { return false }
+    }
+    checked && items_fit
+}
+
+// Continues the space before a flex item after a page break. `rem` of it was left on
+// the page before. The margins go on, but what remains of the gap between items does not.
+priv fn Paginator.carry_item_margins(mut p: Paginator, item: LayoutBox, space: f64, row_gap: f64, rem: f64) {
+    let start_margin = p.edge_pool.edges[item.edges_id.to_u64()].margin.top
+    let end_margin = space - row_gap - start_margin
+    let kept = if rem >= end_margin + row_gap {
+        space - rem
+    } else {
+        std.f64.max(0.0, start_margin + std.f64.max(0.0, end_margin - rem))
+    }
+    let added: u32 = 0u32
+    while kept > 0.0 && kept >= p.remaining_h() - FIT_SLACK && added < 256u32 && p.page_content_h() >= 1.0 {
+        kept = kept - p.remaining_h()
+        p.advance_page()
+        added += 1u32
+    }
+    if kept <= 0.0 { return }
+    p.cursor_y = p.cursor_y + kept
+    // The item can only start here if some of it fits below the margin.
+    if p.starts_too_late(item, p.remaining_h(), false, false, 0u32) {
+        p.advance_page()
+    }
+}
+
 priv fn strip_slice_style_and_edges(
     style_id: u32,
     edges_id: u32,
@@ -2426,7 +2689,7 @@ priv fn Paginator.place_atomic(mut p: Paginator, move box: LayoutBox, x_offset: 
         let (proj_h, _, _, _) = p.project_box_footnotes(box, cur_pg.footnote_h, cur_pg.footnote_inner_h, cur_pg.footnotes.len())
         fn_growth = std.f64.max(0.0, proj_h - cur_pg.footnote_h)
     }
-    if box.rect.h + fn_growth > rem + 0.5 && !p.page_is_empty {
+    if box.rect.h + fn_growth > rem + FIT_SLACK && !p.page_is_empty {
         p.advance_page()
     }
     let page_idx = p.cur_page
@@ -2515,7 +2778,7 @@ priv fn Paginator.place_abs_slot(
             && st.break_inside != BreakValue.Avoid
             && p.depth < MAX_PAGINATE_DEPTH
             && (!box.children.is_empty() || box.kind == BoxKind.Block)
-        if can_frag && local_y + box.rect.h > frag_h + 0.5 && local_y >= -0.5 {
+        if can_frag && local_y + box.rect.h > frag_h + FIT_SLACK && local_y >= -0.5 {
             let saved_page = p.cur_page
             let saved_name = p.cur_page_name.clone()
             let saved_y = p.cursor_y
@@ -2720,7 +2983,7 @@ priv fn apply_float_clearance(
         p.page_is_empty = fl_y <= p.continuation_top + 0.5 && p.pages[fl_pg.to_u64()].boxes.is_empty()
         let extra = std.f64.max(0.0, c_rect_y - fl_orig_end)
         if !p.page_is_empty && !is_forced_break(c_eff_bb) {
-            if extra > p.remaining_h() + 0.5 {
+            if extra > p.remaining_h() + FIT_SLACK {
                 p.advance_page()
             } else if extra > 0.0 {
                 p.cursor_y = p.cursor_y + extra
@@ -2759,7 +3022,7 @@ priv fn place_float_parallel(
     if !cleared {
         let gap = c_rect_y - prev_end_y
         if !p.page_is_empty && !is_forced_break(c_eff_bb) {
-            if gap > p.remaining_h() + 0.5 {
+            if gap > p.remaining_h() + FIT_SLACK {
                 p.advance_page()
             } else if gap > 0.0 {
                 p.cursor_y = p.cursor_y + gap
@@ -2923,6 +3186,8 @@ priv struct PlaceFrame {
     bot_inset: f64
     laid_h: f64
     has_explicit_h: bool
+    is_flex: bool
+    row_gap: f64
     orphans: u64
     widows: u64
     draw_chrome: bool
@@ -2943,6 +3208,8 @@ priv struct PlaceFrame {
     prev_abs_y: f64
     prev_abs_orig_y: f64
     trailing_margin: f64
+    cut_margins_before: f64
+    held_before: Option<f64>
     prev_child_end_y: f64
     child_start_ys: Vec<f64>
     child_end_ys: Vec<f64>
@@ -3060,7 +3327,7 @@ priv fn step_place_frame(
                         let lh = frame.child_end_ys[cur + fit] - frame.child_start_ys[cur + fit]
                         let (next_fh, next_fi, next_fc, _) = p.project_slot_footnotes(frame.child_slots[cur + fit], proj_fn_h, proj_fn_inner, proj_fn_cnt)
                         let rem_eff = std.f64.max(0.0, rem - (next_fh - base_fn_h))
-                        if used + g + lh <= rem_eff + 0.5 {
+                        if used + g + lh <= rem_eff + FIT_SLACK {
                             used = used + g + lh
                             proj_fn_h = next_fh
                             proj_fn_inner = next_fi
@@ -3151,14 +3418,20 @@ priv fn step_place_frame(
                 // PAG-02: If a sibling's margin-top exceeds remaining page space (and no forced
                 // break-before overrides it), break to the next page and truncate the margin.
                 if !p.page_is_empty && !is_forced_break(c_eff_bb) {
-                    if gap > p.remaining_h() + 0.5 {
+                    let rem = p.remaining_h()
+                    if gap > rem + FIT_SLACK {
                         p.advance_page()
+                        if frame.is_flex {
+                            if frame.child_slots[i] is .Some(child) {
+                                p.carry_item_margins(child, gap, if i == 0u64 { 0.0 } else { frame.row_gap }, rem)
+                            }
+                        }
                     } else if gap > 0.0 {
                         p.cursor_y = p.cursor_y + gap
                     } else if gap < 0.0 {
                         p.cursor_y = if p.cursor_y < 0.0 { p.cursor_y + gap } else { std.f64.max(0.0, p.cursor_y + gap) }
                     }
-                } else if i == 0u64 && p.cur_page == 0u32 && p.page_is_empty && gap > 0.0 && gap <= p.remaining_h() {
+                } else if i == 0u64 && p.page_is_empty && gap > 0.0 && gap <= p.remaining_h() {
                     p.cursor_y = p.cursor_y + gap
                 }
             }
@@ -3172,7 +3445,7 @@ priv fn step_place_frame(
                 frame.child_start_ys.view_of(), frame.child_end_ys.view_of(), frame.child_keep_hs.view_of(),
                 frame.child_brk_before.view_of(), frame.child_brk_after.view_of(), frame.child_is_flow.view_of(),
             )
-            if keep_h > 0.0 && keep_h > p.remaining_h() + 0.5 && keep_h <= p.page_content_h() + 0.5 {
+            if keep_h > 0.0 && keep_h > p.remaining_h() + FIT_SLACK && keep_h <= p.page_content_h() + FIT_SLACK {
                 p.advance_page()
             }
         }
@@ -3182,18 +3455,31 @@ priv fn step_place_frame(
         if !p.page_is_empty
             && frame.bot_inset > 0.0
             && !frame.clone_decoration
-            && !frame.has_explicit_h
+            && (!frame.has_explicit_h || (p.cur_page == frame.slice_start_page
+                && frame.slice_start_y + frame.laid_h - frame.bot_inset <= p.cursor_y + p.remaining_h() + 0.01))
             && frame.child_is_flow[i]
             && !is_forced_break(c_eff_bb)
             && next_flow_child_idx(frame.child_is_flow.view_of(), i + 1u64, frame.child_count) == frame.child_count
         {
-            let has_prior_in_slice = !(p.cur_page == frame.slice_start_page && p.cursor_y <= frame.slice_start_y + frame.top_inset + 0.5)
+            // The page then breaks at the last place it can: inside the child when that has one.
             let rem_now = p.remaining_h()
-            if has_prior_in_slice
-                && c_rect_h <= rem_now + 0.5
-                && (c_rect_h + frame.trailing_margin + frame.bot_inset) > rem_now + 0.5
+            let content_h = c_rect_h
+            let break_h = c_rect_h
+            let splits_lines = false
+            if frame.child_slots[i] is .Some(child) {
+                splits_lines = next_flow_child_idx(frame.child_is_flow.view_of(), 0u64, frame.child_count) == i
+                    && holds_only_lines(child, p.style_pool, p.edge_pool, 0u32)
+                content_h = std.f64.max(0.0, last_content_end(child, false, p.style_pool, p.edge_pool, 0u32) - c_rect_y)
+                break_h = std.f64.max(0.0, last_content_end(child, !splits_lines, p.style_pool, p.edge_pool, 0u32) - c_rect_y)
+            }
+            if content_h <= rem_now + FIT_SLACK
+                && (c_rect_h + frame.trailing_margin + frame.bot_inset) > rem_now + FIT_SLACK
             {
-                p.advance_page()
+                let held = if p.cur_page == p.end_reserve_page { p.end_reserve } else { 0.0 }
+                frame.held_before = .Some(held)
+                p.end_reserve = held + rem_now - std.f64.max(0.0, break_h - BREAK_BEFORE_END)
+                p.end_reserve_page = p.cur_page
+                p.end_reserve_splits_lines = splits_lines
             }
         }
 
@@ -3209,6 +3495,12 @@ priv fn step_place_frame(
             .Some((frame.h_inset, frame.content_x, frame.is_rtl)),
             fixed_boxes, mut fonts, images,
         ) {
+            // Flexing has already set the size of an item. What is left of it at a page
+            // break continues on the next page, unlike the end margin of a plain block.
+            if frame.is_flex && !frames.is_empty() {
+                let top = frames.len() - 1u64
+                frames[top].has_explicit_h = true
+            }
             let cf: Option<PlaceFrame> = try { .Some(frames.pop()?) } catch { std.NotFound { .. } => .None }
             return move cf
         }
@@ -3245,6 +3537,10 @@ priv fn Paginator.place_box_iterative(
                 continue
             }
 
+            if frame.held_before is .Some(held) {
+                p.end_reserve = held
+                p.end_reserve_splits_lines = false
+            }
             if p.cur_page == frame.max_page_idx && frame.max_page_y > p.cursor_y {
                 p.cursor_y = frame.max_page_y
             }
@@ -3261,14 +3557,20 @@ priv fn Paginator.place_box_iterative(
             }
             // The final child's margin has no following sibling to supply
             // its gap. Keep only the part inside the parent's content box.
+            // A margin that meets the end of the page is cut there.
             if !p.page_is_empty {
-                p.cursor_y += std.f64.min(frame.trailing_margin, p.remaining_h())
+                let kept = std.f64.min(frame.trailing_margin, p.remaining_h())
+                p.cursor_y += kept
+                if !frame.has_explicit_h {
+                    p.cut_margins += std.f64.max(0.0, frame.trailing_margin - kept)
+                }
             }
+            let cut_margin = if frame.has_explicit_h { 0.0 } else { p.cut_margins - frame.cut_margins_before }
             // PAG-03: If a fragmentable container with explicit height/min-height extends
             // past its children's consumed height (across 1 or more pages), consume the full
             // remaining explicit height across continuation pages. For auto-height containers
             // staying on one page, preserve normal-flow height (e.g. relative top:-N pull-up).
-            let target_before_bot = std.f64.max(0.0, frame.laid_h - frame.bot_inset)
+            let target_before_bot = std.f64.max(0.0, frame.laid_h - frame.bot_inset - cut_margin)
             if target_before_bot > 0.5 && (frame.has_explicit_h || p.cur_page == frame.slice_start_page) {
                 let consumed = 0.0
                 if p.cur_page == frame.slice_start_page {
@@ -3284,10 +3586,10 @@ priv fn Paginator.place_box_iterative(
                     }
                     consumed = consumed + std.f64.max(0.0, p.cursor_y - p.continuation_top)
                 }
-                if target_before_bot > consumed + 0.5 {
+                if target_before_bot > consumed + FIT_SLACK {
                     let extra = target_before_bot - consumed
                     let rem_here = p.remaining_h()
-                    if extra <= rem_here + 0.5 {
+                    if extra <= rem_here + FIT_SLACK {
                         p.cursor_y = p.cursor_y + extra
                         p.page_is_empty = false
                     } else {
@@ -3295,7 +3597,7 @@ priv fn Paginator.place_box_iterative(
                         p.page_is_empty = false
                         extra = extra - rem_here
                         let added: u32 = 0u32
-                        while extra > 0.5 && added < 256u32 && p.page_content_h() >= 1.0 {
+                        while extra > FIT_SLACK && added < 256u32 && p.page_content_h() >= 1.0 {
                             p.advance_page()
                             let step_h = std.f64.min(extra, p.remaining_h())
                             p.cursor_y = p.cursor_y + step_h
@@ -3309,7 +3611,7 @@ priv fn Paginator.place_box_iterative(
             p.continuation_top = frame.outer_top
             p.reserved_bottom = frame.outer_bottom
             if frame.bot_inset > 0.0 {
-                if frame.bot_inset > p.remaining_h() + 0.5 && !p.page_is_empty {
+                if frame.bot_inset > p.remaining_h() + FIT_SLACK && !p.page_is_empty {
                     p.advance_page()
                 }
                 p.cursor_y = p.cursor_y + frame.bot_inset
@@ -3378,6 +3680,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
     let brk_after = BreakValue.Auto
     let brk_inside = BreakValue.Auto
     let flex_dir = FlexDirection.Row
+    let row_gap = 0.0
     let box_h = 0.0
     let box_has_explicit_h = false
     let empty_block_can_frag = false
@@ -3413,6 +3716,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
             brk_after = effective_break_after(box, p.style_pool, 0u32)
             brk_inside = p.style_pool.styles[sid].break_inside
             flex_dir = p.style_pool.styles[sid].flex_direction
+            row_gap = p.style_pool.styles[sid].row_gap
             clone_decoration = p.style_pool.styles[sid].clone_decoration
             box_orphans = std.num.max(1u64, p.style_pool.styles[sid].orphans.to_u64())
             box_widows = std.num.max(1u64, p.style_pool.styles[sid].widows.to_u64())
@@ -3420,7 +3724,8 @@ priv fn Paginator.try_dispatch_or_push_frame(
                 || p.style_pool.styles[sid].overflow != Overflow.Visible
                 || p.style_pool.styles[sid].opacity < 0.999
             box_h = box.rect.h
-            box_has_explicit_h = !p.style_pool.styles[sid].height.is_auto() || !p.style_pool.styles[sid].min_height.is_auto()
+            box_has_explicit_h = has_definite_block_size(p.style_pool.styles[sid])
+                || (p.parallel_flow && frames.is_empty() && is_stretched(box, p.style_pool, p.edge_pool))
             own_mt = effective_margin_top(box, p.style_pool, p.edge_pool, 0u32)
             box_laid_w = box_laid_page_w(box, p.extras.view_of(), p.laid_page_w)
             // R2-PAG-05: Always collapse redundant forced break-before/break-after on first/last-child chains
@@ -3528,7 +3833,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
     }
 
     // Fast path: box (plus any footnotes it carries) fits completely on current page with no internal forced breaks
-    if !has_forced && box_h + box_fn_growth <= rem + 0.5 {
+    if !has_forced && box_h + box_fn_growth <= rem + FIT_SLACK {
         p.place_atomic_slot(mut slot, x_offset)
         if is_named_participant {
             p.cur_page_committed = true
@@ -3537,7 +3842,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
         return false
     }
     // CSS GCPM 3: footnote-policy: block keeps the whole paragraph together with its footnote on the next page
-    if !has_forced && box_fn_block_policy && all_text && !p.page_is_empty && box_h + box_fn_growth <= page_h + 0.5 {
+    if !has_forced && box_fn_block_policy && all_text && !p.page_is_empty && box_h + box_fn_growth <= page_h + FIT_SLACK {
         p.advance_page()
         p.place_atomic_slot(mut slot, x_offset)
         if is_named_participant {
@@ -3549,7 +3854,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
 
     // PAG-10: break-inside: avoid on a block taller than remaining space MUST break
     // before the block on a non-empty page, even when taller than one full page.
-    if !has_forced && brk_inside == BreakValue.Avoid && !p.page_is_empty && box_h > rem + 0.5 {
+    if !has_forced && brk_inside == BreakValue.Avoid && !p.page_is_empty && box_h > rem + FIT_SLACK {
         p.advance_page()
         if maybe_relayout_slot_for_cur_page(mut p, mut slot, frames.view_of(), cur_frame_inset_opt, mut fonts, images) {
             if slot is .Some(b) {
@@ -3559,7 +3864,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
         }
         rem = p.remaining_h()
         page_h = p.page_content_h()
-        if box_h <= rem + 0.5 {
+        if box_h <= rem + FIT_SLACK {
             p.place_atomic_slot(mut slot, x_offset)
             if is_named_participant {
                 p.cur_page_committed = true
@@ -3569,11 +3874,43 @@ priv fn Paginator.try_dispatch_or_push_frame(
         }
     }
 
+    // Nothing but the edge of the box would stay on this page, or a flex box would
+    // leave only its end margin or padding for the next one: move it as a whole.
+    if !p.page_is_empty && !p.pages[p.cur_page.to_u64()].boxes.is_empty() {
+        // The rest of the page can also be held for the end of an enclosing box.
+        let moves = rem <= FIT_SLACK && p.end_reserve > 0.0 && p.cur_page == p.end_reserve_page
+        if !moves {
+            if slot is .Some(b) {
+                moves = p.starts_too_late(b, rem, true, p.parallel_flow && frames.is_empty(), 0u32)
+                    && !p.starts_too_late(b, page_h, true, false, 0u32)
+            }
+        }
+        if moves {
+            p.advance_page()
+            if maybe_relayout_slot_for_cur_page(mut p, mut slot, frames.view_of(), cur_frame_inset_opt, mut fonts, images) {
+                if slot is .Some(b) {
+                    box_h = b.rect.h
+                    box_laid_w = box_laid_page_w(b, p.extras.view_of(), p.pages[p.cur_page.to_u64()].content_w)
+                }
+            }
+            rem = p.remaining_h()
+            page_h = p.page_content_h()
+            if !has_forced && box_h <= rem + FIT_SLACK {
+                p.place_atomic_slot(mut slot, x_offset)
+                if is_named_participant {
+                    p.cur_page_committed = true
+                }
+                p.ensure_page_for_side(brk_after)
+                return false
+            }
+        }
+    }
+
     // PAG-03: Non-monolithic empty explicit-height blocks (or single-run explicit-height
     // blocks whose first line fits in remaining space) fragment cleanly across pages.
-    if empty_block_can_frag && box_h > rem + 0.5
+    if empty_block_can_frag && box_h > rem + FIT_SLACK
         && (p.depth + frames.len().to_u32()) < MAX_PAGINATE_DEPTH
-        && (brk_inside != BreakValue.Avoid || box_h > page_h + 0.5)
+        && (brk_inside != BreakValue.Avoid || box_h > page_h + FIT_SLACK)
     {
         let first_line_fits = true
         if slot is .Some(b) {
@@ -3581,12 +3918,12 @@ priv fn Paginator.try_dispatch_or_push_frame(
                 let st_b = p.style_pool.styles[b.style_id.to_u64()]
                 let lh_pt = if st_b.line_height_is_mult { st_b.font_size * st_b.line_height } else { st_b.line_height }
                 let be = p.edge_pool.edges[b.edges_id.to_u64()]
-                if be.border.top + be.padding.top + lh_pt > rem + 0.5 {
+                if be.border.top + be.padding.top + lh_pt > rem + FIT_SLACK {
                     first_line_fits = false
                 }
             }
         }
-        if first_line_fits || box_h > page_h + 0.5 {
+        if first_line_fits || box_h > page_h + FIT_SLACK {
             if !first_line_fits && !p.page_is_empty {
                 p.advance_page()
             }
@@ -3601,10 +3938,10 @@ priv fn Paginator.try_dispatch_or_push_frame(
     if (p.depth + frames.len().to_u32()) >= MAX_PAGINATE_DEPTH
         || is_atomic_kind(kind)
         || is_empty_kids
-        || (!has_forced && brk_inside == BreakValue.Avoid && box_h <= page_h + 0.5)
-        || (has_col_rules && box_h <= page_h + 0.5)
+        || (!has_forced && brk_inside == BreakValue.Avoid && box_h <= (if p.page_is_empty { rem } else { page_h }) + FIT_SLACK)
+        || (has_col_rules && box_h <= page_h + FIT_SLACK)
     {
-        if !p.page_is_empty && box_h > rem + 0.5 {
+        if !p.page_is_empty && box_h > rem + FIT_SLACK {
             p.advance_page()
             let _ = maybe_relayout_slot_for_cur_page(mut p, mut slot, frames.view_of(), cur_frame_inset_opt, mut fonts, images)
         }
@@ -3736,6 +4073,8 @@ priv fn Paginator.try_dispatch_or_push_frame(
         bot_inset: info.bot_inset
         laid_h: box_h
         has_explicit_h: box_has_explicit_h
+        is_flex: kind == BoxKind.Flex
+        row_gap
         orphans: box_orphans
         widows: box_widows
         draw_chrome: info.draw_chrome
@@ -3756,6 +4095,8 @@ priv fn Paginator.try_dispatch_or_push_frame(
         prev_abs_y
         prev_abs_orig_y
         trailing_margin: info.trailing_margin
+        cut_margins_before: p.cut_margins
+        held_before: .None
         prev_child_end_y: info.content_rect_y
         child_start_ys: move child_start_ys
         child_end_ys: move child_end_ys
@@ -3817,7 +4158,7 @@ priv fn Paginator.place_text_block(
     while idx < total_lines || remaining_height > 0.5 {
         let slice_top_inset = if is_first_slice || clone_decoration { top_inset } else { 0.0 }
         let rem = p.remaining_h()
-        if is_first_slice && total_lines == 0u64 && slice_top_inset > rem + 0.5 && !p.page_is_empty {
+        if is_first_slice && total_lines == 0u64 && slice_top_inset > rem + FIT_SLACK && !p.page_is_empty {
             p.advance_page()
             continue
         }
@@ -3833,11 +4174,11 @@ priv fn Paginator.place_text_block(
         while idx + fit < total_lines {
             let lh = gaps[idx + fit] + (if line_slots[idx + fit] is .Some(lb) { lb.rect.h } else { 0.0 })
             let is_final_line = idx + fit + 1u64 == total_lines
-            let is_box_end_here = is_final_line && remaining_height <= rem + 0.5
+            let is_box_end_here = is_final_line && remaining_height <= rem + FIT_SLACK
             let extra_bot = if is_box_end_here || clone_decoration { bot_inset } else { 0.0 }
             let (next_fh, next_fi, next_fc, _) = p.project_slot_footnotes(line_slots[idx + fit], proj_fn_h, proj_fn_inner, proj_fn_cnt)
             let rem_eff = std.f64.max(0.0, rem - (next_fh - base_fn_h))
-            if used + lh + extra_bot <= rem_eff + 0.5 {
+            if used + lh + extra_bot <= rem_eff + FIT_SLACK {
                 used = used + lh
                 proj_fn_h = next_fh
                 proj_fn_inner = next_fi
@@ -3848,7 +4189,7 @@ priv fn Paginator.place_text_block(
                 // When the final line itself fits without bot_inset, break before the final line
                 // (never strand an empty padding-only fragment on the next page, and do not push
                 // the entire block to the next page on orphans when at least 1 line already fits!).
-                if !clone_decoration && is_final_line && bot_inset > 0.0 && used + lh <= rem_eff + 0.5 {
+                if !clone_decoration && is_final_line && bot_inset > 0.0 && used + lh <= rem_eff + FIT_SLACK {
                     overflowed_only_bot_inset = true
                 }
                 break
@@ -3856,7 +4197,8 @@ priv fn Paginator.place_text_block(
         }
 
         // Enforce orphans rule (unless breaking solely to avoid stranding block-end padding/border!)
-        if fit < orphans && idx + fit < total_lines && !p.page_is_empty && !(overflowed_only_bot_inset && fit >= 1u64) {
+        if fit < orphans && idx + fit < total_lines && !p.page_is_empty
+            && !(fit >= 1u64 && (overflowed_only_bot_inset || (p.end_reserve_splits_lines && p.cur_page == p.end_reserve_page))) {
             gaps[idx] = 0.0
             p.advance_page()
             continue
@@ -3884,7 +4226,7 @@ priv fn Paginator.place_text_block(
         // Cap blank continuations for pathological CSS heights. Always
         // finish paginating the actual lines, regardless of this bound.
         let is_last_slice = (idx + fit) >= total_lines
-            && (remaining_height <= rem + 0.5 || p.page_content_h() < 1.0
+            && (remaining_height <= rem + FIT_SLACK || p.page_content_h() < 1.0
                 || p.cur_page - first_page >= 10000u32)
         let slice_bot_inset = if is_last_slice || clone_decoration { bot_inset } else { 0.0 }
 
@@ -4215,7 +4557,7 @@ priv fn mc_pag_split_box_vertical(
     if avail_h <= 0.5 && !must_progress {
         return (.None, .Some(move item))
     }
-    if item.rect.h <= avail_h + 0.5 {
+    if item.rect.h <= avail_h + FIT_SLACK {
         return (.Some(move item), .None)
     }
     let st = p.style_pool.styles[item.style_id.to_u64()]
@@ -4277,7 +4619,7 @@ priv fn mc_pag_split_box_vertical(
         let ch = item.children[fit]
         let g = std.f64.max(0.0, ch.rect.y - prev_y)
         let extra_b = if fit + 1u64 == n { bot_inset } else { 0.0 }
-        if used + g + ch.rect.h + extra_b <= avail_h + 0.5 {
+        if used + g + ch.rect.h + extra_b <= avail_h + FIT_SLACK {
             used = used + g + ch.rect.h
             prev_y = ch.rect.y + ch.rect.h
             fit += 1u64
@@ -4407,12 +4749,12 @@ priv fn mc_pag_greedy_fill(
             0.0
         }
         let splittable = mc_pag_can_split_box(b, style_pool, edges) && avoid_extra <= 0.0
-        if has_item && col_h + gap_y + ih + avoid_extra > target_h + 0.5 {
+        if has_item && col_h + gap_y + ih + avoid_extra > target_h + FIT_SLACK {
             if splittable {
                 let rem_here = target_h - col_h - gap_y
                 if rem_here > 0.5 && rem_here < ih - 0.5 {
                     let rem_h = ih - rem_here
-                    while rem_h > target_h + 0.5 && cols <= mc_cols + 4u64 {
+                    while rem_h > target_h + FIT_SLACK && cols <= mc_cols + 4u64 {
                         cols += 1u64
                         rem_h = rem_h - target_h
                     }
@@ -4428,9 +4770,9 @@ priv fn mc_pag_greedy_fill(
             if min_over < 0.0 || over < min_over { min_over = over }
             cols += 1u64
             col_h = ih
-        } else if !has_item && splittable && ih > target_h + 0.5 && target_h > 0.5 {
+        } else if !has_item && splittable && ih > target_h + FIT_SLACK && target_h > 0.5 {
             let rem_h = ih - target_h
-            while rem_h > target_h + 0.5 && cols <= mc_cols + 4u64 {
+            while rem_h > target_h + FIT_SLACK && cols <= mc_cols + 4u64 {
                 cols += 1u64
                 rem_h = rem_h - target_h
             }
@@ -4443,7 +4785,7 @@ priv fn mc_pag_greedy_fill(
         prev_mb = im.bottom
         prev_ba = st.break_after
     }
-    if has_item && prev_mb > 0.0 && col_h + prev_mb > target_h + 0.5 {
+    if has_item && prev_mb > 0.0 && col_h + prev_mb > target_h + FIT_SLACK {
         let over = col_h + prev_mb - target_h
         if min_over < 0.0 || over < min_over { min_over = over }
     }
@@ -4517,7 +4859,7 @@ priv fn Paginator.place_multicol_container(
                 } else {
                     0.0
                 }
-                if gap + sh > avail_here + 0.5 && (placed_anything || !p.page_is_empty) {
+                if gap + sh > avail_here + FIT_SLACK && (placed_anything || !p.page_is_empty) {
                     break
                 }
                 if std.mem.take(mut item_slots[idx]) is .Some(span_box) {
@@ -4564,7 +4906,7 @@ priv fn Paginator.place_multicol_container(
                     first_splittable = mc_pag_can_split_box(cb, p.style_pool, p.edge_pool)
                 }
             }
-            if (placed_anything || !p.page_is_empty) && !first_splittable && first_h > seg_avail + 0.5 {
+            if (placed_anything || !p.page_is_empty) && !first_splittable && first_h > seg_avail + FIT_SLACK {
                 break
             }
 
@@ -4678,7 +5020,7 @@ priv fn Paginator.place_multicol_container(
                 }
 
                 let col_rem = target_h - (col_y - col_top_y) - gap_y
-                let overflows_col = ih + avoid_extra > col_rem + 0.5
+                let overflows_col = ih + avoid_extra > col_rem + FIT_SLACK
 
                 // R2-PAG-11: Split splittable items across column or page boundaries!
                 if overflows_col && item_splittable && avoid_extra <= 0.0 {
@@ -5169,6 +5511,10 @@ priv fn band_can_fragment_in(
         }
         let item_avail = avail_h - rel_y
         if item.rect.h <= item_avail + 0.5 { continue }
+        if only_stretch_overflows(item, item_avail, style_pool, edge_pool) {
+            any_splittable_overflow = true
+            continue
+        }
         if !item_has_splittable_content(item, style_pool, edge_pool, 0u32) {
             return false
         }
@@ -5179,6 +5525,12 @@ priv fn band_can_fragment_in(
         any_splittable_overflow = true
     }
     any_splittable_overflow
+}
+
+// `calc-size(auto, …)` leaves `height` auto, but its result is still a set size
+// that later fragments have to fill.
+priv fn has_definite_block_size(st: ComputedStyle) -> bool {
+    !st.height.is_auto() || !st.min_height.is_auto() || st.calc_height.is_some()
 }
 
 priv fn Paginator.place_banded_container(
@@ -5206,8 +5558,8 @@ priv fn Paginator.place_banded_container(
     }
     let container_avoid = p.style_pool.styles[box.style_id.to_u64()].break_inside == BreakValue.Avoid
     let parallel = box.kind == BoxKind.Grid
-        || box.rect.h > p.page_content_h() + 0.5
-        || (!container_avoid && any_splittable_child && box.rect.h > p.remaining_h() + 0.5)
+        || box.rect.h > p.page_content_h() + FIT_SLACK
+        || (!container_avoid && any_splittable_child && box.rect.h > p.remaining_h() + FIT_SLACK)
     let positioned: Vec<LayoutBox> = []
     if parallel {
         p.stream_defer_depth += 1u32
@@ -5319,13 +5671,13 @@ priv fn Paginator.place_banded_container(
         // overflow remaining_h() and their items have internal break opportunities.
         let can_split_band = !container_avoid
             && !p.page_is_empty
-            && (band_gap + band_h) > p.remaining_h() + 0.5
+            && (band_gap + band_h) > p.remaining_h() + FIT_SLACK
             && band_can_fragment_in(
                 child_slots.view_of(), order[pos..end_pos], band_start_y,
                 p.remaining_h() - (if bands_on_page > 0u64 || is_first_slice { band_gap } else { 0.0 }),
                 p.style_pool, p.edge_pool,
             )
-        let fragment = parallel && (band_h > p.page_content_h() + 0.5 || can_split_band)
+        let fragment = parallel && (band_h > p.page_content_h() + FIT_SLACK || can_split_band)
         if forced_before {
             if bands_on_page > 0u64 || !p.page_is_empty || is_side_break(band_brk_before) {
                 banded_break_slice(
@@ -5334,7 +5686,7 @@ priv fn Paginator.place_banded_container(
                     mut is_first_slice, mut bands_on_page,
                 )
             }
-        } else if !fragment && !p.page_is_empty && (band_gap + band_h) > p.remaining_h() + 0.5 {
+        } else if !fragment && !p.page_is_empty && (band_gap + band_h) > p.remaining_h() + FIT_SLACK {
             banded_break_slice(
                 mut p, box, x_offset, draw_chrome, top_inset, BreakValue.Auto,
                 mut slice_start_page, mut slice_start_y, mut slice_box_start_idx,
@@ -5381,7 +5733,7 @@ priv fn Paginator.place_banded_container(
         // R2-PAG-16: Only definite height/min-height reserves remaining block-size across
         // fragments; auto-height grids shrink to placed row heights without inflating by truncated row-gap.
         let st_g = p.style_pool.styles[box.style_id.to_u64()]
-        let has_explicit_h = !st_g.height.is_auto() || !st_g.min_height.is_auto()
+        let has_explicit_h = has_definite_block_size(st_g)
         if has_explicit_h {
             let remaining = start_y + box.rect.h
             for pg in start_page..p.cur_page {
@@ -6368,7 +6720,7 @@ priv fn place_table_emit_captions(
         let cap_mt = std.f64.max(0.0, cap_m.top)
         let cap_mb = std.f64.max(0.0, cap_m.bottom)
         let cap_h = cap.rect.h
-        if allow_break && (cap_mt + cap_h) > p.remaining_h() + 0.5 && !p.page_is_empty {
+        if allow_break && (cap_mt + cap_h) > p.remaining_h() + FIT_SLACK && !p.page_is_empty {
             p.advance_page()
         }
         let page_idx = p.cur_page
@@ -6931,12 +7283,12 @@ priv fn Paginator.place_table(
         && row_can_fragment_in(p, body_rows[0], avail_for_first_row)
     if !p.page_is_empty
         && ((first_tb_avoid_h > 0.0
-                && (top_cap_h + table_top_inset + thead_h + first_tb_avoid_h) > p.remaining_h() + 0.5)
-            || ((top_cap_h + table_top_inset + thead_h + first_keep_h) > p.remaining_h() + 0.5
+                && (top_cap_h + table_top_inset + thead_h + first_tb_avoid_h) > p.remaining_h() + FIT_SLACK)
+            || ((top_cap_h + table_top_inset + thead_h + first_keep_h) > p.remaining_h() + FIT_SLACK
                 && (first_row_avoid
                     || (!first_row_can_split_here
                         && (thead_h > 0.0 || top_cap_h > 0.0
-                            || (table_top_inset + first_keep_h) <= p.page_content_h() + 0.5)))))
+                            || (table_top_inset + first_keep_h) <= p.page_content_h() + FIT_SLACK)))))
     {
         p.advance_page()
     }
@@ -6986,7 +7338,7 @@ priv fn Paginator.place_table(
         }
         let row_avoid = row_brk_inside == BreakValue.Avoid || need_group_h > row.rect.h + spacing_v + 0.5
         let fit_need_h = std.f64.max(row.rect.h, need_group_h - trail_sp_trim)
-        let fits_here = (fit_need_h + reserve_tfoot_h) <= p.remaining_h() + 0.5
+        let fits_here = (fit_need_h + reserve_tfoot_h) <= p.remaining_h() + FIT_SLACK
         let can_break_here = rows_on_page > 0u64 || (!p.page_is_empty && !table_started_on_empty_page)
         let row_frag = row_is_fragmentable(row)
         let can_start_frag = row_frag && row_can_fragment_in(p, row, p.remaining_h() - reserve_tfoot_h)
@@ -7008,7 +7360,7 @@ priv fn Paginator.place_table(
             table_started_on_empty_page = true
         }
 
-        let row_fits_now = (row.rect.h + (if reserve_tfoot_h > 0.0 { spacing_v } else { 0.0 }) + reserve_tfoot_h) <= p.remaining_h() + 0.5
+        let row_fits_now = (row.rect.h + (if reserve_tfoot_h > 0.0 { spacing_v } else { 0.0 }) + reserve_tfoot_h) <= p.remaining_h() + FIT_SLACK
         if row.children.len() == 1u64 && row_frag && p.depth < 8u32
             && (children_have_forced_break(row, p.style_pool, p.cur_page_name)
                 || (!row_fits_now && contains_flow_table(row.children[0], p.style_pool, 0u32)))
@@ -7155,7 +7507,7 @@ priv fn Paginator.place_table(
 
     // Place <tfoot> at the end of the table (repeating <thead> if <tfoot> spills to new page)
     if !footers.is_empty() {
-        if tfoot_h > p.remaining_h() + 0.5 && !p.page_is_empty {
+        if tfoot_h > p.remaining_h() + FIT_SLACK && !p.page_is_empty {
             place_table_page_break(
                 mut p, table, headers.view_of(), footers.view_of(), x_offset, spacing_v, repeat_thead_h,
                 false, draw_table_chrome, table_bdr_collapse, table_e.border.top,
@@ -11262,7 +11614,7 @@ priv fn paginate_into_builders_impl(
                             p.cursor_y = p.cursor_y + first_top
                         }
                     } else if !p.page_is_empty && !is_forced_break(c_eff_bb) {
-                        if gap > p.remaining_h() + 0.5 {
+                        if gap > p.remaining_h() + FIT_SLACK {
                             p.advance_page()
                         } else if gap > 0.0 {
                             p.cursor_y = p.cursor_y + gap
@@ -11281,7 +11633,7 @@ priv fn paginate_into_builders_impl(
                     child_start_ys.view_of(), child_end_ys.view_of(), child_keep_hs.view_of(),
                     child_brk_before.view_of(), child_brk_after.view_of(), child_is_flow.view_of(),
                 )
-                if keep_h > 0.0 && keep_h > p.remaining_h() + 0.5 && keep_h <= p.page_content_h() + 0.5 {
+                if keep_h > 0.0 && keep_h > p.remaining_h() + FIT_SLACK && keep_h <= p.page_content_h() + FIT_SLACK {
                     p.advance_page()
                 }
             }
@@ -11893,7 +12245,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         if c_brk_after == BreakValue.Avoid && i + 1u64 < child_count && !p.page_is_empty {
             let next_gap = std.f64.max(0.0, child_start_ys[i + 1u64] - (child.rect.y + child.rect.h))
             let keep_h = child.rect.h + next_gap + child_keep_hs[i + 1u64]
-            if keep_h > p.remaining_h() + 0.5 && keep_h <= p.page_content_h() + 0.5 {
+            if keep_h > p.remaining_h() + FIT_SLACK && keep_h <= p.page_content_h() + FIT_SLACK {
                 p.advance_page()
             }
         }
@@ -11978,8 +12330,8 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     let first_row_opt = p.layout_lazy_row(sec_idx, 0u64, mut fonts, mut images)
     let first_keep_h = if first_row_opt is .Some(r0) { r0.rect.h + spacing_v } else { 0.0 }
     if !p.page_is_empty
-        && (top_cap_h + table_top_inset + thead_h + first_keep_h) > p.remaining_h() + 0.5
-        && (top_cap_h + table_top_inset + thead_h + first_keep_h) <= p.page_content_h() + 0.5
+        && (top_cap_h + table_top_inset + thead_h + first_keep_h) > p.remaining_h() + FIT_SLACK
+        && (top_cap_h + table_top_inset + thead_h + first_keep_h) <= p.page_content_h() + FIT_SLACK
     {
         p.advance_page()
         flush_ready_pages(mut p, fixed_boxes.view_of(), mut fonts, images.view_of(), p.cur_page.to_u64())
@@ -12123,7 +12475,7 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_opt_first(
             let need_break_before = row_brk_before == BreakValue.Always
                 || row_brk_before == BreakValue.Left
                 || row_brk_before == BreakValue.Right
-            let fits_here = (row.rect.h + sess.spacing_v + sess.reserve_tfoot_h) <= sess.p.remaining_h() + 0.5
+            let fits_here = (row.rect.h + sess.spacing_v + sess.reserve_tfoot_h) <= sess.p.remaining_h() + FIT_SLACK
             let can_break_here = sess.rows_on_page > 0u64 || (!sess.p.page_is_empty && !sess.table_started_on_empty_page)
 
             if (need_break_before || !fits_here) && can_break_here {
@@ -12357,7 +12709,7 @@ pub fn StreamingPaginatorSession.close_table_and_body(
         sess.footers.push(move ef)
     }
     if !sess.footers.is_empty() {
-        if sess.tfoot_h > sess.p.remaining_h() + 0.5 && !sess.p.page_is_empty {
+        if sess.tfoot_h > sess.p.remaining_h() + FIT_SLACK && !sess.p.page_is_empty {
             let _ = sess_advance_table_page(mut sess, BreakValue.Auto, false, false, mut fonts, images.view_of())
         }
         emit_table_group_list(mut sess.p, sess.footers.view_of(), sess.table_x_offset, sess.spacing_v, true)

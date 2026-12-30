@@ -4279,6 +4279,80 @@ test "RenderOptions margins truncate to integer pt like Chrome printToPDF while 
     }
 }
 
+priv fn pt_page_end(body: str) -> PaginationOutput {
+    pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body,p{margin:0;font:16px/20px sans-serif}
+    main{display:flex}.end{padding-bottom:20px}</style>${body}
+    """, RenderOptions.default())
+}
+
+priv fn pt_page_end_row(css: str, item: str) -> PaginationOutput {
+    pt_page_end("<style>${css}</style><div style=\"height:240px\"></div><main><div>${item}</div><div><p>SIDE</p></div></main>")
+}
+
+test "a flex column continues an item's margin after a page break" {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body{margin:0;font:16px/20px sans-serif}
+    main{display:flex;flex-direction:column}.a{height:270px}.b{margin-top:50px}</style>
+    <main><div class="a">FIRST</div><div class="b">SECOND</div><div>THIRD</div></main>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let .Some(first) = pt_page_find_text_run(out.pages[0], "FIRST") else { assert false; return }
+    let .Some(second) = pt_page_find_text_run(out.pages[1], "SECOND") else { assert false; return }
+    let .Some(third) = pt_page_find_text_run(out.pages[1], "THIRD") else { assert false; return }
+    // 30px of the margin fit on the first page, the other 20px start the second.
+    assert pt_approx(second.y - first.y, 15.0, 0.1)
+    assert pt_approx(third.y - second.y, 15.0, 0.1)
+}
+
+test "a box takes its last line along when its end padding does not fit" {
+    // Only the lines can part: the last one goes, even from a paragraph of two.
+    let lines = pt_page_end("<div style=\"height:250px\"></div><div class=\"end\">ONE<br>TWO</div>")
+    assert pt_page_contains_text(lines.pages[0], "ONE") && !pt_page_contains_text(lines.pages[0], "TWO")
+    let nested = pt_page_end("<div style=\"height:230px\"></div><div class=\"end\"><p>ONE<br>TWO<br>SIX</p></div>")
+    assert pt_page_contains_text(nested.pages[0], "TWO") && !pt_page_contains_text(nested.pages[0], "SIX")
+    // The page breaks between the children when there are more.
+    let children = pt_page_end("<div class=\"end\"><div style=\"height:250px\"></div><p>ONE<br>TWO</p></div>")
+    assert !pt_page_contains_text(children.pages[0], "ONE") && pt_page_contains_text(children.pages[1], "ONE")
+    // A box with a set height cannot part before its text.
+    let set = pt_page_end("<div style=\"height:250px\"></div><div class=\"end\"><div style=\"height:40px\">ONE</div></div>")
+    assert !pt_page_contains_text(set.pages[0], "ONE") && pt_page_contains_text(set.pages[1], "ONE")
+}
+
+test "a flex row at the page end breaks in the item that does not fit" {
+    // The stretched item beside it stays where it starts.
+    let split = pt_page_end_row("", "<p>ONE</p><p>TWO</p><p>SIX</p><p>TEN</p>")
+    assert pt_page_contains_text(split.pages[0], "SIX") && pt_page_contains_text(split.pages[0], "SIDE")
+    assert pt_page_contains_text(split.pages[1], "TEN") && !pt_page_contains_text(split.pages[1], "SIDE")
+    // An item whose own padding does not fit breaks before its last line.
+    let padded = pt_page_end_row("main div{padding-bottom:30px}", "<p>ONE</p><p>TWO</p>")
+    assert pt_page_contains_text(padded.pages[0], "ONE") && pt_page_contains_text(padded.pages[0], "SIDE")
+    assert pt_page_contains_text(padded.pages[1], "TWO")
+    // Every item fits but the end of the row does not: the row moves as a whole.
+    let whole = pt_page_end_row("main{padding-bottom:30px}", "<p>ONE</p><p>TWO</p>")
+    assert !pt_page_contains_text(whole.pages[0], "ONE") && !pt_page_contains_text(whole.pages[0], "SIDE")
+    assert pt_page_contains_text(whole.pages[1], "TWO") && pt_page_contains_text(whole.pages[1], "SIDE")
+}
+
+test "a line that passes the page end by a fraction of a pixel moves to the next page" {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body{margin:0;font:16px/20px sans-serif}</style>
+    <div style="height:280.3px">FIRST</div><div>SECOND</div>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[1], "SECOND")
+}
+
+test "a box that may not break keeps its start before a forced break inside it" {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body{margin:0;font:16px/20px sans-serif}
+    section{break-inside:avoid}.next{break-before:page}</style>
+    <div style="height:250px"></div><section><div>FIRST</div><div class="next">SECOND</div></section>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "FIRST") && pt_page_contains_text(out.pages[1], "SECOND")
+}
+
 test "negative margin-top pulls the first box of the document or a forced page up" {
     let out = pt_run_paginate("""
     <style>@page{size:400px 300px;margin:40px}body{margin:0;font:16px/20px sans-serif}
