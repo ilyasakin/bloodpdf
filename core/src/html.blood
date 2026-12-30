@@ -1195,6 +1195,8 @@ pub struct StreamingHtmlParser {
     stream_nested_table: u32
     stream_disabled: bool
     pub batch_row_limit: u32
+    // Given to every DomTree this parser hands out (DomTree.quirks).
+    quirks: bool = false
 }
 
 pub fn StreamingHtmlParser.new() -> StreamingHtmlParser {
@@ -1869,6 +1871,7 @@ pub fn StreamingHtmlParser.preview_dom(p: StreamingHtmlParser) -> DomTree {
         tag_pool: p.builder.tag_pool.clone()
         styles: []
         meta: p.builder.meta.clone()
+        quirks: p.quirks
     }
 }
 
@@ -1887,7 +1890,13 @@ pub fn StreamingHtmlParser.take_dom_for_batch(mut p: StreamingHtmlParser) -> Dom
         tag_pool: move tag_pool
         styles: move styles
         meta: move meta
+        quirks: p.quirks
     }
+}
+
+// Marks the DomTrees this parser hands out as quirks-mode documents (DomTree.quirks).
+pub fn StreamingHtmlParser.set_quirks(mut p: StreamingHtmlParser, on: bool) {
+    p.quirks = on
 }
 
 pub fn StreamingHtmlParser.return_dom_and_rewind(

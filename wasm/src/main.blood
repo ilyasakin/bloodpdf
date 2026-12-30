@@ -379,6 +379,8 @@ pub fn bloodpdf_set_scale(handle: u64, scale: f64) -> i32 {
 ///   - bit 2 (`4`): include PDF structure tags (`tagged = true`)
 ///   - bits 3..6 (`(flags >> 3) & 0xF`): `PdfStandard` code
 ///   - bit 7 (`128`): ignore CSS `@page { size }` dimensions (`prefer_css_page_size = false`)
+///   - bit 8 (`256`): lay the document out in quirks mode (`quirks = true`), as Chrome does a
+///     page without `<!DOCTYPE html>`
 /// Returns 0 on success or < 0 on error.
 @export("bloodpdf_render")
 pub fn bloodpdf_render(
@@ -436,6 +438,7 @@ pub fn bloodpdf_render(
     opts.tagged = (landscape & 4u32) != 0u32
     opts.pdf_standard = bloodpdf.PdfStandard.from_u32((landscape >> 3u32) & 0xFu32)
     opts.prefer_css_page_size = (landscape & 128u32) == 0u32
+    opts.quirks = (landscape & 256u32) != 0u32
     opts.creation_date = std.mem.replace(mut eng.creation_date, "")
     opts.lang = std.mem.replace(mut eng.lang, "")
     opts.scale = eng.scale

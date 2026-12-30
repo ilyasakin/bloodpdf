@@ -38,6 +38,7 @@ priv struct CliOptions {
     prefer_css_page_size: bool
     compress: bool
     tagged: bool
+    quirks: bool
     pdf_standard: bloodpdf.PdfStandard
     creation_date: str
     lang: str
@@ -68,6 +69,7 @@ priv fn CliOptions.default() -> CliOptions {
         prefer_css_page_size: true
         compress: true
         tagged: false
+        quirks: false
         pdf_standard: bloodpdf.PdfStandard.None
         creation_date: ""
         lang: ""
@@ -232,6 +234,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         render_opts.prefer_css_page_size = opts.prefer_css_page_size
         render_opts.compress = opts.compress
         render_opts.tagged = opts.tagged
+        render_opts.quirks = opts.quirks
         render_opts.pdf_standard = opts.pdf_standard
         render_opts.attachments = move attachments
         render_opts.creation_date = opts.creation_date.clone()
@@ -494,6 +497,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     text.push("  --landscape                 Use landscape page orientation\n")
     text.push("  --no-compress               Disable Flate compression on PDF page streams (faster)\n")
     text.push("  --tagged                    Include PDF structure tags for assistive technology\n")
+    text.push("  --quirks                    Lay out in quirks mode, as Chrome does a page without <!DOCTYPE html>\n")
     text.push("  --pdf-standard <std>        ISO profile: pdfa-2b, pdfa-2u, pdfa-2a, pdfa-3b, pdfa-3u, pdfa-3a, pdfua-1\n")
     text.push("  --pdfa <level>              Alias for --pdf-standard pdfa-<level> (2b|2u|2a|3b|3u|3a)\n")
     text.push("  --attach <path[:name[:mime[:rel]]]>\n")
@@ -535,6 +539,9 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOptions, str> {
             i += 1
         } else if a == "--tagged" {
             opts.tagged = true
+            i += 1
+        } else if a == "--quirks" {
+            opts.quirks = true
             i += 1
         } else if a == "--pdf-standard" {
             if i + 1 >= args.len() {

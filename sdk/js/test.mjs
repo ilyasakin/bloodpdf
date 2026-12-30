@@ -1922,6 +1922,35 @@ async function main() {
     }
   });
 
+  await test('Render option: quirks: true drops the line strut of a line holding only an inline-block (Chrome without a doctype)', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const html = '<html><body style="margin:0"><div><span style="display:inline-block;width:20px;height:20px;background:#000"></span></div><p style="margin:0">Below</p></body></html>';
+      const textY = (pdf) => {
+        const stream = extractPageContentStreams(pdf).join('\n');
+        const m = /BT[\s\S]*?(-?[\d.]+)\s+(-?[\d.]+)\s+T[dm]/.exec(stream) ?? /([\d.]+)\s+([\d.]+)\s+Td/.exec(stream);
+        assert.ok(m, 'expected a text position in the page stream');
+        return Number(m[2]);
+      };
+      const std = engine.renderDetailed(html, { compress: false });
+      const off = engine.renderDetailed(html, { compress: false, quirks: false });
+      const quirks = engine.renderDetailed(html, { compress: false, quirks: true });
+      assertValidPdf(quirks.pdf, 'quirks: true');
+      assert.equal(textY(off.pdf), textY(std.pdf), 'quirks: false must equal the default');
+      // PDF y grows upwards: without the strut the 20px line is 15pt tall instead of 18pt or more,
+      // so the next line's text sits higher on the page
+      assert.ok(
+        textY(quirks.pdf) > textY(std.pdf) + 2,
+        `expected text higher with quirks (${textY(quirks.pdf)}) than without (${textY(std.pdf)})`
+      );
+      // The flag bit is independent of the others (landscape, tagged, preferCssPageSize)
+      const both = engine.renderDetailed(html, { compress: false, quirks: true, tagged: true, preferCssPageSize: false });
+      assert.equal(textY(both.pdf), textY(quirks.pdf));
+    } finally {
+      engine.dispose();
+    }
+  });
+
   await test('Render option: compress: false omits /FlateDecode on page streams & preserves landscape + content', async () => {
     const engine = await createEngine(rawWasmBytes);
     try {

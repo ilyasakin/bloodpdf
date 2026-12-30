@@ -42,6 +42,7 @@ bloodpdf --stdin -o <output.pdf> [OPTIONS]
 | `--margin` | `<value>` | CSS margin shorthand, comma- or space-separated (e.g. `15mm`, `20mm,15mm`, `10mm,15mm,20mm,15mm`) |
 | `--no-compress` | — | Disable Flate compression on PDF page content streams for maximum throughput |
 | `--tagged` | — | Emit PDF structure tags (`/StructTreeRoot`) for assistive technology |
+| `--quirks` | — | Lay out in quirks mode, as Chrome does a page without `<!DOCTYPE html>` (Blink's line height quirk; also `{ quirks: true }`, `quirks=True`, `Quirks = true`) |
 | `--pdf-standard` | `pdfa-2b`..`pdfa-3a`, `pdfua-1` | Target ISO archival or accessibility standard (see [`docs/pdf-standards.md`](pdf-standards.md)) |
 | `--pdfa` | `2b` \| `2u` \| `2a` \| `3b` \| `3u` \| `3a` | Shorthand alias for `--pdf-standard pdfa-<level>` |
 | `--attach` | `path[:name[:mime[:rel]]]` | Embed file attachment (`/EmbeddedFiles` + `/AF`, repeatable) |

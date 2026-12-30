@@ -47,6 +47,13 @@ public sealed class RenderOptions
     public bool Tagged { get; set; }
 
     /// <summary>
+    /// Lay the document out in quirks mode, as Chrome does a page without <c>&lt;!DOCTYPE html&gt;</c>.
+    /// Applies Blink's line height quirk only; quirks-mode style rules are left to the caller's CSS.
+    /// Defaults to <see langword="false"/>.
+    /// </summary>
+    public bool Quirks { get; set; }
+
+    /// <summary>
     /// Optional ISO PDF archival or accessibility profile (PDF/A-2, PDF/A-3, PDF/UA-1). Defaults to <see cref="PdfStandard.None"/>.
     /// </summary>
     public PdfStandard PdfStandard { get; set; } = PdfStandard.None;

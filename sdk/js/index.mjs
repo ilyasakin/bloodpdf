@@ -1417,6 +1417,7 @@ export class BloodPdfEngine {
    *   landscape?: boolean,
    *   compress?: boolean,
    *   tagged?: boolean,
+   *   quirks?: boolean,
    *   margin?: number | string | { top?: number | string, right?: number | string, bottom?: number | string, left?: number | string },
    *   headerTemplate?: string,
    *   footerTemplate?: string,
@@ -1468,7 +1469,8 @@ export class BloodPdfEngine {
       (options.compress === false ? 2 : 0) |
       (options.tagged === true ? 4 : 0) |
       ((pdfStandardCode & 0xf) << 3) |
-      (options.preferCssPageSize === false ? 128 : 0);
+      (options.preferCssPageSize === false ? 128 : 0) |
+      (options.quirks === true ? 256 : 0);
     const perCallAttachments = Array.isArray(options.attachments)
       ? options.attachments.map(normalizeAttachmentDescriptor)
       : [];
