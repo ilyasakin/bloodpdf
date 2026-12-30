@@ -5118,3 +5118,34 @@ test "test_reg182_painted_body_large_top_margin_not_clipped_off_page" {
         assert pos.len() == 1u64 && pos[0].1 > 0.0 && pos[0].1 < 300.0
     }
 }
+
+test "inline content after a streamed table is drawn in an anonymous block" {
+    // The body's children after a streamed table are laid out one by one, and only element
+    // children were: text right in the body after </table> was dropped, and inline elements
+    // were laid out without a line box. Each run of inline content now goes in an anonymous
+    // block, so it is drawn on its own line, as in the same document rendered whole. (280 rows:
+    // the text after the table is not at a page break.)
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let rows = std.bytes.Bytes.new()
+    for i in 1..281u64 {
+        rows.push_str("<tr><td>R")
+        rows.push_u64(i)
+        rows.push_str("</td><td>V</td></tr>")
+    }
+    let table = "<table><tbody>${rows.into_str_lossy()}</tbody></table>"
+    let after = "TOTALX <b>BOLDX</b><br>LINETWOX<div>BLOCKX</div>TAILX <span style=\"display:none\">HIDDENX</span> ENDX"
+    let streamed = render_html_to_pdf("<html><body>$table$after</body></html>", opts)
+    let whole = render_html_to_pdf("<html><body><div>$table</div>$after</body></html>", opts)
+    assert streamed.page_count == whole.page_count
+    // Strings as the PDF writes them (a run per font, its spaces included).
+    for name in ["TOTALX ", "BOLDX", "LINETWOX", "BLOCKX", "TAILX ENDX"] {
+        let a = engine_test_text_pos(streamed.pdf_bytes.view_of(), name)
+        let b = engine_test_text_pos(whole.pdf_bytes.view_of(), name)
+        assert a.len() == 1u64
+        assert b.len() == 1u64
+        assert std.f64.abs(a[0].0 - b[0].0) < 0.01
+        assert std.f64.abs(a[0].1 - b[0].1) < 0.01
+    }
+    assert !engine_test_bytes_contains_ascii(streamed.pdf_bytes.view_of(), "HIDDENX")
+}

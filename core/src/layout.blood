@@ -28180,6 +28180,118 @@ pub fn lazy_table_reload_block_batch(
     lazy.after_styles = move after_styles
 }
 
+// Whether node `id` after a streamed table (or after one of its wrappers) is inline-level
+// content (text, an inline element, a line break), which goes in an anonymous block box
+// (CSS 2.1 §9.2.1.1).
+priv fn tail_is_inline_content(state: LayoutState, id: u32) -> bool {
+    let n = state.dom.nodes[id.to_u64()]
+    if n.kind == NodeKind.Text {
+        return n.data_len > 0u32 && !is_ascii_whitespace_only(state.dom.node_text(id))
+    }
+    if n.kind != NodeKind.Element {
+        return false
+    }
+    let tag = state.dom.node_tag(id)
+    if is_skipped_tag(tag) {
+        return false
+    }
+    let cs = state.styled.pool.styles[state.styled.node_style_id(id).to_u64()]
+    if cs.display == Display.None || cs.float != FloatKind.None || cs.position == Position.Absolute || cs.position == Position.Fixed {
+        return false
+    }
+    is_inline_level_display(cs.display) || tag == "br" || tag == "wbr"
+}
+
+// The content after a streamed table, and after each wrapper around it, is laid out child by
+// child (the body and the wrappers were laid out with the first rows), so a run of inline-level
+// siblings (text, inline elements, images) was dropped (text) or laid out without a line box
+// (elements). Wrap each run of siblings after `anchor` in an anonymous block, as the parent's
+// own block layout does: a new element node with the empty tag name and a block style that
+// inherits from the parent. The DOM does not go back to the parser after this.
+priv fn tail_wrap_inline_runs(mut state: LayoutState, anchor: u32, min_node_id: u32) -> () {
+    let parent = state.dom.node_parent(anchor) ?? DOM_NONE
+    if parent == DOM_NONE || state.dom.tag_pool.is_empty() || !state.dom.tag_pool[0].is_empty() {
+        return
+    }
+    let anon_sid: u32 = 0xFFFF_FFFFu32
+    let prev = anchor
+    let c = state.dom.next_sibling(anchor)
+    while c != DOM_NONE {
+        if c < min_node_id || !tail_is_inline_content(state, c) {
+            prev = c
+            c = state.dom.next_sibling(c)
+            continue
+        }
+        // The run: inline content, with blank text and display:none elements between.
+        let last = c
+        let k = state.dom.next_sibling(c)
+        while k != DOM_NONE {
+            if tail_is_inline_content(state, k) {
+                last = k
+            } else {
+                let kn = state.dom.nodes[k.to_u64()]
+                let neutral = if kn.kind == NodeKind.Element {
+                    state.styled.pool.styles[state.styled.node_style_id(k).to_u64()].display == Display.None
+                } else {
+                    true
+                }
+                if !neutral {
+                    break
+                }
+            }
+            k = state.dom.next_sibling(k)
+        }
+        if anon_sid == 0xFFFF_FFFFu32 {
+            let ps = state.styled.pool.styles[state.styled.node_style_id(parent).to_u64()]
+            let st = ComputedStyle.default()
+            st.display = Display.Block
+            st.color = ps.color
+            st.font_family = ps.font_family.clone()
+            st.font_size = ps.font_size
+            st.font_weight = ps.font_weight
+            st.font_style = ps.font_style
+            st.line_height = ps.line_height
+            st.text_align = ps.text_align
+            st.direction = ps.direction
+            st.white_space = ps.white_space
+            st.visibility = ps.visibility
+            st.letter_spacing = ps.letter_spacing
+            st.word_spacing = ps.word_spacing
+            st.text_transform = ps.text_transform
+            st.text_indent = ps.text_indent
+            anon_sid = state.styled.pool.intern(move st)
+        }
+        let after = state.dom.nodes[last.to_u64()].next_sibling
+        let w = state.dom.nodes.len().to_u32()
+        state.dom.nodes.push(DomNode {
+            parent: parent
+            first_child: c
+            next_sibling: after
+            data_start: 0u32
+            data_len: 0u32
+            tag_id: 0u16
+            kind: NodeKind.Element
+            is_svg: false
+        })
+        while state.styled.node_style.len() < state.dom.nodes.len() {
+            state.styled.node_style.push(0u32)
+        }
+        state.styled.node_style[w.to_u64()] = anon_sid
+        state.dom.nodes[prev.to_u64()].next_sibling = w
+        let m = c
+        while m != DOM_NONE {
+            state.dom.nodes[m.to_u64()].parent = w
+            if m == last {
+                break
+            }
+            m = state.dom.nodes[m.to_u64()].next_sibling
+        }
+        state.dom.nodes[last.to_u64()].next_sibling = DOM_NONE
+        prev = w
+        c = after
+    }
+}
+
 // At EOF of a streaming table (possibly inside nested block wrappers), lay out trailing <tfoot>
 // and trailing siblings at every ancestor wrapper level from `table_id` up to `body`!
 pub fn lazy_table_layout_eof_tail_wrapped(
@@ -28288,6 +28400,7 @@ pub fn lazy_table_layout_eof_tail_wrapped(
                 state.initial_cb.w
             }
             let level_boxes: Vec<LayoutBox> = []
+            tail_wrap_inline_runs(mut state, cur_anchor, min_node_id)
             let bsib = state.dom.next_sibling(cur_anchor)
             while bsib != DOM_NONE {
                 if bsib >= min_node_id && state.dom.nodes[bsib.to_u64()].kind == NodeKind.Element {
