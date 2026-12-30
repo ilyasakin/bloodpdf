@@ -12184,7 +12184,80 @@ priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
     if !parent.quotes.is_empty() {
         s.quotes = parent.quotes.clone()
     }
+    if !parent.svg_inherited.is_empty() {
+        s.svg_inherited = parent.svg_inherited.clone()
+    }
     s
+}
+
+// The inherited SVG-only properties: set on an HTML element, they reach an <svg> inside it
+// (color and the font properties reach it through the computed style).
+const CSS_SVG_HTML_INHERITED: str = ";fill;fill-opacity;fill-rule;stroke;stroke-width;stroke-linecap;stroke-linejoin;stroke-miterlimit;stroke-dasharray;stroke-dashoffset;stroke-opacity;clip-rule;paint-order;text-anchor;dominant-baseline;"
+
+// An HTML element's own inherited SVG properties (author and inline declarations, in cascade
+// order) go on top of the ones it inherited, into style.svg_inherited.
+priv fn css_collect_svg_inherited(
+    mut style: ComputedStyle,
+    matched: [CssMatchedDecl],
+    tree: DomTree,
+    node_id: u32,
+    mut node_props: CssNodePropStore,
+) {
+    let own = for i in 0..matched.len() {
+        if matched[i].priority_tier >= 2 && matched[i].priority_tier <= 5 && packed_str_has(CSS_SVG_HTML_INHERITED, matched[i].property) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !own {
+        return
+    }
+    let names: Vec<str> = []
+    let vals: Vec<str> = []
+    let inherited = style.svg_inherited.split(";")
+    for i in 0..inherited.len() {
+        let d = inherited[i]
+        let colon = for k in 0..d.len() {
+            if d.byte(k) == ':' { break k }
+        } else {
+            d.len()
+        }
+        if colon < d.len() {
+            names.push(d[0..colon].clone())
+            vals.push(d[colon + 1..d.len()].clone())
+        }
+    }
+    for i in 0..matched.len() {
+        let tier = matched[i].priority_tier
+        if tier < 2 || tier > 5 || !packed_str_has(CSS_SVG_HTML_INHERITED, matched[i].property) {
+            continue
+        }
+        let val = css_resolve_var_chain_depth(matched[i].value, tree, node_id, mut node_props, 0).trim()
+        let vl = std.text.ascii_lower_str(val)
+        // `inherit` / `unset` keep the inherited value (these properties inherit).
+        if val.is_empty() || val.contains(";") || vl == "inherit" || vl == "unset" {
+            continue
+        }
+        let at = for k in 0..names.len() {
+            if names[k] == matched[i].property { break k }
+        } else {
+            names.len()
+        }
+        if at < names.len() {
+            vals[at] = val
+        } else {
+            names.push(matched[i].property.clone())
+            vals.push(val)
+        }
+    }
+    let out: str = ""
+    for k in 0..names.len() {
+        let n = names[k].clone()
+        let v = vals[k].clone()
+        out.push("$n:$v;")
+    }
+    style.svg_inherited = out
 }
 
 priv fn css_push_rule_decls(mut out: Vec<CssMatchedDecl>, rule: CssCompiledRule) {
@@ -13928,6 +14001,9 @@ priv fn css_compute_single_element(
     let computed = base
     let svg_decls: Vec<(str, str)> = []
     let defined_cp = css_apply_matched_list(mut computed, parent_style, mut matched_main, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut svg_decls, node.is_svg, ch_faces)
+    if !node.is_svg && !matched_main.is_empty() {
+        css_collect_svg_inherited(mut computed, matched_main.view_of(), tree, node_id, mut node_props)
+    }
     if !svg_decls.is_empty() {
         pool.svg_node_decls.insert(node_id, move svg_decls)
     }

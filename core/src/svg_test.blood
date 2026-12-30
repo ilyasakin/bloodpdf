@@ -2408,3 +2408,33 @@ test "test_ghsa2_svg_marker_cycle_and_visit_cap" {
     }
     assert dag_paths > 0u32 && dag_paths <= SVG_MAX_RENDER_VISITS + 16u32
 }
+
+// fill, stroke and the other inherited SVG-only properties set on HTML elements reach an inline
+// <svg> inside them (CSS inheritance); the svg's own attributes and rules still come first.
+test "inline svg inherits fill and stroke set on its HTML ancestors" {
+    let css = ".w { fill: #ffa500; stroke: #000080; stroke-width: 3px } .w span { fill: #0000ff }"
+    let html = """
+    <html><body><div class="w"><span id="s"><svg width="60" height="60" viewBox="0 0 60 60" overflow="visible"><rect width="10" height="10"/><rect width="10" height="10" fill="#ff0000"/></svg></span></div></body></html>
+    """
+    let dom = parse_html(html)
+    let styled = compute_styles(dom, parse_stylesheet(css), 300.0, 200.0)
+    let svg_id = for i in 0..dom.nodes.len() {
+        let nid = i.to_u32()
+        if dom.nodes[i].kind == NodeKind.Element && svg_lower_ascii(dom.node_tag(nid)) == "svg" { break nid }
+    } else { 0u32 }
+    let reg = FontRegistry.new()
+    let cmds = render_svg_with_resources(dom, svg_id, Rect { x: 0.0, y: 0.0, w: 60.0, h: 60.0 }, mut reg, Color.black(), styled, Map.new())
+    assert cmds.len() == 2
+    match cmds[0] {
+        DrawCommand.DrawPath { path } => {
+            assert path.fill_color == .Some(Color.rgb(0x00, 0x00, 0xff))
+            assert path.stroke_color == .Some(Color.rgb(0x00, 0x00, 0x80))
+            assert svg_test_near(path.stroke_width, 3.0)
+        }
+        _ => assert false
+    }
+    match cmds[1] {
+        DrawCommand.DrawPath { path } => assert path.fill_color == .Some(Color.rgb(0xff, 0x00, 0x00))
+        _ => assert false
+    }
+}

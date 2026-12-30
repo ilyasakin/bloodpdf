@@ -2048,6 +2048,9 @@ pub struct ComputedStyle {
     pub numeric: FontNumeric = FontNumeric.Normal
     // Explicit SVG text declarations, in CSS_SVG_TEXT_ATTRS order.
     pub svg_text_props: u8 = 0u8
+    // The inherited SVG-only properties (fill, stroke, ...) that HTML elements set, as
+    // "prop:value;" with one value per property: an inline <svg> takes them from the HTML around it.
+    pub svg_inherited: str = ""
     pub direction: Direction
     pub dir_auto: bool
     pub unicode_bidi: UnicodeBidi
@@ -2810,7 +2813,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         return false
     }
     if a.grid_area != b.grid_area || a.lang != b.lang || a.page_name != b.page_name
-        || a.background_image_url != b.background_image_url
+        || a.background_image_url != b.background_image_url || a.svg_inherited != b.svg_inherited
     {
         return false
     }
@@ -2946,6 +2949,7 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
     }
     h = fnv_mix_u64(h, s.grid_template_columns.len() + (if s.subgrid_cols { 1024u64 } else { 0u64 }) + (if s.subgrid_rows { 2048u64 } else { 0u64 }) + s.grid_col_line_names.len() * 17u64)
     h = fnv_mix_str(h, s.page_name)
+    h = fnv_mix_str(h, s.svg_inherited)
     h = fnv_mix_u64(h, (if s.column_span_all { 1u64 } else { 0u64 }) | (if s.column_fill_auto { 2u64 } else { 0u64 }) | (if s.quotes_none { 4u64 } else { 0u64 }))
     h = fnv_mix_u64(h, s.counter_set.len() * 31 + s.quotes.len())
     let ct_u: u64 = match s.container_type { ContainerType.Normal => 0, ContainerType.InlineSize => 1, ContainerType.Size => 2 }

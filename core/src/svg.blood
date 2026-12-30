@@ -3871,6 +3871,26 @@ priv fn draw_svg(
     let defs = svg_collect_defs(dom, svg_node_id, move images, inherited_color)
 
     let root_st = svg_default_state(base_ctm, inherited_color)
+    // An inline <svg> inherits the SVG properties (fill, stroke, ...) set on the HTML around it;
+    // its own presentation attributes and style rules come after.
+    if !standalone && svg_node_id.to_u64() < styled.node_style.len() {
+        let inh = styled.pool.styles[styled.node_style[svg_node_id.to_u64()].to_u64()].svg_inherited.clone()
+        if !inh.is_empty() {
+            let vb_diag = std.f64.sqrt((vb_w * vb_w + vb_h * vb_h) * 0.5)
+            let decls = inh.split(";")
+            for i in 0..decls.len() {
+                let d = decls[i]
+                let colon = for k in 0..d.len() {
+                    if d.byte(k) == ':' { break k }
+                } else {
+                    d.len()
+                }
+                if colon < d.len() {
+                    svg_apply_prop(mut root_st, d[0..colon], d[colon + 1..d.len()], vb_diag, dom.root_font_size)
+                }
+            }
+        }
+    }
     svg_apply_node_attrs(mut root_st, dom, svg_node_id, vb_w, vb_h, styled, !standalone)
     // A `rem` in the root's own font size counts from 16px, not from that size.
     if standalone && dom.root_font_size != 16.0 { root_st.font_size = dom.root_font_size }
