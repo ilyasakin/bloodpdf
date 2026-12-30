@@ -161,6 +161,24 @@ export interface RenderOptions {
   fontDecoder?: FontDecoder;
 }
 
+/** Options of `render()`. Those that do not affect layout are ignored. */
+export interface MeasureOptions extends RenderOptions {
+  /**
+   * Width available to the content, as a number of PDF points or a CSS length (default: the width
+   * of the page content area). Rounded up to whole CSS pixels at `scale`, as page areas are.
+   */
+  width?: number | string;
+}
+
+export interface MeasureResult {
+  /**
+   * Height of the content on paper, in PDF points (1/72 in), with `scale` applied. Counts the
+   * margins of `<body>` (8px each unless the document resets them), not the page margins.
+   */
+  height: number;
+  warnings: string[];
+}
+
 export interface TopLevelRenderOptions extends RenderOptions {
   wasmSource?: WasmSource;
 }
@@ -222,6 +240,12 @@ export class BloodPdfEngine {
   reset(): void;
   render(html: string, options?: RenderOptions): Uint8Array;
   renderDetailed(html: string, options?: RenderOptions): RenderDetailedResult;
+  /**
+   * Lays `html` out as `render()` does and returns the height of its content, without paginating
+   * or writing a PDF. Forced page breaks do not add height, and footnotes, running elements and
+   * absolutely or fixed positioned boxes are not counted.
+   */
+  measure(html: string, options?: MeasureOptions): MeasureResult;
   renderAsync(html: string, options?: RenderOptions): Promise<Uint8Array>;
   renderDetailedAsync(html: string, options?: RenderOptions): Promise<RenderDetailedResult>;
   dispose(): void;

@@ -17,6 +17,7 @@ Package {
             "bloodpdf_set_page_templates"
             "bloodpdf_set_document_options"
             "bloodpdf_set_scale"
+            "bloodpdf_measure"
             "bloodpdf_render"
             "bloodpdf_output_len"
             "bloodpdf_copy_output"

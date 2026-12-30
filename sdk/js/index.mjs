@@ -1696,6 +1696,115 @@ export class BloodPdfEngine {
   }
 
   /**
+   * Lay an HTML document out as `render()` does and return the height of its content, without
+   * paginating or writing a PDF. Takes the options of `render()` (those that do not affect layout
+   * are ignored) plus `width`, the width available to the content.
+   * @param {string} html
+   * @param {Parameters<BloodPdfEngine['renderDetailed']>[1] & { width?: number | string }} [options]
+   * @returns {{ height: number, warnings: string[] }} `height` is in PDF points on paper
+   */
+  measure(html, options = {}) {
+    this._ensureActive();
+    if (typeof html !== 'string') {
+      throw new TypeError('html must be a string');
+    }
+    if (typeof this._e.bloodpdf_measure !== 'function') {
+      throw new BloodPdfError('Loaded bloodpdf.wasm does not export bloodpdf_measure');
+    }
+    let width = 0;
+    if (options.width !== undefined && options.width !== null) {
+      width = parseLengthPt(options.width);
+      if (!(width > 0)) {
+        throw new RangeError(`Invalid width: ${options.width} (expected a positive length)`);
+      }
+    }
+    const limitBytes =
+      options.maxMemoryBytes !== undefined
+        ? normalizeMaxMemoryBytes(options.maxMemoryBytes)
+        : this._maxMemoryBytes;
+    const imageDecoder =
+      options.imageDecoder !== undefined ? options.imageDecoder : this._imageDecoder;
+    const fontDecoder = options.fontDecoder !== undefined ? options.fontDecoder : this._fontDecoder;
+    const preparedHtml = preprocessFontsSync(
+      preprocessHtmlImagesSync(html, imageDecoder),
+      fontDecoder
+    );
+    const rawCss = Array.isArray(options.css) ? options.css.join('\n') : options.css;
+    const css = preprocessFontsSync(typeof rawCss === 'string' ? rawCss : '', fontDecoder);
+    const { width: pageW, height: pageH } = resolvePageSize(options.pageSize);
+    const margin = parseMargin(options.margin);
+    const scale = normalizeScale(options.scale);
+    const flags =
+      (options.landscape ? 1 : 0) |
+      ((normalizePdfStandard(options.pdfStandard) & 0xf) << 3) |
+      (options.preferCssPageSize === false ? 128 : 0);
+
+    this._checkMemoryLimit(limitBytes);
+
+    const perCallFonts = Array.isArray(options.fonts) && options.fonts.length > 0;
+    let handle = 0n;
+    let htmlSlice = { ptr: 0, len: 0, allocLen: 0 };
+    let cssSlice = { ptr: 0, len: 0, allocLen: 0 };
+    let result;
+    try {
+      handle = perCallFonts ? this._e.bloodpdf_create() : this._handle;
+      if (handle === 0n) {
+        throw new BloodPdfError('bloodpdf_create() failed for scoped measure');
+      }
+      if (perCallFonts) {
+        for (const f of options.fonts) {
+          this._registerFontOnHandle(handle, f, fontDecoder);
+        }
+        for (const img of this._registeredImages) {
+          this._registerImageOnHandle(handle, img.name, img.data);
+        }
+      }
+      htmlSlice = this._writeString(preparedHtml);
+      cssSlice = this._writeString(css);
+      const height = Number(
+        this._e.bloodpdf_measure(
+          handle,
+          htmlSlice.ptr,
+          htmlSlice.len,
+          cssSlice.ptr,
+          cssSlice.len,
+          width,
+          pageW,
+          pageH,
+          margin.top,
+          margin.right,
+          margin.bottom,
+          margin.left,
+          flags,
+          scale
+        )
+      );
+      if (height < 0) {
+        throw new BloodPdfError(this._readError(handle) || `bloodpdf_measure failed (${height})`, {
+          code: height,
+        });
+      }
+      result = { height, warnings: this._readWarnings(handle) };
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        handle = 0n;
+        this._recoverFromTrap(err);
+      }
+      throw err;
+    } finally {
+      if (handle !== 0n) {
+        this._freeSlice(cssSlice);
+        this._freeSlice(htmlSlice);
+        if (perCallFonts) {
+          this._e.bloodpdf_destroy(handle);
+        }
+      }
+    }
+    this._checkMemoryLimit(limitBytes);
+    return result;
+  }
+
+  /**
    * Render an HTML document directly to PDF 1.7 bytes (`Uint8Array`).
    * @param {string} html
    * @param {Parameters<BloodPdfEngine['renderDetailed']>[1]} [options]

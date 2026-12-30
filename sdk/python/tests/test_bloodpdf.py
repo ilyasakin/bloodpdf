@@ -507,6 +507,21 @@ class BloodPdfPythonTests(unittest.TestCase):
             recovered = engine.render(html)
             self.assertEqual(recovered, with_persist)
 
+    def test_measure_height(self) -> None:
+        box = '<body style="margin:0"><div style="width:50%;aspect-ratio:1"></div>'
+        with bloodpdf.Engine() as engine:
+            before = engine.render(box)
+            self.assertAlmostEqual(engine.measure(box, width=300).height, 150.0)
+            self.assertAlmostEqual(engine.measure(box, width="400px", scale=0.5).height, 150.0)
+            self.assertAlmostEqual(
+                engine.measure(box, page_size=(360, 720), margin=30, css="div { width: 100% !important }").height, 300.0
+            )
+            self.assertEqual(engine.measure("").height, 0.0)
+            self.assertTrue(engine.measure('<img src="missing.png">').warnings)
+            self.assertEqual(engine.render(box), before)
+            with self.assertRaises(ValueError):
+                engine.measure(box, width=0)
+
 
 if __name__ == "__main__":
     unittest.main()

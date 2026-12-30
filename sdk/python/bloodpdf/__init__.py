@@ -17,6 +17,7 @@ import wasmtime
 __all__ = [
     "BloodPdfError",
     "Engine",
+    "MeasureResult",
     "PAGE_SIZES",
     "PdfAttachment",
     "RenderResult",
@@ -108,6 +109,15 @@ class RenderResult:
     def bytes(self) -> int:
         """Byte length of the rendered PDF payload."""
         return len(self.pdf)
+
+
+@dataclass(frozen=True)
+class MeasureResult:
+    """Result returned by :meth:`Engine.measure`."""
+
+    height: float
+    """Height of the content on paper in PDF points, with the margins of ``<body>``."""
+    warnings: list[str]
 
 
 def parse_length_pt(value: float | int | str) -> float:
@@ -438,6 +448,7 @@ class Engine:
             "bloodpdf_clear_attachments",
             "bloodpdf_set_document_options",
             "bloodpdf_set_scale",
+            "bloodpdf_measure",
         ):
             opt_fn = exports.get(opt_name)
             if isinstance(opt_fn, wasmtime.Func):
@@ -1026,6 +1037,83 @@ class Engine:
                         # Any failure/trap during cleanup triggers a clean Wasm re-instantiation
                         # so no per-call templates, options, or attachments can ever leak.
                         self._recover_from_trap()
+
+    def measure(
+        self,
+        html: str,
+        *,
+        width: float | int | str | None = None,
+        css: str | Sequence[str] | None = None,
+        page_size: str | tuple[float | int | str, float | int | str] | Mapping[str, float | int | str] | None = None,
+        landscape: bool = False,
+        prefer_css_page_size: bool = True,
+        scale: float = 1.0,
+        pdf_standard: str | None = None,
+        margin: float | int | str | Mapping[str, float | int | str] | Sequence[float | int | str] | None = None,
+    ) -> MeasureResult:
+        """Lay HTML out as :meth:`render` does and return the height of its content, without
+        paginating or writing a PDF.
+
+        ``width`` is the width available to the content (default: the page content area). Forced page
+        breaks do not add height, and footnotes, running elements and absolutely or fixed positioned
+        boxes are not counted.
+        """
+        if not isinstance(html, str):
+            raise TypeError("html must be a str")
+        width_pt = 0.0 if width is None else parse_length_pt(width)
+        if width is not None and width_pt <= 0.0:
+            raise ValueError(f"Invalid width: {width} (expected a positive length)")
+        extra_css = css if isinstance(css, str) else "\n".join(css or ())
+        page_w, page_h = resolve_page_size(page_size)
+        m_top, m_right, m_bottom, m_left = parse_margin(margin)
+        eff_scale = _normalize_scale(scale)
+        flags = (
+            (1 if landscape else 0)
+            | ((_normalize_pdf_standard(pdf_standard) & 0xF) << 3)
+            | (0 if prefer_css_page_size else 128)
+        )
+        html_bytes = html.encode("utf-8")
+        css_bytes = extra_css.encode("utf-8")
+
+        with self._lock:
+            self._ensure_open()
+            if "bloodpdf_measure" not in self._funcs:
+                raise BloodPdfError("Loaded bloodpdf.wasm does not export bloodpdf_measure")
+            html_ptr = html_len = css_ptr = css_len = 0
+            trapped = False
+            try:
+                html_ptr, html_len = self._write_bytes(html_bytes)
+                css_ptr, css_len = self._write_bytes(css_bytes)
+                height = float(
+                    self._funcs["bloodpdf_measure"](
+                        self._store,
+                        self._handle,
+                        html_ptr,
+                        html_len,
+                        css_ptr,
+                        css_len,
+                        width_pt,
+                        page_w,
+                        page_h,
+                        m_top,
+                        m_right,
+                        m_bottom,
+                        m_left,
+                        flags,
+                        eff_scale,
+                    )
+                )
+                if height < 0.0:
+                    raise BloodPdfError(f"bloodpdf_measure failed ({height})", code=int(height))
+                return MeasureResult(height=height, warnings=self._read_warnings(self._handle))
+            except (wasmtime.Trap, wasmtime.WasmtimeError) as exc:
+                trapped = True
+                self._recover_from_trap()
+                raise BloodPdfError(f"Wasm runtime error during measure: {exc}") from exc
+            finally:
+                if not trapped:
+                    self._free_slice(css_ptr, css_len)
+                    self._free_slice(html_ptr, html_len)
 
     def render(
         self,

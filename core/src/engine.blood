@@ -997,6 +997,55 @@ pub fn render_html_to_pdf_with_registries(
     render_html_impl(move html, move options, mut fonts, mut images, false)
 }
 
+/// Lays `html` out as a render with the same options does and returns the height of its content,
+/// without paginating or writing a PDF. `width` replaces the width of the page content area, in
+/// points, also for named pages; `.None` keeps the width the first page has.
+pub fn measure_html_with_registries(
+    html: str,
+    move options: RenderOptions,
+    width: Option<f64>,
+    mut fonts: FontRegistry,
+    mut images: ImageCache,
+) -> MeasureResult {
+    let warnings: Vec<str> = []
+    let dom = parse_html(html)
+    let (sheet, viewport_w, viewport_h, _, _) = parse_and_resolve_sheets(dom.styles.view_of(), options)
+    register_doc_fonts(mut options, mut sheet, mut fonts, false, mut warnings)
+    fonts.set_forbid_notdef(!options.pdf_standard.is_none())
+    fonts.set_forbid_std14(options.pdf_standard.requires_embedded_fonts())
+    fonts.set_require_unicode(options.pdf_standard.requires_unicode())
+    let styled = compute_styles(dom, sheet, viewport_w, viewport_h)
+
+    let body_page = styled.pool.styles[styled.node_style_id(dom_find_body(dom)).to_u64()].page_name.clone()
+    let (page_area_w, area_h) = page_area_dimensions(sheet, options, 0u32, body_page, false)
+    let area_w = width ?? page_area_w
+    let named_page_dims = if width.is_none() { build_named_page_dims(sheet, options) } else { [] }
+    let scale = normalize_print_scale(options.scale)
+    let out = layout_document_impl(
+        move dom,
+        move styled,
+        mut fonts,
+        mut images,
+        blink_ceil_px_pt(area_w / scale),
+        blink_ceil_px_pt(area_h / scale),
+        viewport_w,
+        viewport_h,
+        .Some((area_w, area_h)),
+        move named_page_dims,
+        false,
+        scale,
+    )
+    for w in move out.warnings {
+        warnings.push(move w)
+    }
+    let eidx = out.root.extra_id.to_u64()
+    let print_scale = if eidx < out.extras.len() { out.extras[eidx].print_scale } else { scale }
+    MeasureResult {
+        height: root_flow_height(out.root, out.style_pool, out.edge_pool, out.extras.view_of()) * print_scale
+        warnings: move warnings
+    }
+}
+
 pub fn render_html_to_pdf_with_registry(
     move html: str,
     move options: RenderOptions,

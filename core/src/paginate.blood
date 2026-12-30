@@ -11229,6 +11229,61 @@ priv struct BuiltPagination {
     anchor_pages: Map<str, u32> = Map.new()
 }
 
+priv fn root_is_placed_whole(root: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, extras: [LayoutExtra]) -> bool {
+    has_visible_chrome(root, style_pool, edge_pool, extras) || root.run_len > 0u16
+        || style_pool.styles[root.style_id.to_u64()].clone_decoration
+}
+
+priv fn root_flow_height(root: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, extras: [LayoutExtra]) -> f64 {
+    let e = edge_pool.edges[root.edges_id.to_u64()]
+    if root_is_placed_whole(root, style_pool, edge_pool, extras) {
+        return std.f64.max(0.0, e.margin.top + root.rect.h + e.margin.bottom)
+    }
+    let content = box_content_rect(root, edge_pool, extras)
+    let inset_top = e.padding.top + e.border.top
+    let inset_bottom = e.padding.bottom + e.border.bottom
+    let box_top = e.margin.top
+    let first_gap = 0.0
+    let first = true
+    let last_end = content.y
+    let last_mb = 0.0
+    for ch in root.children {
+        let st = style_pool.styles[ch.style_id.to_u64()]
+        if st.position == Position.Absolute || st.position == Position.Fixed { continue }
+        let (_, rel_dy) = compute_relative_offset(st, 0.0, -1.0, false)
+        let flow_y = ch.rect.y - rel_dy
+        if first && inset_top == 0.0 {
+            first_gap = flow_y - content.y
+            box_top = collapse_margins(box_top, first_gap)
+        }
+        first = false
+        if st.float == FloatKind.None {
+            last_end = flow_y + ch.rect.h
+            last_mb = edge_pool.edges[ch.edges_id.to_u64()].margin.bottom
+        }
+    }
+    let after = if inset_bottom == 0.0 {
+        collapse_margins(last_mb, e.margin.bottom)
+    } else {
+        last_mb + inset_bottom + e.margin.bottom
+    }
+    let content_top = box_top + inset_top - first_gap
+    let flow_h = if last_end == content.y && inset_top + inset_bottom == 0.0 {
+        collapse_margins(box_top, after)
+    } else {
+        content_top + last_end - content.y + after
+    }
+    let st = style_pool.styles[root.style_id.to_u64()]
+    let h = if std.f64.abs(content.y + content.h - last_end - last_mb) < 0.01 {
+        flow_h
+    } else if !st.height.is_auto() || !st.min_height.is_auto() || !st.max_height.is_none() {
+        box_top + root.rect.h + e.margin.bottom
+    } else {
+        std.f64.max(flow_h, content_top + content.h)
+    }
+    std.f64.max(0.0, h)
+}
+
 priv fn paginate_into_builders_impl(
     move root_box: LayoutBox,
     fixed_boxes: [LayoutBox],
@@ -11301,9 +11356,7 @@ priv fn paginate_into_builders_impl(
     let root_can_collapse_top = root_e.padding.top == 0.0 && root_e.border.top == 0.0
 
     // Paginate root's flow children directly (or root itself if it has visible chrome or direct text)
-    if has_visible_chrome(root_box, p.style_pool, p.edge_pool, p.extras.view_of()) || root_box.run_len > 0u16
-        || p.style_pool.styles[root_box.style_id.to_u64()].clone_decoration
-    {
+    if root_is_placed_whole(root_box, p.style_pool, p.edge_pool, p.extras.view_of()) {
         // POS-03: Separate ICB-positioned abspos children before placing <body> so they stay in page-content coords!
         let icb_abs: Vec<LayoutBox> = []
         let kept_kids: Vec<LayoutBox> = []

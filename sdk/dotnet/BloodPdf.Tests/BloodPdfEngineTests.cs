@@ -644,4 +644,19 @@ public sealed class BloodPdfEngineTests
         Assert.Throws<ArgumentOutOfRangeException>(() => engine.RenderDetailed(html, new RenderOptions { Scale = 2.5 }));
         Assert.Throws<ArgumentOutOfRangeException>(() => engine.RenderDetailed(html, new RenderOptions { Scale = double.NaN }));
     }
+
+    [Fact]
+    public void Measure_ReturnsContentHeightWithoutAffectingRenders()
+    {
+        using var engine = new BloodPdfEngine();
+        const string box = "<body style='margin:0'><div style='width:50%;aspect-ratio:1'></div>";
+        var before = engine.Render(box);
+
+        Assert.Equal(150.0, engine.Measure(box, 300).HeightPt, 3);
+        Assert.Equal(150.0, engine.Measure(box, 300, new RenderOptions { Scale = 0.5 }).HeightPt, 3);
+        Assert.Equal(0.0, engine.Measure("").HeightPt);
+        Assert.NotEmpty(engine.Measure("<img src='missing.png'>").Warnings);
+        Assert.Equal(before, engine.Render(box));
+        Assert.Throws<ArgumentOutOfRangeException>(() => engine.Measure(box, 0));
+    }
 }

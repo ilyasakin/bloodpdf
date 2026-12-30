@@ -14,7 +14,8 @@ For **PDF/A-2**, **PDF/A-3 (Factur-X / ZUGFeRD / XRechnung)**, **PDF/UA-1**, and
 4. [Colour Emoji (COLR v0 / CPAL & `ccmp`)](#colour-emoji-colr-v0--cpal--ccmp)
 5. [Presentation MathML (`<math>`)](#presentation-mathml-math)
 6. [Tagged PDFs](#tagged-pdfs)
-7. [Performance & Memory Tuning](#performance--memory-tuning)
+7. [Measuring Content](#measuring-content)
+8. [Performance & Memory Tuning](#performance--memory-tuning)
 
 ---
 
@@ -158,6 +159,23 @@ Enable `--tagged` (CLI), `{ tagged: true }` (JS/TS), `tagged=True` (Python), or 
 - Preserves HTML reading order independently of CSS visual paint order (including streamed multi-page tables).
 - Marks page margins, fixed `<header>`/`<footer>` (`banner`/`contentinfo`), repeated `<thead>`/`<tfoot>` groups, decorative images (`alt=""`), and decorative graphics as `/Artifact`.
 - Supports full Chromium Blink-aligned WAI-ARIA 1.2 & AccName 1.2 semantics — see [`docs/pdf-standards.md`](pdf-standards.md) for the complete mapping table and PDF/UA-1 compliance checklist.
+
+---
+
+## Measuring Content
+
+`measure` lays HTML out as a render with the same options does and returns the height of its content, without paginating or writing a PDF. Use it to decide page breaks yourself:
+
+```js
+const css = 'body { margin: 0 } table { width: 100%; border-collapse: collapse }';
+const { height } = engine.measure(`<table><tbody>${rowHtml}</tbody></table>`, { css, width: '180mm' });
+```
+
+- **Unit:** PDF points (1/72 in) on paper, with `scale` applied.
+- **`width`:** Width available to the content, in points or as a CSS length. Defaults to the page content area. It is rounded up to whole CSS pixels, as page areas are.
+- **What counts:** The flow content and the margins of `<body>` (`8px` each unless you reset them), not the page margins. Forced page breaks do not add height. Footnotes, running elements and absolutely or fixed positioned boxes are not counted.
+- **Pieces of a document:** Content is laid out as a document of its own. Give every table the column widths of the final table, for example with `table-layout: fixed`, and set the context the piece inherits, such as the font.
+- **All runtimes:** `engine.measure(html, { width })` (JS/TS), `engine.measure(html, width=...)` (Python), `engine.Measure(html, widthPt)` (.NET).
 
 ---
 
