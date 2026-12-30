@@ -278,6 +278,8 @@ priv struct LayoutState {
     in_running_layout: bool = false
     // The page number and page count, once pagination knows them
     running_page: Option<(u32, u32)> = .None
+    // Counters that @page rules set, by name
+    page_counters: Vec<(str, i32)> = []
     saw_page_counter: bool = false
     running_page_entries: Vec<RunningPageEntry> = []
     target_pages: Map<str, u32> = Map.new()
@@ -2020,11 +2022,38 @@ priv fn eval_target_pseudo_content(state: LayoutState, ps: ComputedStyle, tokens
 priv fn running_page_counter(state: LayoutState, name: str) -> Option<i32> {
     let .Some((page_num, total_pages)) = state.running_page else { return .None }
     if name == "page" {
-        .Some(page_num.to_i32())
+        .Some(page_counter_value(state.page_counters.view_of(), name) ?? page_num.to_i32())
     } else if name == "pages" {
         .Some(total_pages.to_i32())
-    } else {
+    } else if has_document_counter(state, name) {
         .None
+    } else {
+        page_counter_value(state.page_counters.view_of(), name)
+    }
+}
+
+pub fn page_counter_value(counters: [(str, i32)], name: str) -> Option<i32> {
+    for i in 0..counters.len() {
+        if counters[i].0 == name { return .Some(counters[i].1) }
+    }
+    .None
+}
+
+priv fn has_document_counter(state: LayoutState, name: str) -> bool {
+    for i in 0..state.counters.len() {
+        if state.counters[i].name == name { return true }
+    }
+    false
+}
+
+// Whether the value can depend on the page: `page`, `pages`, or a counter that the
+// document itself doesn't have, because an @page rule may set it.
+priv fn reads_page_counter(state: LayoutState, tok: ContentToken) -> bool {
+    match tok {
+        ContentToken.Counter { name, .. } | ContentToken.Counters { name, .. } => {
+            name == "page" || name == "pages" || !has_document_counter(state, name)
+        }
+        _ => !page_counter_name(tok).is_empty()
     }
 }
 
@@ -2042,7 +2071,7 @@ priv fn page_counter_name(tok: ContentToken) -> str {
 priv fn eval_pseudo_content_with_state(mut state: LayoutState, ps: ComputedStyle, tokens: [ContentToken], node_id: u32) -> str {
     let out = ""
     for i in 0..tokens.len() {
-        if state.in_running_layout && !page_counter_name(tokens[i]).is_empty() {
+        if state.in_running_layout && reads_page_counter(state, tokens[i]) {
             state.saw_page_counter = true
         }
         match tokens[i] {
@@ -22863,6 +22892,7 @@ priv fn image_headers(mut images: Vec<DecodedImage>) -> Vec<DecodedImage> {
 pub fn relayout_running_element(
     mut ctx: RunningPageContext,
     rid: u32,
+    page_counters: [(str, i32)],
     page_num: u32,
     total_pages: u32,
     mut style_pool: StylePool,
@@ -22897,6 +22927,7 @@ pub fn relayout_running_element(
     state.counter_depth = ctx.entries[ei].counter_depth
     state.quote_depth = ctx.entries[ei].quote_depth
     state.running_page = .Some((page_num, total_pages))
+    state.page_counters = page_counters.to_vec()
     let box = layout_running_box(
         mut state, mut fonts, ctx.entries[ei].node_id, ctx.entries[ei].style_id, ctx.entries[ei].href,
     )

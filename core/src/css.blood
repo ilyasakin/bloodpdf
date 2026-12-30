@@ -94,6 +94,9 @@ pub struct ResolvedPageStyle {
     pub css_size_specified: bool = false
     pub footnote_area: Option<PageFootnoteArea> = .None
     pub reset_footnote_counter: bool = false
+    pub counter_reset: Vec<CounterOp> = []
+    pub counter_increment: Vec<CounterOp> = []
+    pub counter_set: Vec<CounterOp> = []
 }
 
 // ============================================================================
@@ -4211,6 +4214,9 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
     let margin_boxes: Vec<PageMarginBox> = []
     let footnote_area: Option<PageFootnoteArea> = .None
     let reset_footnote_counter = false
+    let counter_reset: Option<Vec<CounterOp>> = .None
+    let counter_increment: Option<Vec<CounterOp>> = .None
+    let counter_set: Option<Vec<CounterOp>> = .None
     let border_top = BorderSide.none()
     let border_right = BorderSide.none()
     let border_bottom = BorderSide.none()
@@ -4403,7 +4409,12 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
                 else if bsl == "content-box" { box_sizing = .Some(BoxSizing.ContentBox) }
             }
             _ => {
-                if prop == "counter-reset" {
+                if prop == "counter-increment" {
+                    counter_increment = .Some(css_parse_counter_ops(d_val, 1))
+                } else if prop == "counter-set" {
+                    counter_set = .Some(css_parse_counter_ops(d_val, 0))
+                } else if prop == "counter-reset" {
+                    counter_reset = .Some(css_parse_counter_ops(d_val, 0))
                     for tk in css_split_ws_tokens(d_val) {
                         if std.text.eq_ignore_ascii_case(tk, "footnote") {
                             reset_footnote_counter = true
@@ -4450,6 +4461,9 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
         margin_left_auto
         footnote_area
         reset_footnote_counter
+        counter_reset
+        counter_increment
+        counter_set
         has_nth
         nth_a
         nth_b
@@ -13414,6 +13428,9 @@ priv fn css_apply_page_rule(
     if rule.reset_footnote_counter {
         res.reset_footnote_counter = true
     }
+    if rule.counter_reset is .Some(ops) { res.counter_reset = ops.clone() }
+    if rule.counter_increment is .Some(ops) { res.counter_increment = ops.clone() }
+    if rule.counter_set is .Some(ops) { res.counter_set = ops.clone() }
     if rule.footnote_area is .Some(src_fa) {
         let dst_fa = match std.mem.take(mut res.footnote_area) {
             .Some(prev) => move prev

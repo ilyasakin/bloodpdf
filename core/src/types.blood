@@ -1750,6 +1750,9 @@ pub struct PageRule {
     pub margin_left_auto: bool = false
     pub footnote_area: Option<PageFootnoteArea> = .None
     pub reset_footnote_counter: bool = false
+    pub counter_reset: Option<Vec<CounterOp>> = .None
+    pub counter_increment: Option<Vec<CounterOp>> = .None
+    pub counter_set: Option<Vec<CounterOp>> = .None
     pub has_nth: bool = false
     pub nth_a: i32 = 0
     pub nth_b: i32 = 0

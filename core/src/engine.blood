@@ -535,9 +535,10 @@ priv fn sr_process_batch(
     if !r.active {
         let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(r.parser.styles(), r.options)
         // The direct writer cannot allocate shading resources for deferred
-        // margin boxes or handle GCPM multi-pass features (footnotes, running elements, :nth()).
+        // margin boxes or handle GCPM multi-pass features (footnotes, running elements, :nth(), page counters).
         for rule in sheet.page_rules {
-            if rule.has_nth || rule.footnote_area.is_some() || rule.reset_footnote_counter {
+            if rule.has_nth || rule.footnote_area.is_some() || rule.reset_footnote_counter
+                || rule.counter_reset.is_some() || rule.counter_increment.is_some() || rule.counter_set.is_some() {
                 r.parser.disable_streaming()
                 return
             }

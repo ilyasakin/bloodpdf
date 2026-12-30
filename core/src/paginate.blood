@@ -352,6 +352,9 @@ priv fn resolve_named_page_geometry_raw(
         css_size_specified: res.css_size_specified
         footnote_area: res.footnote_area
         reset_footnote_counter: res.reset_footnote_counter
+        counter_reset: res.counter_reset
+        counter_increment: res.counter_increment
+        counter_set: res.counter_set
     }
 }
 
@@ -469,6 +472,9 @@ priv fn snap_page_geometry(sheet: Stylesheet, move raw: ResolvedPageStyle) -> Re
         css_size_specified: raw.css_size_specified
         footnote_area: raw.footnote_area
         reset_footnote_counter: raw.reset_footnote_counter
+        counter_reset: raw.counter_reset
+        counter_increment: raw.counter_increment
+        counter_set: raw.counter_set
     }
 }
 
@@ -10720,8 +10726,65 @@ priv fn paint_children_z_ordered(
 // @page Margin Boxes Evaluation (All 16 Boxes, counter(page/pages), string())
 // ============================================================================
 
+// Applies the counter properties of one page to `running`, the counters that carry
+// over from page to page, and returns the values that page shows. As in Chrome,
+// counter-reset makes a counter for its own page only, and `page` goes up by itself
+// unless the page resets or increments it. Empty until a page rule uses counters.
+priv fn step_page_counters(mut running: Vec<(str, i32)>, spec: ResolvedPageStyle, page_num: u32) -> Vec<(str, i32)> {
+    if running.is_empty() {
+        if spec.counter_reset.is_empty() && spec.counter_increment.is_empty() && spec.counter_set.is_empty() {
+            return []
+        }
+        running.push(("page", page_num.to_i32() - 1))
+    }
+    let own: Vec<(str, i32)> = []
+    for op in spec.counter_reset {
+        page_counter_put(mut own, op.name, op.value)
+    }
+    let page_is_explicit = page_counter_value(own.view_of(), "page").is_some()
+    for op in spec.counter_increment {
+        if op.name == "page" { page_is_explicit = true }
+        page_counter_add(mut running, mut own, op.name, op.value)
+    }
+    if !page_is_explicit {
+        page_counter_add(mut running, mut own, "page", 1)
+    }
+    for op in spec.counter_set {
+        if page_counter_value(own.view_of(), op.name).is_some() {
+            page_counter_put(mut own, op.name, op.value)
+        } else {
+            page_counter_put(mut running, op.name, op.value)
+        }
+    }
+    let shown = running.clone()
+    for i in 0..own.len() {
+        page_counter_put(mut shown, own[i].0, own[i].1)
+    }
+    shown
+}
+
+priv fn page_counter_add(mut running: Vec<(str, i32)>, mut own: Vec<(str, i32)>, name: str, by: i32) -> () {
+    if page_counter_value(own.view_of(), name) is .Some(v) {
+        page_counter_put(mut own, name, std.i32.saturating_add(v, by))
+    } else {
+        let v = page_counter_value(running.view_of(), name) ?? 0
+        page_counter_put(mut running, name, std.i32.saturating_add(v, by))
+    }
+}
+
+priv fn page_counter_put(mut counters: Vec<(str, i32)>, name: str, value: i32) -> () {
+    for i in 0..counters.len() {
+        if counters[i].0 == name {
+            counters[i].1 = value
+            return
+        }
+    }
+    counters.push((name.clone(), value))
+}
+
 priv fn evaluate_content_tokens(
     tokens: [ContentToken],
+    page_counters: [(str, i32)],
     page_num: u32,
     total_pages: u32,
     doc_title: str,
@@ -10733,7 +10796,7 @@ priv fn evaluate_content_tokens(
     for i in 0..tokens.len() {
         let truncated = match tokens[i] {
             ContentToken.Text { value } => push_capped_bytes(mut out_buf, value, MAX_STRING_SET_LEN)
-            ContentToken.CounterPage => push_capped_bytes(mut out_buf, std.text.show(page_num), MAX_STRING_SET_LEN)
+            ContentToken.CounterPage => push_capped_bytes(mut out_buf, std.text.show(page_counter_value(page_counters, "page") ?? page_num.to_i32()), MAX_STRING_SET_LEN)
             ContentToken.CounterPages => push_capped_bytes(mut out_buf, std.text.show(total_pages), MAX_STRING_SET_LEN)
             ContentToken.Attr { name } => {
                 if name == "title" {
@@ -10782,13 +10845,12 @@ priv fn evaluate_content_tokens(
                 }
             }
             ContentToken.Counter { name, style } | ContentToken.Counters { name, style, .. } => {
-                if name == "page" {
-                    push_capped_bytes(mut out_buf, format_counter_value(style, page_num.to_i32()), MAX_STRING_SET_LEN)
-                } else if name == "pages" {
-                    push_capped_bytes(mut out_buf, format_counter_value(style, total_pages.to_i32()), MAX_STRING_SET_LEN)
+                let value = if name == "pages" {
+                    total_pages.to_i32()
                 } else {
-                    false
+                    page_counter_value(page_counters, name) ?? (if name == "page" { page_num.to_i32() } else { 0 })
                 }
+                push_capped_bytes(mut out_buf, format_counter_value(style, value), MAX_STRING_SET_LEN)
             }
             ContentToken.OpenQuote => push_capped_bytes(mut out_buf, "\u{201C}", MAX_STRING_SET_LEN)
             ContentToken.CloseQuote => push_capped_bytes(mut out_buf, "\u{201D}", MAX_STRING_SET_LEN)
@@ -11030,7 +11092,7 @@ priv fn paint_margin_boxes(
     let empty_ex: Vec<LayoutExtra> = []
     paint_margin_boxes_with_running(
         mut cmds, spec, content_w, content_h, margin_left_lu, raw_right_x,
-        page_num, total_pages, doc_title, str_start, str_first, str_last,
+        [], page_num, total_pages, doc_title, str_start, str_first, str_last,
         mut fonts, images, empty_re.view_of(), empty_rp.view_of(), empty_rp.view_of(), empty_rp.view_of(),
         empty_sp, empty_ep, mut empty_runs, mut empty_ex,
     )
@@ -11043,6 +11105,7 @@ priv fn paint_margin_boxes_with_running(
     content_h: f64,
     margin_left_lu: f64,
     raw_right_x: f64,
+    page_counters: [(str, i32)],
     page_num: u32,
     total_pages: u32,
     doc_title: str,
@@ -11078,7 +11141,7 @@ priv fn paint_margin_boxes_with_running(
         let text = if has_elem_token {
             ""
         } else {
-            evaluate_content_tokens(mb.content.view_of(), page_num, total_pages, doc_title, str_start, str_first, str_last)
+            evaluate_content_tokens(mb.content.view_of(), page_counters, page_num, total_pages, doc_title, str_start, str_first, str_last)
         }
         if has_elem_token && elem_rid == 0xFFFF_FFFFu32 { continue }
         let r = margin_box_region(mb.kind, spec, content_w, content_h, margin_left_lu, raw_right_x)
@@ -11549,6 +11612,7 @@ priv fn paint_single_page_builder(
     edge_pool: EdgePool,
     mut run_pool: TextRunPool,
     mut extras: Vec<LayoutExtra>,
+    page_counters: [(str, i32)],
     page_num: u32,
     total_pages: u32,
     doc_title: str,
@@ -11603,6 +11667,7 @@ priv fn paint_single_page_builder(
         pb.content_h,
         pb.margin_left_lu,
         pb.raw_right_x,
+        page_counters,
         page_num,
         total_pages,
         doc_title,
@@ -11666,7 +11731,9 @@ pub fn paginate_document_with_images(
     let running_strings: Vec<(str, str)> = []
     let running_elems_state: Vec<(str, u32)> = []
     let pg_u: u64 = 0
+    let running_counters: Vec<(str, i32)> = []
     for pb in move built.pages {
+        let page_counters = step_page_counters(mut running_counters, pb.spec, (pg_u + 1u64).to_u32())
         let cmds: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(pb.boxes.len() * 6u64 + 32u64)
         let (pw, ph) = paint_single_page_builder(
             move pb,
@@ -11675,6 +11742,7 @@ pub fn paginate_document_with_images(
             built.edge_pool,
             mut built.run_pool,
             mut built.extras,
+            page_counters.view_of(),
             (pg_u + 1u64).to_u32(),
             total_pages,
             doc_title,
@@ -11760,8 +11828,10 @@ pub fn paginate_document_compressed(
     let running_strings: Vec<(str, str)> = []
     let running_elems_state: Vec<(str, u32)> = []
     let pg_u: u64 = 0
+    let running_counters: Vec<(str, i32)> = []
     for pb in move built.pages {
         let page_num = (pg_u + 1u64).to_u32()
+        let page_counters = step_page_counters(mut running_counters, pb.spec, page_num)
         let links = std.mem.take(mut built.page_links[pg_u])
         let maybe_cp: Option<CompressedPage> = if pg_u < built.stream_pages.len() {
             std.mem.take(mut built.stream_pages[pg_u])
@@ -11800,7 +11870,7 @@ pub fn paginate_document_compressed(
                         name, policy, running_elems_state.view_of(), pb.running_first.view_of(), pb.running_last.view_of(),
                     ) else { continue }
                     if relayout_running_element(
-                        mut ctx, rid, page_num, total_pages, mut built.style_pool, mut built.edge_pool,
+                        mut ctx, rid, page_counters.view_of(), page_num, total_pages, mut built.style_pool, mut built.edge_pool,
                         mut built.run_pool, mut built.extras, mut fonts,
                     ) is .Some(b) {
                         built.running_elements[rid.to_u64()].box = move b
@@ -11815,6 +11885,7 @@ pub fn paginate_document_compressed(
                 pb.content_h,
                 pb.margin_left_lu,
                 pb.raw_right_x,
+                page_counters.view_of(),
                 page_num,
                 total_pages,
                 doc_title,

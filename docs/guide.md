@@ -111,6 +111,8 @@ Standard W3C CSS Paged Media & Generated Content for Paged Media (GCPM Level 3) 
   - `@page { @footnote { border-top: 0.5pt solid #888; padding-top: 4pt; margin-top: 8pt; max-height: 40%; } }`
   - `::footnote-call` (default superscript `counter(footnote)`) and `::footnote-marker` (default `counter(footnote) ". "`)
   - `@page { counter-reset: footnote; }` for per-page numbering, `footnote-display: block | inline | compact`, `footnote-policy: auto | line | block`, automatic bottom-area shrinking and page-overflow convergence, plus PDF/UA-1 `/Note` tagging.
+- **Page Counters:**
+  - `counter-increment`, `counter-reset` and `counter-set` in `@page` work as in Chrome, for `page` and for counters of your own, and show in margin boxes and running elements. To number the pages of each chapter, give each one a page name and a counter: `@page ch1 { counter-increment: ch1; @top-right { content: "1-" counter(ch1); } }`.
 - **Running Elements (`position: running(name)` & `content: element(name)`):**
   - Move rich HTML headers/footers out of normal flow with `position: running(hdr)` and paint them inside any `@page` margin box via `content: element(hdr, first | start | last | first-except)` (alongside `string-set` / `string()`).
 - **Cross-References & Leaders (Automatic Table of Contents):**

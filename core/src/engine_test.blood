@@ -1562,6 +1562,62 @@ test "engine running elements show the page number and page count of each page" 
     }
 }
 
+// The text of the bottom left margin box on six pages named x, x, y, y, y, x.
+priv fn page_counter_labels(page_css: str) -> str {
+    let html = "<!DOCTYPE html><style>@page { size: A5; margin: 40pt; @bottom-left { content: '[' counter(page) '/' counter(pages) ' a' counter(a) ' b' counter(b) ']'; } } .x { page: x; } .y { page: y; } div { break-before: page; } "
+    html.push(page_css)
+    html.push("</style><div class=x>1</div><div class=x>2</div><div class=y>3</div><div class=y>4</div><div class=y>5</div><div class=x>6</div>")
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 6u32
+    let labels = ""
+    let parts = std.text.split(std.text.from_utf8_lossy(res.pdf_bytes.view_of()), "([")
+    for i in 1u64..parts.len() {
+        if i > 1u64 { labels.push("|") }
+        labels.push(std.text.split(parts[i], "])")[0])
+    }
+    labels
+}
+
+test "engine @page counter properties give each page the values Chrome gives" {
+    // Expected values measured in Chrome.
+    let cases: Vec<(str, str)> = [
+        ("", "1/6 a0 b0|2/6 a0 b0|3/6 a0 b0|4/6 a0 b0|5/6 a0 b0|6/6 a0 b0")
+        ("@page x { counter-increment: a; } @page y { counter-increment: b; }", "1/6 a1 b0|2/6 a2 b0|3/6 a2 b1|4/6 a2 b2|5/6 a2 b3|6/6 a3 b3")
+        ("@page { counter-increment: a; } @page y { counter-increment: none; }", "1/6 a1 b0|2/6 a2 b0|3/6 a2 b0|4/6 a2 b0|5/6 a2 b0|6/6 a3 b0")
+        ("@page y { counter-increment: page 2; }", "1/6 a0 b0|2/6 a0 b0|4/6 a0 b0|6/6 a0 b0|8/6 a0 b0|9/6 a0 b0")
+        ("@page { counter-increment: a; } @page y { counter-reset: a; }", "1/6 a1 b0|2/6 a2 b0|3/6 a1 b0|4/6 a1 b0|5/6 a1 b0|6/6 a3 b0")
+        ("@page { counter-increment: a; } @page y { counter-set: a 5; }", "1/6 a1 b0|2/6 a2 b0|3/6 a5 b0|4/6 a5 b0|5/6 a5 b0|6/6 a6 b0")
+        ("@page :first { counter-reset: page 10; }", "10/6 a0 b0|1/6 a0 b0|2/6 a0 b0|3/6 a0 b0|4/6 a0 b0|5/6 a0 b0")
+        ("@page :first { counter-set: page 10; }", "10/6 a0 b0|11/6 a0 b0|12/6 a0 b0|13/6 a0 b0|14/6 a0 b0|15/6 a0 b0")
+        ("@page { counter-increment: pages 5; }", "1/6 a0 b0|2/6 a0 b0|3/6 a0 b0|4/6 a0 b0|5/6 a0 b0|6/6 a0 b0")
+    ]
+    for (css, want) in cases {
+        assert page_counter_labels(css) == want
+    }
+}
+
+test "engine @page counters number the pages of each named section in a running element" {
+    let html = "<!DOCTYPE html><style>@page { size: A5; margin: 40pt; @top-left { content: element(h); } } @page p1 { counter-increment: c1; } @page p2 { counter-increment: c2; } .p1 { page: p1; } .p2 { page: p2; } .h { position: running(h); } .p1 .h::after { content: counter(c1); } .p2 .h::after { content: counter(c2); }</style>"
+    for name in ["p1", "p2"] {
+        html.push("<section class=")
+        html.push(name)
+        html.push("><div class=h>")
+        html.push(name)
+        html.push("-</div><table>")
+        // More than 128 rows, so that the table would be streamed without the page rules
+        for _ in 0..140 { html.push("<tr><td>row</td></tr>") }
+        html.push("</table></section>")
+    }
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let pdf = render_html_to_pdf(html, opts).pdf_bytes
+    for text in ["(p1-1)", "(p1-2)", "(p1-3)", "(p2-1)", "(p2-2)", "(p2-3)"] {
+        assert engine_test_count_ascii(pdf.view_of(), text) == 1
+    }
+}
+
 test "engine CSS GCPM cross-references target-counter, target-counters, target-text, and leader() TOC" {
     let html = """
         <!DOCTYPE html>
