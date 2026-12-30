@@ -6360,3 +6360,47 @@ test "test_ghsa2_merge_sort_grid_and_z_order" {
     )
     assert out_g.pages.len() >= 120u64 && out_g.pages.len() <= 400u64
 }
+
+priv fn pt_mc_table_html(mut sb: std.bytes.Bytes, rows: u64) -> () {
+    sb.push_str("<style>@page{size:400px 300px;margin:20px}body{margin:0;font:14px/20px sans-serif}")
+    sb.push_str(".mc{column-count:2;column-gap:20px}table{width:100%;border-collapse:collapse}td,th{padding:0;height:20px}</style>")
+    sb.push_str("<div class=\"mc\"><table><thead><tr><th>HDR</th></tr></thead><tbody>")
+    for i in 1..(rows + 1u64) {
+        sb.push_str("<tr><td>Q")
+        if i < 10u64 { sb.push_str("0") }
+        sb.push_u64(i)
+        sb.push_str("</td></tr>")
+    }
+    sb.push_str("</tbody></table></div>")
+}
+
+// A table in a multi-column container breaks between its rows and repeats its <thead> at
+// the top of each column; on more than one page the columns fill each page and the rest
+// continues on the next page. It used to stay whole in the first column and lose the rows
+// past the page end.
+test "paginate multicol table breaks between rows and repeats its header" {
+    let sb1 = std.bytes.Bytes.new()
+    pt_mc_table_html(mut sb1, 16u64)
+    let one = pt_run_paginate(sb1.to_str()?, RenderOptions.default())
+    assert one.pages.len() == 1u64
+    assert pt_page_count_matching_runs(one.pages[0], "HDR") == 2u32
+    let .Some(r1) = pt_page_find_text_run(one.pages[0], "Q01") else { assert false; return }
+    let .Some(r16) = pt_page_find_text_run(one.pages[0], "Q16") else { assert false; return }
+    assert r16.x > r1.x + 100.0
+    assert r16.y < r1.y + 200.0
+
+    let sb2 = std.bytes.Bytes.new()
+    pt_mc_table_html(mut sb2, 30u64)
+    let out = pt_run_paginate(sb2.to_str()?, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_count_matching_runs(out.pages[0], "HDR") == 2u32
+    assert pt_page_count_matching_runs(out.pages[1], "HDR") == 2u32
+    for i in 1..31u64 {
+        let n = if i < 10u64 { "Q0$i" } else { "Q$i" }
+        let c0 = pt_page_count_matching_runs(out.pages[0], n)
+        let c1 = pt_page_count_matching_runs(out.pages[1], n)
+        assert c0 + c1 == 1u32
+    }
+    assert pt_page_contains_text(out.pages[0], "Q01") && pt_page_contains_text(out.pages[0], "Q13")
+    assert pt_page_contains_text(out.pages[1], "Q30")
+}
