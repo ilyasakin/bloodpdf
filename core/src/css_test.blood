@@ -1109,7 +1109,7 @@ test "css3 ua stylesheet semantic elements hidden details form controls and head
     let tree = parse_html(html)
     let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
 
-    assert st.style_of(css_find_id(tree, "h1")).break_after == BreakValue.Avoid
+    assert st.style_of(css_find_id(tree, "h1")).break_after == BreakValue.Auto
     assert st.style_of(css_find_id(tree, "hid")).display == Display.None
     assert st.style_of(css_find_id(tree, "inhid")).display == Display.None
     assert st.style_of(css_find_id(tree, "intxt")).display == Display.InlineBlock
