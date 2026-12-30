@@ -353,6 +353,28 @@ test "paginate break-after avoid keeps heading attached to following paragraph" 
     assert pt_page_contains_text(out.pages[1], "FOLLOWING-PARA")
 }
 
+test "paginate leaves a heading at the end of a page without an author break-after" {
+    // Chromium's UA stylesheet sets no break-after on headings: with the space of the
+    // previous test, the heading stays on page 1 and the paragraph starts page 2.
+    let html = """
+    <html><head><style>
+      @page { size: 360pt 240pt; margin: 20pt; }
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 11pt; line-height: 16pt; }
+      .spacer { height: 162pt; }
+      h2 { margin: 0; font-size: 14pt; line-height: 22pt; }
+      p { margin: 0; }
+    </style></head><body>
+      <div class="spacer">Spacer Top</div>
+      <h2>UA-HEADING</h2>
+      <p>FOLLOWING-PARA line one wraps cleanly across multiple lines so the paragraph is taller than remaining space on page one.</p>
+    </body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "UA-HEADING")
+    assert pt_page_contains_text(out.pages[1], "FOLLOWING-PARA")
+}
+
 test "paginate break-inside avoid keeps card intact on next page" {
     // Content height = 240 - 40 = 200pt. Spacer = 140pt -> leaves 60pt.
     // Card is 90pt tall with break-inside: avoid -> whole card moves intact to page 2!
