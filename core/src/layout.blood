@@ -368,6 +368,9 @@ priv struct LayoutState {
     clamped: ClampedLines = ClampedLines {}
     // Bounds of the positioned boxes left out because they are clipped away.
     culled: Option<Rect> = .None
+    // Height of an outside list-style-image marker: Blink lays it out as an inline picture with its
+    // bottom on the item's first baseline, so the item's first line is at least this tall above it
+    pending_marker_ascent: f64 = 0.0
     active_containers: Vec<ActiveContainer> = []
     layout_depth: u32
     // An estimate of the stack in use by nested layouts, in KiB.
@@ -9651,6 +9654,8 @@ priv fn layout_inline_atoms_with_mut_floats(
     if total_lines == 0u64 {
         return ([], 0.0)
     }
+    let marker_ascent = state.pending_marker_ascent
+    state.pending_marker_ascent = 0.0
     let line_boxes: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(total_lines)
     let cur_y = start_y
     // TXT-13: text-overflow: ellipsis applies whenever overflow != visible (not restricted to nowrap!)
@@ -9786,7 +9791,9 @@ priv fn layout_inline_atoms_with_mut_floats(
 
         let lm = measure_line_atoms(
             fonts, src_atoms.view_of(), placed.view_of(), ls, le, line_w,
-            strut_top, strut_bot, f64_max(block_lh, hard_brk_lh), may_justify,
+            // An outside image marker stands on the first baseline: the first line is that tall above it
+            if li == 0u64 { f64_max(strut_top, marker_ascent) } else { strut_top },
+            strut_bot, f64_max(block_lh, hard_brk_lh), may_justify,
         )
         let line_w = lm.width
         let max_top = lm.top
@@ -14136,6 +14143,7 @@ priv fn compute_block_setup(
         && s.unicode_bidi == UnicodeBidi.Normal
         && s.text_align_last != TextAlignLast.Justify
         && !(s.display == Display.ListItem && s.list_style_inside)
+        && state.pending_marker_ascent == 0.0
         && !s.word_break_all
         && !s.hyphens_auto
         && s.line_clamp == 0u32
@@ -14402,6 +14410,26 @@ priv fn push_bullet_marker_cmd(mut cmds: Vec<DrawCommand>, ltype: ListStyleType,
     }
 }
 
+// Height in pt of the picture an outside list item's marker is (list-style-image), or None when the
+// node is not such an item, a ::marker `content` replaces the picture, or it cannot be decoded.
+priv fn outside_marker_image_height(mut state: LayoutState, mut fonts: FontRegistry, node_id: u32) -> Option<f64> {
+    let csid = state.styled.node_style_id(node_id)
+    let cs = state.styled.pool.styles[csid.to_u64()]
+    if cs.display != Display.ListItem || cs.list_style_inside || cs.list_style_image_url.is_empty() {
+        return .None
+    }
+    let m_sid = state.styled.marker_style_id(node_id) ?? csid
+    if state.styled.pool.styles[m_sid.to_u64()].has_content {
+        return .None
+    }
+    let url = cs.list_style_image_url.clone()
+    let col = cs.color
+    let fs = cs.font_size
+    let .Some(found) = decode_list_marker_image_at(mut state, mut fonts, url, fs, col, false, 0.0, 0.0, true) else { return .None }
+    let (_, _, ih) = move found
+    .Some(ih)
+}
+
 priv fn push_marker_circle_ops(mut ops: Vec<PathOp>, cx: f64, cy: f64, r: f64) -> () {
     // 8-segment (45-deg) cubic circle avoids Poppler's coarse 4-segment octagon flattening on small bullets.
     let s = 0.7071067811865476
@@ -14649,6 +14677,8 @@ priv fn layout_block_apply_list_marker(
     mut ol_counter: i32,
     ol_step: i32,
 ) -> () {
+    // The item is laid out: a marker height its lines did not use must not reach the next one
+    state.pending_marker_ascent = 0.0
     let csid = state.styled.node_style_id(cid)
     let cs = state.styled.pool.styles[csid.to_u64()]
     if parse_attr_i32_opt(state.dom, cid, "value") is .Some(lv) {
@@ -15296,6 +15326,10 @@ priv fn push_block_frame_or_leaf(
     let resolved_sid = resolve_flow_length_exprs(mut state, orig_sid, avail_w, avail_h)
     if resolved_sid != orig_sid {
         state.styled.node_style[node_id.to_u64()] = resolved_sid
+    }
+    if outside_marker_image_height(mut state, mut fonts, node_id) is .Some(mh) {
+        // Kept through the item's leading blocks: the picture stands on the item's first line
+        state.pending_marker_ascent = f64_max(state.pending_marker_ascent, mh)
     }
     let setup = compute_block_setup(state, fonts, node_id, avail_w, avail_h, forced_outer_w, forced_outer_h, !parent_floats.is_empty())
     let href = effective_href(state.dom, node_id, inherited_href)
