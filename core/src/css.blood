@@ -4313,8 +4313,8 @@ priv fn css_get_or_register_layer(
         layer_order.push(anon.clone())
         return (id, anon)
     }
-    if layer_map.get_view(name) is .Some(v) {
-        return (v.to_owned(), name.clone())
+    if (try layer_map.get(name)).ok() is .Some(v) {
+        return (v, name.clone())
     }
     let id = next_layer
     next_layer += 1

@@ -2857,8 +2857,8 @@ priv fn intrinsic_replaced_width(
 
 priv fn peek_img_natural_size_pt(state: LayoutState, src: str) -> (f64, f64, Option<f64>) {
     if !src.is_empty() {
-        if state.image_cache.get_view(src) is .Some(cached_id) {
-            let idx = cached_id.to_owned().to_u64()
+        if (try state.image_cache.get(src)).ok() is .Some(cached_id) {
+            let idx = cached_id.to_u64()
             if idx > 0u64 && idx - 1u64 < state.images.len() {
                 let img = state.images[idx - 1u64]
                 return (img.width.to_f64() * 0.75, img.height.to_f64() * 0.75, .None)
@@ -3021,8 +3021,8 @@ priv enum LayoutImageSource {
 // resources. Keep vector sources separate since their viewport can vary.
 priv fn resolve_image_source(mut state: LayoutState, src: str) -> Option<LayoutImageSource> {
     if src.is_empty() { return .None }
-    let id = if state.image_cache.get_view(src) is .Some(cached) {
-        cached.to_owned()
+    let id = if (try state.image_cache.get(src)).ok() is .Some(cached) {
+        cached
     } else {
         let decoded = resolve_layout_image(mut state, src, false)
         let .Some(payload) = move decoded else { return .None }
