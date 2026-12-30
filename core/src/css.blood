@@ -7632,9 +7632,32 @@ priv fn css_parse_break_value(raw: str) -> Option<BreakValue> {
     }
 }
 
+// The predefined counter style names (CSS Counter Styles 3 §6-7) in ListStyleType order.
+const CSS_LIST_STYLE_KWS: str = ";none;disc;circle;square;decimal;decimal-leading-zero;lower-alpha;lower-latin;upper-alpha;upper-latin;lower-roman;upper-roman;lower-greek;disclosure-open;disclosure-closed;upper-armenian;armenian;lower-armenian;georgian;hebrew;cjk-decimal;cjk-earthly-branch;cjk-heavenly-stem;hiragana;katakana;hiragana-iroha;katakana-iroha;arabic-indic;persian;devanagari;bengali;gujarati;gurmukhi;kannada;khmer;lao;malayalam;myanmar;oriya;telugu;thai;tibetan;mongolian;tamil;"
+
+priv fn css_is_ident_token(t: str) -> bool {
+    if t.is_empty() { return false }
+    let b0 = t.byte(0u64)
+    if std.text.is_ascii_digit(b0) { return false }
+    if b0 == '-' && t.len() > 1u64 && std.text.is_ascii_digit(t.byte(1u64)) { return false }
+    for i in 0u64..t.len() {
+        if !css_is_ident_char(t.byte(i)) { return false }
+    }
+    true
+}
+
+// A list-style-type value that can name an @counter-style rule: a <custom-ident> (CSS Counter
+// Styles 3 §3). A rule that is not defined counts as decimal, as Chrome does; a value that is not
+// an identifier (`12px`) is invalid.
+priv fn css_is_counter_style_name(raw: str) -> bool {
+    let t = raw.trim()
+    css_is_ident_token(t)
+        && !packed_str_has(";inherit;initial;unset;revert;revert-layer;default;inside;outside;", std.text.ascii_lower_str(t))
+}
+
 priv fn css_parse_list_style_type(raw: str) -> Option<ListStyleType> {
     let t = std.text.ascii_lower_str(raw.trim())
-    match packed_str_idx(";none;disc;circle;square;decimal;decimal-leading-zero;lower-alpha;lower-latin;upper-alpha;upper-latin;lower-roman;upper-roman;lower-greek;cjk-decimal;armenian;georgian;hebrew;hiragana;katakana;arabic-indic;disclosure-open;disclosure-closed;", t) {
+    match packed_str_idx(CSS_LIST_STYLE_KWS, t) {
         0 => .Some(ListStyleType.None)
         1 => .Some(ListStyleType.Disc)
         2 => .Some(ListStyleType.Circle)
@@ -7646,15 +7669,36 @@ priv fn css_parse_list_style_type(raw: str) -> Option<ListStyleType> {
         10 => .Some(ListStyleType.LowerRoman)
         11 => .Some(ListStyleType.UpperRoman)
         12 => .Some(ListStyleType.LowerGreek)
-        13 => .Some(ListStyleType.CjkDecimal)
-        14 => .Some(ListStyleType.Armenian)
-        15 => .Some(ListStyleType.Georgian)
-        16 => .Some(ListStyleType.Hebrew)
-        17 => .Some(ListStyleType.Hiragana)
-        18 => .Some(ListStyleType.Katakana)
-        19 => .Some(ListStyleType.ArabicIndic)
-        20 => .Some(ListStyleType.DisclosureOpen)
-        21 => .Some(ListStyleType.DisclosureClosed)
+        13 => .Some(ListStyleType.DisclosureOpen)
+        14 => .Some(ListStyleType.DisclosureClosed)
+        15 | 16 => .Some(ListStyleType.UpperArmenian)
+        17 => .Some(ListStyleType.LowerArmenian)
+        18 => .Some(ListStyleType.Georgian)
+        19 => .Some(ListStyleType.Hebrew)
+        20 => .Some(ListStyleType.CjkDecimal)
+        21 => .Some(ListStyleType.CjkEarthlyBranch)
+        22 => .Some(ListStyleType.CjkHeavenlyStem)
+        23 => .Some(ListStyleType.Hiragana)
+        24 => .Some(ListStyleType.Katakana)
+        25 => .Some(ListStyleType.HiraganaIroha)
+        26 => .Some(ListStyleType.KatakanaIroha)
+        27 => .Some(ListStyleType.ArabicIndic)
+        28 => .Some(ListStyleType.Persian)
+        29 => .Some(ListStyleType.Devanagari)
+        30 => .Some(ListStyleType.Bengali)
+        31 => .Some(ListStyleType.Gujarati)
+        32 => .Some(ListStyleType.Gurmukhi)
+        33 => .Some(ListStyleType.Kannada)
+        34 => .Some(ListStyleType.Khmer)
+        35 => .Some(ListStyleType.Lao)
+        36 => .Some(ListStyleType.Malayalam)
+        37 => .Some(ListStyleType.Myanmar)
+        38 => .Some(ListStyleType.Oriya)
+        39 => .Some(ListStyleType.Telugu)
+        40 => .Some(ListStyleType.Thai)
+        41 => .Some(ListStyleType.Tibetan)
+        42 => .Some(ListStyleType.Mongolian)
+        43 => .Some(ListStyleType.Tamil)
         _ => .None
     }
 }
@@ -10451,7 +10495,7 @@ priv fn css_apply_list_style(mut style: ComputedStyle, val: str) -> bool {
             lst = t_val
             lcustom = ""
             lcustom_rule = ""
-        } else if !tok.contains("(") {
+        } else if css_is_counter_style_name(tok) {
             lst = ListStyleType.Decimal
             lcustom = ""
             lcustom_rule = tok.clone()
@@ -11170,7 +11214,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
             } else {
                 // CSS Counter Styles 3: <custom-ident> referencing @counter-style
                 let cn = val.trim()
-                if !cn.is_empty() && !cn.contains(" ") && !cn.contains("(") {
+                if css_is_counter_style_name(cn) {
                     style.list_style_type = ListStyleType.Decimal
                     style.list_style_custom = ""
                     style.list_style_custom_rule = cn

@@ -5058,3 +5058,36 @@ test "test_reg190_layer_ranks_deep_name_no_collision" {
     let st3 = compute_styles(tree3, sheet3, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     assert st3.style_of(css_find_id(tree3, "t")).color == Color.rgb(0, 170, 0)
 }
+
+// Every predefined counter style name is read; any other name is a counter style that is not
+// defined, which Chrome draws as decimal (it used to be dropped, keeping the inherited style).
+test "list-style-type reads the predefined counter styles and treats other names as decimal" {
+    let html = """
+    <html><body><ul id="u">
+      <li id="a" style="list-style-type: lower-armenian">a</li>
+      <li id="b" style="list-style-type: armenian">b</li>
+      <li id="c" style="list-style-type: hebrew">c</li>
+      <li id="d" style="list-style-type: cjk-earthly-branch">d</li>
+      <li id="e" style="list-style-type: katakana-iroha">e</li>
+      <li id="f" style="list-style-type: Arabic-Indic">f</li>
+      <li id="g" style="list-style-type: tamil">g</li>
+      <li id="h" style="list-style-type: no-such-style">h</li>
+      <li id="i" style="list-style: no-such-style inside">i</li>
+      <li id="j" style="list-style-type: 12px">j</li>
+    </ul></body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert st.style_of(css_find_id(tree, "a")).list_style_type == ListStyleType.LowerArmenian
+    assert st.style_of(css_find_id(tree, "b")).list_style_type == ListStyleType.UpperArmenian
+    assert st.style_of(css_find_id(tree, "c")).list_style_type == ListStyleType.Hebrew
+    assert st.style_of(css_find_id(tree, "d")).list_style_type == ListStyleType.CjkEarthlyBranch
+    assert st.style_of(css_find_id(tree, "e")).list_style_type == ListStyleType.KatakanaIroha
+    assert st.style_of(css_find_id(tree, "f")).list_style_type == ListStyleType.ArabicIndic
+    assert st.style_of(css_find_id(tree, "g")).list_style_type == ListStyleType.Tamil
+    assert st.style_of(css_find_id(tree, "h")).list_style_type == ListStyleType.Decimal
+    let si = st.style_of(css_find_id(tree, "i"))
+    assert si.list_style_type == ListStyleType.Decimal && si.list_style_inside
+    // not an identifier: invalid, the item keeps the <ul>'s disc
+    assert st.style_of(css_find_id(tree, "j")).list_style_type == ListStyleType.Disc
+}

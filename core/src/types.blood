@@ -1251,7 +1251,7 @@ pub enum ListStyleType {
     UpperRoman
     LowerGreek
     CjkDecimal
-    Armenian
+    UpperArmenian
     Georgian
     Hebrew
     Hiragana
@@ -1260,6 +1260,27 @@ pub enum ListStyleType {
     DisclosureOpen
     DisclosureClosed
     Custom
+    LowerArmenian
+    CjkEarthlyBranch
+    CjkHeavenlyStem
+    HiraganaIroha
+    KatakanaIroha
+    Persian
+    Devanagari
+    Bengali
+    Gujarati
+    Gurmukhi
+    Kannada
+    Khmer
+    Lao
+    Malayalam
+    Myanmar
+    Oriya
+    Telugu
+    Thai
+    Tibetan
+    Mongolian
+    Tamil
 }
 
 @derive(Copy, Eq, Show)
