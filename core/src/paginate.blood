@@ -10984,6 +10984,9 @@ priv fn paint_margin_background(mut cmds: Vec<DrawCommand>, mb: PageMarginBox, r
 
 priv fn margin_text_style(mb: PageMarginBox) -> ComputedStyle {
     let s = ComputedStyle.default()
+    s.font_family = if mb.families.is_empty() { [mb.font_family.clone()] } else { mb.families.clone() }
+    s.font_weight = mb.font_weight
+    s.font_style = mb.font_style
     s.font_size = mb.font_size
     s.line_height = mb.line_height
     s.line_height_is_mult = mb.line_height_is_mult
@@ -11004,6 +11007,22 @@ priv fn margin_box_element_ref(tokens: [ContentToken]) -> Option<(str, StringPol
         }
     }
     .None
+}
+
+// Width of a wrapped margin box line with font fallback (wrap_text measures one font).
+priv fn margin_line_width(fonts: FontRegistry, font_id: u32, s: ComputedStyle, line: WrappedLine) -> f64 {
+    if fonts.text_all_in_font(font_id, line.text) {
+        return line.width
+    }
+    let w = 0.0
+    let pos: u64 = 0
+    while pos < line.text.len() {
+        let (fid, end, _) = fallback_run(fonts, font_id, s, line.text, pos)
+        let part: view str = line.text[pos..end]
+        w += fonts.measure_text(fid, part.to_owned(), s.font_size, s.letter_spacing, s.ligatures)
+        pos = end
+    }
+    w
 }
 
 priv fn paint_margin_boxes(
@@ -11113,8 +11132,11 @@ priv fn paint_margin_boxes_with_running(
         } else if edge < 2u8 {
             let natural = 0.0
             if auto && !text.is_empty() {
-                let lines = wrap_text(fonts, font_id, text, mb.font_size, 1.0e12, margin_text_style(mb))
-                for line in lines { natural = std.f64.max(natural, line.width) }
+                let s = margin_text_style(mb)
+                let lines = wrap_text(fonts, font_id, text, mb.font_size, 1.0e12, s)
+                for line in lines {
+                    natural = std.f64.max(natural, margin_line_width(fonts, font_id, s, line))
+                }
             }
             let pad = inset.left + inset.right
             margin_axis_size(mb.width, mb.min_width, mb.max_width, r.w, natural + pad, pad, bb) + margin.left + margin.right
@@ -11169,11 +11191,22 @@ priv fn paint_margin_boxes_with_running(
         }
         let y = rect.y + item.inset.top + dy + ascent + lead
         for line in lines {
-            let x = align_line_x(rect.x + item.inset.left, w, line.width, mb.text_align)
-            let run = fonts.shape_run(font_id, line.text, mb.font_size, mb.color, x,
-                if ttf { blink_snap_px_pt(y) } else { y }, mb.letter_spacing, line.word_spacing, mb.ligatures)
-            paint_color_glyphs(fonts, mut run)
-            cmds.push(DrawCommand.DrawText { run: move run })
+            let line_w = margin_line_width(fonts, font_id, s, line)
+            let x = align_line_x(rect.x + item.inset.left, w, line_w, mb.text_align)
+            let ty = if ttf { blink_snap_px_pt(y) } else { y }
+            // Each character is drawn with the first font of the box's font-family list
+            // that has it, as in body text, so a footer in another script keeps its letters.
+            let pos: u64 = 0
+            while pos < line.text.len() {
+                let (fid, end, _) = fallback_run(fonts, font_id, s, line.text, pos)
+                let part: view str = line.text[pos..end]
+                let run = fonts.shape_run(fid, part.to_owned(), mb.font_size, mb.color, x, ty,
+                    mb.letter_spacing, line.word_spacing, mb.ligatures)
+                x += run.width
+                paint_color_glyphs(fonts, mut run)
+                cmds.push(DrawCommand.DrawText { run: move run })
+                pos = end
+            }
             y += line_h
         }
     }
