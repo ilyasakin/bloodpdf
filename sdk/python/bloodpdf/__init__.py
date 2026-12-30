@@ -815,6 +815,7 @@ class Engine:
         prefer_css_page_size: bool = True,
         scale: float = 1.0,
         tagged: bool = False,
+        quirks: bool = False,
         pdf_standard: str | None = None,
         attachments: Sequence[PdfAttachment | Mapping[str, Any]] | None = None,
         creation_date: str | None = None,
@@ -850,6 +851,7 @@ class Engine:
             | (4 if tagged else 0)
             | ((std_code & 0xF) << 3)
             | (0 if prefer_css_page_size else 128)
+            | (256 if quirks else 0)
         )
         per_call_atts = [_normalize_attachment(a) for a in attachments] if attachments else []
         eff_date = (creation_date or "").strip()
@@ -1037,6 +1039,7 @@ class Engine:
         prefer_css_page_size: bool = True,
         scale: float = 1.0,
         tagged: bool = False,
+        quirks: bool = False,
         pdf_standard: str | None = None,
         attachments: Sequence[PdfAttachment | Mapping[str, Any]] | None = None,
         creation_date: str | None = None,
@@ -1055,6 +1058,7 @@ class Engine:
             prefer_css_page_size=prefer_css_page_size,
             scale=scale,
             tagged=tagged,
+            quirks=quirks,
             pdf_standard=pdf_standard,
             attachments=attachments,
             creation_date=creation_date,
@@ -1086,6 +1090,7 @@ def render_detailed(
     landscape: bool = False,
     scale: float = 1.0,
     tagged: bool = False,
+    quirks: bool = False,
     pdf_standard: str | None = None,
     attachments: Sequence[PdfAttachment | Mapping[str, Any]] | None = None,
     creation_date: str | None = None,
@@ -1107,6 +1112,7 @@ def render_detailed(
                 landscape=landscape,
                 scale=scale,
                 tagged=tagged,
+                quirks=quirks,
                 pdf_standard=pdf_standard,
                 attachments=attachments,
                 creation_date=creation_date,
@@ -1123,6 +1129,7 @@ def render_detailed(
         landscape=landscape,
         scale=scale,
         tagged=tagged,
+        quirks=quirks,
         pdf_standard=pdf_standard,
         attachments=attachments,
         creation_date=creation_date,
@@ -1142,6 +1149,7 @@ def render(
     landscape: bool = False,
     scale: float = 1.0,
     tagged: bool = False,
+    quirks: bool = False,
     pdf_standard: str | None = None,
     attachments: Sequence[PdfAttachment | Mapping[str, Any]] | None = None,
     creation_date: str | None = None,
@@ -1161,6 +1169,7 @@ def render(
         landscape=landscape,
         scale=scale,
         tagged=tagged,
+        quirks=quirks,
         pdf_standard=pdf_standard,
         attachments=attachments,
         creation_date=creation_date,

@@ -4549,6 +4549,10 @@ priv struct InlineAtom {
     footnote_id: u32 = 0xFFFF_FFFFu32
     footnote_marker_id: u32 = 0xFFFF_FFFFu32
     running_id: u32 = 0xFFFF_FFFFu32
+    // Text (or a space) of the block itself, not of an inline box in it: in quirks mode only such
+    // text gives the line box the block's strut (Blink LogicalLineBuilder: EnsureTextMetrics on
+    // the line box state).
+    root_text: bool = false
 }
 
 priv fn inline_has_chrome_w(s: ComputedStyle, avail_w: f64) -> bool {
@@ -5123,6 +5127,11 @@ priv fn push_text_atoms_impl(
     if tag_id != 0u32 {
         for ai in start_atom_idx..atoms.len() {
             atoms[ai].tag_id = tag_id
+        }
+    }
+    if reset_vertical_align {
+        for ai in start_atom_idx..atoms.len() {
+            atoms[ai].root_text = true
         }
     }
     if span_chrome && atoms.len() > start_atom_idx {
@@ -7549,6 +7558,27 @@ priv fn measure_line_atoms(
     }
 }
 
+// Whether a line of a quirks-mode block gets the block's strut (Blink LogicalLineBuilder in quirks
+// mode): text or a space of the block itself sets it, and a <br> does on a line where nothing else
+// has metrics (an empty line). Images and text of inline boxes bring only their own metrics.
+priv fn quirks_line_has_strut(atoms: [InlineAtom], placed: [u64], ls: u64, le: u64, hard_brk: bool) -> bool {
+    let any_content = false
+    for k in ls..le {
+        let a = atoms[placed[k]]
+        match a.kind {
+            InlineAtomKind.Word { .. } | InlineAtomKind.Space { .. } => {
+                if a.root_text {
+                    return true
+                }
+                any_content = true
+            }
+            InlineAtomKind.AtomicBox { .. } => { any_content = true }
+            _ => ()
+        }
+    }
+    hard_brk && !any_content
+}
+
 priv fn layout_inline_atoms_with_mut_floats(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -7595,6 +7625,10 @@ priv fn layout_inline_atoms_with_mut_floats(
     let block_descent = -fonts.descent_pt(block_font_id, block_style.font_size)
     let block_lh = resolve_line_height_for_font(fonts, block_font_id, block_style)
     let est_lh = std.f64.max(1.0, block_lh)
+    // The line height quirk (quirks.spec.whatwg.org §3.3, Blink LineHeightMode::kQuirk): a line box
+    // starts without the block's strut; it gets it only from text of the block itself or from a <br>
+    // on a line with nothing else. A list item keeps the strut on every line.
+    let quirks_lines = state.dom.quirks && block_style.display != Display.ListItem
     let bs_word_break_all = block_style.word_break_all
     let bs_overflow_wrap = block_style.overflow_wrap_break
     let bs_text_overflow = block_style.text_overflow
@@ -8098,7 +8132,12 @@ priv fn layout_inline_atoms_with_mut_floats(
         }
 
         if line_end > line_start || hard_brk {
-            let max_lh_est = std.f64.max(est_lh, hard_brk_lh)
+            // The line's height so far as the line breaker knows it: the next line starts no higher.
+            let max_lh_est = if quirks_lines && !quirks_line_has_strut(src_atoms.view_of(), placed.view_of(), line_start, line_end, hard_brk) {
+                0.0
+            } else {
+                std.f64.max(est_lh, hard_brk_lh)
+            }
             for k in line_start..line_end {
                 max_lh_est = std.f64.max(max_lh_est, src_atoms[placed[k]].line_height)
             }
@@ -8278,9 +8317,15 @@ priv fn layout_inline_atoms_with_mut_floats(
             }
         }
 
+        let with_strut = !quirks_lines || quirks_line_has_strut(src_atoms.view_of(), placed.view_of(), ls, le, hard_brk)
+        // Without the strut the line's metrics start empty (Blink FontHeight::Empty()).
+        let no_metrics: f64 = -1.0e9
         let lm = measure_line_atoms(
             fonts, src_atoms.view_of(), placed.view_of(), ls, le, line_w,
-            strut_top, strut_bot, std.f64.max(block_lh, hard_brk_lh), may_justify,
+            if with_strut { strut_top } else { no_metrics },
+            if with_strut { strut_bot } else { no_metrics },
+            if with_strut { std.f64.max(block_lh, hard_brk_lh) } else { 0.0 },
+            may_justify,
         )
         let line_w = lm.width
         let max_top = lm.top
@@ -8291,6 +8336,11 @@ priv fn layout_inline_atoms_with_mut_floats(
         let any_sub_sup = lm.sub_sup
         let line_leader_cnt = lm.leaders
 
+        if max_top <= no_metrics || max_bot <= no_metrics {
+            // Nothing but top- or bottom-aligned boxes: Blink uses zero metrics
+            max_top = 0.0
+            max_bot = 0.0
+        }
         let line_h = std.f64.max(max_box_h, max_top + max_bot)
         let line_has_sub_sup = any_sub_sup && (max_top > strut_top + 0.01 || max_bot > strut_bot + 0.01)
         let baseline_y = (if line_has_sub_sup { blink_snap_px_pt(cur_y) } else { cur_y }) + max_top
@@ -12285,6 +12335,59 @@ priv fn only_floats_inside(state: LayoutState, b: LayoutBox) -> bool {
     true
 }
 
+// Blink's quirky containers (BlockNode::IsQuirkyContainer): the body and table cells of a
+// quirks-mode document.
+priv fn block_is_quirky_container(state: LayoutState, node_id: u32) -> bool {
+    if node_id == DOM_NONE || node_id.to_u64() >= state.dom.nodes.len() {
+        return false
+    }
+    let tag = state.dom.node_tag(node_id)
+    tag == "body" || tag == "td" || tag == "th"
+}
+
+// The top margin block `cid` carries up through margin collapsing (through its first in-flow
+// block children while no border, padding or new formatting context is between, and through list
+// items with outside markers), and the same without the quirky UA margins
+// (ComputedStyle.margin_top_quirk), which a quirky container drops.
+priv fn quirky_collapsed_margin_top(state: LayoutState, cid: u32, cb_w: f64, depth: u32) -> (f64, f64) {
+    let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+    let mt = if cs.margin_top.is_auto() { 0.0 } else { cs.margin_top.resolve(cb_w) }
+    let kept = if cs.margin_top_quirk { 0.0 } else { mt }
+    let pad = resolve_padding(cs, cb_w)
+    let bdr = resolve_border(cs)
+    let flows_through = cs.display == Display.Block || (cs.display == Display.ListItem && !cs.list_style_inside)
+    if !flows_through || cs.overflow != Overflow.Visible || pad.top > 0.0 || bdr.top > 0.0 || depth >= 8u32 {
+        return (mt, kept)
+    }
+    // The first in-flow child: skip white space, floats and out-of-flow boxes.
+    let ch = state.dom.first_child(cid)
+    while ch != DOM_NONE {
+        let n = state.dom.nodes[ch.to_u64()]
+        if n.kind == NodeKind.Text {
+            if !is_ascii_whitespace_only(state.dom.node_text(ch)) {
+                return (mt, kept)
+            }
+            ch = state.dom.next_sibling(ch)
+            continue
+        }
+        if n.kind != NodeKind.Element || is_skipped_tag(state.dom.node_tag(ch)) {
+            ch = state.dom.next_sibling(ch)
+            continue
+        }
+        let chs = state.styled.pool.styles[state.styled.node_style_id(ch).to_u64()]
+        if chs.display == Display.None || chs.position == Position.Absolute || chs.position == Position.Fixed || chs.float != FloatKind.None {
+            ch = state.dom.next_sibling(ch)
+            continue
+        }
+        if is_inline_level_display(chs.display) {
+            return (mt, kept)
+        }
+        let (c_all, c_kept) = quirky_collapsed_margin_top(state, ch, cb_w, depth + 1u32)
+        return (collapse_margins(mt, c_all), collapse_margins(kept, c_kept))
+    }
+    (mt, kept)
+}
+
 priv fn finish_block_child(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -12331,6 +12434,20 @@ priv fn finish_block_child(
     let mt_strut = if f.has_last_child_struts { f.last_child_top_strut } else { MarginStrut.from(mt) }
     let mb_strut = if f.has_last_child_struts { f.last_child_bot_strut } else { MarginStrut.from(mb) }
     f.has_last_child_struts = false
+    // Quirks mode: the UA's quirky margins that collapse into the start of the body or a table cell
+    // are dropped (Blink NGMarginStrut is_quirky_container_start), also those of a descendant whose
+    // margin collapses through, e.g. the <p> in body > ul > li > p.
+    if state.dom.quirks && !f.has_prev_block && block_is_quirky_container(state, f.node_id) {
+        let (all_mt, kept_mt) = quirky_collapsed_margin_top(state, cid, f.setup.flow_w, 0u32)
+        if std.f64.abs(all_mt - mt_strut.sum()) < 0.01 && std.f64.abs(kept_mt - all_mt) >= 0.01 {
+            mt_strut = MarginStrut.from(kept_mt)
+            if cs.margin_top_quirk {
+                let ne = last_e.margin
+                ne.top = 0.0
+                box_set_margin(mut f.children_boxes[last_idx], ne, mut state.edges)
+            }
+        }
+    }
     let inner_empty_or_sc = if f.has_last_child_self_collapsing {
         f.last_child_is_self_collapsing
     } else {

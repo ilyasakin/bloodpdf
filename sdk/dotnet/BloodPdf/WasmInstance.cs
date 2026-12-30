@@ -220,12 +220,13 @@ internal sealed class WasmInstance
         var margin = options?.Margin ?? PageMargin.Default;
         var stdCode = (int)(options?.PdfStandard ?? PdfStandard.None);
         // bloodpdf_render uses bit 1 to disable compression, bit 2 for tagged, bits 3..6 for PdfStandard,
-        // and bit 7 to ignore CSS @page { size } dimensions (prefer_css_page_size = false).
+        // bit 7 to ignore CSS @page { size } dimensions (prefer_css_page_size = false), and bit 8 for quirks mode.
         var renderFlags =
             (options?.Landscape == true ? 1 : 0) |
             (options?.Tagged == true ? 4 : 0) |
             ((stdCode & 0xF) << 3) |
-            (options?.PreferCssPageSize == false ? 128 : 0);
+            (options?.PreferCssPageSize == false ? 128 : 0) |
+            (options?.Quirks == true ? 256 : 0);
 
         var perCallAttachments = options?.Attachments;
         var hasPerCallAttachments = perCallAttachments is { Count: > 0 };

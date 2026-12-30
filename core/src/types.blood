@@ -352,6 +352,8 @@ pub struct DomTree {
     pub tag_pool: Vec<str>
     pub styles: Vec<str>
     pub meta: DocumentMeta
+    // Lay the document out in quirks mode (RenderOptions.quirks): Blink's line height quirk.
+    pub quirks: bool = false
 }
 
 pub fn DomTree.node_tag(tree: DomTree, node_id: u32) -> str {
@@ -1994,6 +1996,10 @@ pub struct ComputedStyle {
     pub background_repeat: BackgroundRepeat
     pub isolation_isolate: bool = false
     pub vertical_align_offset: Length
+    // Quirks mode: margin-top is the UA stylesheet's quirky margin (Chromium html.css `__qem`:
+    // p, h1-h6, ul, ol, dl, menu, dir, blockquote, pre, listing, xmp, plaintext), which Blink
+    // drops where it collapses into the start of the body or a table cell.
+    pub margin_top_quirk: bool = false
     pub text_indent_pct: f64
     pub line_clamp: u32 = 0u32
     pub line_clamp_standard: bool = false
@@ -2680,6 +2686,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || !len_eq(a.background_position.y, b.background_position.y)
         || a.background_repeat != b.background_repeat
         || !len_eq(a.vertical_align_offset, b.vertical_align_offset)
+        || a.margin_top_quirk != b.margin_top_quirk
     {
         return false
     }
@@ -4370,6 +4377,12 @@ pub struct RenderOptions {
     /// When false, `page_width`/`page_height` win (matching Chrome `preferCSSPageSize: false`),
     /// while CSS `@page` orientation and margins still apply.
     pub prefer_css_page_size: bool = true
+    /// Lay the document out the way Chrome does a page without `<!DOCTYPE html>` (quirks mode).
+    /// Only the line height quirk (quirks.spec.whatwg.org §3.3) is applied: a line box gets the
+    /// block's strut only from the block's own text, a `<br>` on an empty line or a list item.
+    /// Quirks-mode style rules (tables not inheriting font sizes, body and cell margins) are
+    /// left to the caller's CSS.
+    pub quirks: bool = false
     pub extra_css: str
     pub fonts: Vec<FontInput>
     pub title: str
