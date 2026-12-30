@@ -4314,6 +4314,11 @@ test "a box takes its last line along when its end padding does not fit" {
     // The page breaks between the children when there are more.
     let children = pt_page_end("<div class=\"end\"><div style=\"height:250px\"></div><p>ONE<br>TWO</p></div>")
     assert !pt_page_contains_text(children.pages[0], "ONE") && pt_page_contains_text(children.pages[1], "ONE")
+    let short = pt_page_end("<div style=\"height:230px\"></div><div class=\"end\"><div>ONE</div><div style=\"padding-bottom:5px\">TWO<br>SIX</div></div>")
+    assert pt_page_contains_text(short.pages[0], "ONE") && !pt_page_contains_text(short.pages[0], "TWO")
+    // Nothing moves along with the padding of a box with a set height.
+    let own = pt_page_end("<div style=\"height:270px\"></div><div class=\"end\" style=\"height:30px\"><div>ONE</div></div>")
+    assert pt_page_contains_text(own.pages[0], "ONE")
     // A box with a set height cannot part before its text.
     let set = pt_page_end("<div style=\"height:250px\"></div><div class=\"end\"><div style=\"height:40px\">ONE</div></div>")
     assert !pt_page_contains_text(set.pages[0], "ONE") && pt_page_contains_text(set.pages[1], "ONE")
@@ -4328,6 +4333,9 @@ test "a flex row at the page end breaks in the item that does not fit" {
     let padded = pt_page_end_row("main div{padding-bottom:30px}", "<p>ONE</p><p>TWO</p>")
     assert pt_page_contains_text(padded.pages[0], "ONE") && pt_page_contains_text(padded.pages[0], "SIDE")
     assert pt_page_contains_text(padded.pages[1], "TWO")
+    // An item that may not break moves, and takes the row along.
+    let kept = pt_page_end_row("main div+div{break-inside:avoid;padding-bottom:50px}", "<p>ONE</p><p>TWO</p><p>SIX</p><p>TEN</p>")
+    assert !pt_page_contains_text(kept.pages[0], "ONE") && pt_page_contains_text(kept.pages[1], "SIDE")
     // Every item fits but the end of the row does not: the row moves as a whole.
     let whole = pt_page_end_row("main{padding-bottom:30px}", "<p>ONE</p><p>TWO</p>")
     assert !pt_page_contains_text(whole.pages[0], "ONE") && !pt_page_contains_text(whole.pages[0], "SIDE")
@@ -4351,6 +4359,12 @@ test "a box that may not break keeps its start before a forced break inside it" 
     """, RenderOptions.default())
     assert out.pages.len() == 2u64
     assert pt_page_contains_text(out.pages[0], "FIRST") && pt_page_contains_text(out.pages[1], "SECOND")
+}
+
+test "a forced break after an item of the last flex row starts a new page" {
+    let out = pt_page_end("<main><div style=\"break-after:page\">ONE</div><div>TWO</div></main><div>END</div>")
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "TWO") && pt_page_contains_text(out.pages[1], "END")
 }
 
 test "negative margin-top pulls the first box of the document or a forced page up" {
