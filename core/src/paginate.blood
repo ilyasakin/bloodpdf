@@ -3409,7 +3409,7 @@ priv fn mc_table_fill_cols(
     for bk in 0..k_n {
         let (_, _, bot) = brks[bk]
         let next_bot = if bk + 1u64 < k_n { let (_, _, nb) = brks[bk + 1u64]; nb } else { b.rect.y + b.rect.h }
-        if base + (next_bot - piece_top) > target_h + 0.5 {
+        if base + (next_bot - piece_top) > target_h + FIT_SLACK {
             let over = base + (next_bot - piece_top) - target_h
             if min_over < 0.0 || over < min_over { min_over = over }
             cols += 1u64
@@ -3483,7 +3483,7 @@ priv fn mc_split_table(
     mut run_pool: TextRunPool,
     mut extras: Vec<LayoutExtra>,
 ) -> (Option<LayoutBox>, Option<LayoutBox>) {
-    if t.rect.h <= avail_h + 0.5 {
+    if t.rect.h <= avail_h + FIT_SLACK {
         return (.Some(move t), .None)
     }
     let tst = style_pool.styles[t.style_id.to_u64()]
@@ -3500,7 +3500,7 @@ priv fn mc_split_table(
     let pick: Option<u64> = .None
     for bi in 0..breaks.len() {
         let (_, _, bot) = breaks[bi]
-        if (bot - t.rect.y) + foot_h <= avail_h + 0.5 {
+        if (bot - t.rect.y) + foot_h <= avail_h + FIT_SLACK {
             pick = .Some(bi)
         }
     }
@@ -3639,7 +3639,7 @@ priv fn mc_merge_table_pieces(
     mut extras: Vec<LayoutExtra>,
 ) -> Vec<LayoutBox> {
     let has_cont = for i in 0..items.len() {
-        if items[i].kind == BoxKind.Table && (items[i].flags & BOX_FLAG_MC_CONT) != 0u8 { break true }
+        if items[i].kind == BoxKind.Table && (items[i].flags & BOX_FLAG_MC_CONT) != 0u16 { break true }
     } else {
         false
     }
@@ -3652,7 +3652,7 @@ priv fn mc_merge_table_pieces(
             false
         } else {
             let last = out[out.len() - 1u64]
-            last.kind == BoxKind.Table && (last.flags & BOX_FLAG_MC_CONT) != 0u8 && b.kind == BoxKind.Table
+            last.kind == BoxKind.Table && (last.flags & BOX_FLAG_MC_CONT) != 0u16 && b.kind == BoxKind.Table
         }
         if !joins {
             out.push(move b)
@@ -3679,7 +3679,7 @@ priv fn mc_join_table_pair(
     let head_bot = head.rect.y
     let head_src = std.mem.take(mut head.children)
     for g in move head_src {
-        if (g.flags & BOX_FLAG_MC_REPEAT) != 0u8 && g.kind == BoxKind.TableFooterGroup {
+        if (g.flags & BOX_FLAG_MC_REPEAT) != 0u16 && g.kind == BoxKind.TableFooterGroup {
             continue
         }
         if g.kind == BoxKind.TableBodyGroup && !g.children.is_empty() {
@@ -3693,7 +3693,7 @@ priv fn mc_join_table_pair(
     let first_row_y: Option<f64> = .None
     let tail_src = std.mem.take(mut tail.children)
     for g in move tail_src {
-        if (g.flags & BOX_FLAG_MC_REPEAT) != 0u8 && g.kind == BoxKind.TableHeaderGroup {
+        if (g.flags & BOX_FLAG_MC_REPEAT) != 0u16 && g.kind == BoxKind.TableHeaderGroup {
             continue
         }
         if first_row_y.is_none() && g.kind == BoxKind.TableBodyGroup && !g.children.is_empty() {
@@ -6933,7 +6933,7 @@ priv fn extract_block_container_info(
         let st = p.style_pool.styles[box.style_id.to_u64()]
         let top_inset = box_e.border.top + box_e.padding.top
         let bot_inset = box_e.border.bottom + box_e.padding.bottom
-        let wrap_children = box_needs_fragment_wrapper(box, p.style_pool, p.extras.view_of()) || (p.wraps_items && (box.flags & BOX_FLAG_ITEM) != 0u8)
+        let wrap_children = box_needs_fragment_wrapper(box, p.style_pool, p.extras.view_of()) || (p.wraps_items && (box.flags & BOX_FLAG_ITEM) != 0u16)
         let draw_chrome = has_visible_chrome(box, p.style_pool, p.edge_pool, p.extras.view_of()) || wrap_children
         let has_own_svg = box.extra_id != BOX_EXTRA_NONE
             && box.extra_id.to_u64() < p.extras.len()
@@ -11599,7 +11599,7 @@ priv fn is_inline_foreground_box(b: LayoutBox, st: ComputedStyle) -> bool {
 
 // Boxes that paint as one unit along with the text: inline-level boxes, and flex and grid items.
 priv fn paints_with_text(b: LayoutBox, st: ComputedStyle) -> bool {
-    (b.flags & BOX_FLAG_ITEM) != 0u8 || is_inline_foreground_box(b, st)
+    (b.flags & BOX_FLAG_ITEM) != 0u16 || is_inline_foreground_box(b, st)
 }
 
 // An empty overflow clip hides the whole subtree.
@@ -11610,7 +11610,7 @@ priv fn is_clipped_away(b: LayoutBox, st: ComputedStyle) -> bool {
 
 // The area a box's own background, borders and shadows can paint, if any.
 priv fn decoration_area(b: LayoutBox, st: ComputedStyle, extras: [LayoutExtra]) -> Option<Rect> {
-    if st.visibility != Visibility.Visible || (b.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8 || b.rect.w <= 0.0 || b.rect.h <= 0.0 {
+    if st.visibility != Visibility.Visible || (b.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u16 || b.rect.w <= 0.0 || b.rect.h <= 0.0 {
         return .None
     }
     let border = f64_max(
@@ -12254,7 +12254,7 @@ priv fn paint_table_part_layer_into_cells(
             continue
         }
         if ch.kind != BoxKind.TableCell { continue }
-        if (ch.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8 { continue }
+        if (ch.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u16 { continue }
         let cs = style_pool.styles[ch.style_id.to_u64()]
         if cs.visibility != Visibility.Visible { continue }
         if filter_cols {
@@ -13385,7 +13385,7 @@ priv fn can_decorate_cell(c: LayoutBox, style_pool: StylePool, extras: [LayoutEx
     let st = style_pool.styles[c.style_id.to_u64()]
     let paint_r = snap_rect_px(c.rect)
     c.kind == BoxKind.TableCell && st.visibility == Visibility.Visible
-        && (c.flags & (BOX_FLAG_EMPTY_CELL_HIDDEN | BOX_FLAG_RUNS_ONLY)) == 0u8
+        && (c.flags & (BOX_FLAG_EMPTY_CELL_HIDDEN | BOX_FLAG_RUNS_ONLY)) == 0u16
         && paint_r.w > 0.0 && paint_r.h > 0.0
         && st.box_shadows.is_empty() && st.background_clip != BackgroundClip.Text
         && !is_positioned_box(st) && !is_paint_barrier_style(st, box_z_index(c, extras))
@@ -13593,7 +13593,7 @@ priv fn run_paint_stack(
                     cmd_begin_opacity(mut cmds, alpha)
                 }
 
-                let is_empty_cell_hidden = (b.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8
+                let is_empty_cell_hidden = (b.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u16
                 let visible = style_pool.styles[sid].visibility == Visibility.Visible && !is_empty_cell_hidden
                 let is_collapsed_cell = b.kind == BoxKind.TableCell
                     && style_pool.styles[sid].border_collapse == BorderCollapse.Collapse
@@ -13731,8 +13731,8 @@ priv fn run_paint_stack(
                     }
                 }
 
-                let runs_only = (b.flags & BOX_FLAG_RUNS_ONLY) != 0u8
-                let is_split = (b.flags & BOX_FLAG_SPLIT) != 0u8
+                let runs_only = (b.flags & BOX_FLAG_RUNS_ONLY) != 0u16
+                let is_split = (b.flags & BOX_FLAG_SPLIT) != 0u16
                 let own_decorations = visible && !decorated && !runs_only
                 if own_decorations && paint_r.w > 0.0 && paint_r.h > 0.0 {
                     let edges = edge_pool.edges[b.edges_id.to_u64()]
@@ -13966,7 +13966,7 @@ priv fn run_paint_stack(
                 if visible {
                     if has_extra && (runs_only || !is_split) {
                         let eidx = b.extra_id.to_u64()
-                        let is_replaced_img = b.kind == BoxKind.Image || (b.flags & BOX_FLAG_SVG_IMG) != 0u8
+                        let is_replaced_img = b.kind == BoxKind.Image || (b.flags & BOX_FLAG_SVG_IMG) != 0u16
                         let img_edges = edge_pool.edges[b.edges_id.to_u64()]
                         if extras[eidx].image_id is .Some(img_id) {
                             let cr = box_content_rect(b, edge_pool, extras.view_of())
@@ -14010,7 +14010,7 @@ priv fn run_paint_stack(
                         if !extras[eidx].svg_commands.is_empty() {
                             let cr = box_content_rect(b, edge_pool, extras.view_of())
                             let svg_cmds = std.mem.take(mut extras[eidx].svg_commands)
-                            let text_only = (b.flags & BOX_FLAG_SVG_TEXT) != 0u8
+                            let text_only = (b.flags & BOX_FLAG_SVG_TEXT) != 0u16
                             if is_replaced_img {
                                 let cbox_r = inset_background_rect(inset_background_rect(paint_r, img_edges.border), img_edges.padding)
                                 let cbox_rad = inset_radii(inset_radii(radii, img_edges.border), img_edges.padding)
@@ -15154,7 +15154,7 @@ priv fn paginate_into_builders_impl(
         let kept_kids: Vec<LayoutBox> = []
         let orig_kids = std.mem.take(mut root_box.children)
         for ch in move orig_kids {
-            if (ch.flags & BOX_FLAG_ICB_ABS) != 0u8 {
+            if (ch.flags & BOX_FLAG_ICB_ABS) != 0u16 {
                 box_push(mut icb_abs, move ch)
             } else {
                 box_push(mut kept_kids, move ch)
@@ -15187,7 +15187,7 @@ priv fn paginate_into_builders_impl(
             let c_float = cst.float
             let c_clear = cst.clear
             let c_eff_bb = cf.brk_before[i]
-            let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u8
+            let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u16
 
             // R2-PAG-03: Paginate top-level floated children in a parallel sub-flow
             if c_pos != Position.Absolute && c_pos != Position.Fixed && c_float != FloatKind.None {
@@ -16482,7 +16482,7 @@ priv fn sess_place_flow_boxes(
     let bi: u64 = 0u64
     for tb in move boxes {
         if sess.p.page_limit_hit { break }
-        let is_icb_abs = (tb.flags & BOX_FLAG_ICB_ABS) != 0u8
+        let is_icb_abs = (tb.flags & BOX_FLAG_ICB_ABS) != 0u16
         let tb_st = sess.p.style_pool.styles[tb.style_id.to_u64()]
         let tb_pos = tb_st.position
         let tb_ba = tb_st.break_after
@@ -16608,7 +16608,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
             if p.page_limit_hit { break }
             if lazy_tbl_opt.is_some() || next_wrapper_opt.is_some() {
                 if p.style_pool.styles[child.style_id.to_u64()].position == Position.Absolute {
-                    let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u8
+                    let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u16
                     p.place_box(move child, if is_icb_abs { 0.0 } else { root_x }, fixed_boxes.view_of(), mut fonts, images.view_of())
                 } else if !open_wrappers.is_empty() {
                     let top_w = open_wrappers.len() - 1u64
@@ -16653,7 +16653,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
                     p.advance_page()
                 }
             }
-            let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u8
+            let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u16
             p.place_box(move child, if is_icb_abs { 0.0 } else { root_x }, fixed_boxes.view_of(), mut fonts, images.view_of())
             flush_ready_pages(mut p, fixed_boxes.view_of(), mut fonts, images.view_of(), p.cur_page.to_u64())
             i = i + 1u64
@@ -17034,7 +17034,7 @@ pub fn StreamingPaginatorSession.begin_blocks_with_registries(
                 p.advance_page()
             }
         }
-        let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u8
+        let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u16
         p.place_box(move child, if is_icb_abs { 0.0 } else { root_x }, fixed_boxes.view_of(), mut fonts, images.view_of())
         flush_ready_pages(mut p, fixed_boxes.view_of(), mut fonts, images.view_of(), p.cur_page.to_u64())
         i += 1u64

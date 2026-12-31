@@ -5086,10 +5086,10 @@ test "layout blink table parity collapsed grid fixed auto rowspan valign caption
     assert lt_must_id(lo, "t20").rect.w < 160.0
 
     // TBL-17: empty-cells: hide hides empty and whitespace-only cells, keeps filled and &nbsp;
-    assert (lt_must_id(lo, "e_fill").flags & BOX_FLAG_EMPTY_CELL_HIDDEN) == 0u8
-    assert (lt_must_id(lo, "e_empty").flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8
-    assert (lt_must_id(lo, "e_ws").flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8
-    assert (lt_must_id(lo, "e_nbsp").flags & BOX_FLAG_EMPTY_CELL_HIDDEN) == 0u8
+    assert (lt_must_id(lo, "e_fill").flags & BOX_FLAG_EMPTY_CELL_HIDDEN) == 0u16
+    assert (lt_must_id(lo, "e_empty").flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u16
+    assert (lt_must_id(lo, "e_ws").flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u16
+    assert (lt_must_id(lo, "e_nbsp").flags & BOX_FLAG_EMPTY_CELL_HIDDEN) == 0u16
 }
 
 test "layout blink wave6a positioning containing blocks static pos floats and canvas bg (POS-01..07 PNT-01 PNT-08)" {
@@ -5155,7 +5155,7 @@ test "layout blink wave6a positioning containing blocks static pos floats and ca
 
     // POS-03: #p3_icb resolves against ICB (0,0), flagged BOX_FLAG_ICB_ABS (not body margin 15pt!)
     let p3 = lt_must_id(lo, "p3_icb")
-    assert (p3.flags & BOX_FLAG_ICB_ABS) != 0u8
+    assert (p3.flags & BOX_FLAG_ICB_ABS) != 0u16
     assert lt_approx(p3.rect.x, 0.0, 0.5) && lt_approx(p3.rect.y, 0.0, 0.5)
 
     // POS-04: #p4_abs is positioned at #p4_rel inline box's top-left (x > wrap left edge)

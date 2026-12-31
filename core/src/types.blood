@@ -4291,7 +4291,7 @@ pub const LINE_NONE: f64 = -1.0e30
 
 pub struct LayoutBox {
     pub kind: BoxKind
-    pub flags: u8
+    pub flags: u16
     pub tag_id: u32 = 0u32
     pub style_id: u32
     pub edges_id: u32

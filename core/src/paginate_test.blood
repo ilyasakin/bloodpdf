@@ -5517,7 +5517,7 @@ test "test_reg180_writer_objects_rrect_border_image_svg_blur" {
         let extras: Vec<LayoutExtra> = [move ex]
         let bx = LayoutBox {
             kind: BoxKind.Svg
-            flags: 0u8
+            flags: 0u16
             style_id: 0u32
             edges_id: 0u32
             extra_id: 0u32
@@ -6099,7 +6099,7 @@ test "test_ghsa2_max_doc_pages_cap" {
     for i in 0u64..10050u64 {
         let bx = LayoutBox {
             kind: BoxKind.Block
-            flags: 0u8
+            flags: 0u16
             style_id: brk_sid
             edges_id: 0u32
             extra_id: BOX_EXTRA_NONE
@@ -6112,7 +6112,7 @@ test "test_ghsa2_max_doc_pages_cap" {
     }
     let root = LayoutBox {
         kind: BoxKind.Block
-        flags: 0u8
+        flags: 0u16
         style_id: 0u32
         edges_id: 0u32
         extra_id: BOX_EXTRA_NONE
@@ -6196,7 +6196,7 @@ test "test_ghsa2_table_avoid_chain_linear_and_parity" {
     for ri in 0..nrows {
         rows.push(LayoutBox {
             kind: BoxKind.TableRow
-            flags: 0u8
+            flags: 0u16
             style_id: row_sid
             edges_id: 0u32
             extra_id: BOX_EXTRA_NONE
@@ -6208,7 +6208,7 @@ test "test_ghsa2_table_avoid_chain_linear_and_parity" {
     }
     let tbl = LayoutBox {
         kind: BoxKind.Table
-        flags: 0u8
+        flags: 0u16
         style_id: tbl_sid
         edges_id: 0u32
         extra_id: BOX_EXTRA_NONE
@@ -6219,7 +6219,7 @@ test "test_ghsa2_table_avoid_chain_linear_and_parity" {
     }
     let root = LayoutBox {
         kind: BoxKind.Block
-        flags: 0u8
+        flags: 0u16
         style_id: 0u32
         edges_id: 0u32
         extra_id: BOX_EXTRA_NONE
@@ -6245,7 +6245,7 @@ test "test_ghsa2_merge_sort_grid_and_z_order" {
     for i in 0..small_zs.len() {
         let bx = LayoutBox {
             kind: BoxKind.Block
-            flags: 0u8
+            flags: 0u16
             style_id: i.to_u32()
             edges_id: 0u32
             extra_id: BOX_EXTRA_NONE
@@ -6276,7 +6276,7 @@ test "test_ghsa2_merge_sort_grid_and_z_order" {
         let z = (n_z - 1u64 - i).to_i32()
         let bx = LayoutBox {
             kind: BoxKind.Block
-            flags: 0u8
+            flags: 0u16
             style_id: i.to_u32()
             edges_id: 0u32
             extra_id: BOX_EXTRA_NONE
@@ -6315,20 +6315,20 @@ test "test_ghsa2_merge_sort_grid_and_z_order" {
     // while item 2 (y=0.0) moves before them.
     let g_kids: Vec<LayoutBox> = [
         LayoutBox {
-            kind: BoxKind.Block, flags: 0u8, style_id: item_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+            kind: BoxKind.Block, flags: 0u16, style_id: item_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
             rect: Rect { x: 0.0, y: 20.0, w: 40.0, h: 10.0 }, run_start: 0u32, run_len: 0u16, children: []
         },
         LayoutBox {
-            kind: BoxKind.Block, flags: 0u8, style_id: item_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+            kind: BoxKind.Block, flags: 0u16, style_id: item_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
             rect: Rect { x: 50.0, y: 19.7, w: 40.0, h: 10.0 }, run_start: 0u32, run_len: 0u16, children: []
         },
         LayoutBox {
-            kind: BoxKind.Block, flags: 0u8, style_id: item_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+            kind: BoxKind.Block, flags: 0u16, style_id: item_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
             rect: Rect { x: 100.0, y: 0.0, w: 40.0, h: 10.0 }, run_start: 0u32, run_len: 0u16, children: []
         },
     ]
     let g_box = LayoutBox {
-        kind: BoxKind.Grid, flags: 0u8, style_id: grid_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+        kind: BoxKind.Grid, flags: 0u16, style_id: grid_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
         rect: Rect { x: 0.0, y: 0.0, w: 200.0, h: 30.0 }, run_start: 0u32, run_len: 0u16, children: move g_kids
     }
     // Scale check: 15,000 reverse-y grid children (112M inner steps on pre-fix O(N^2) insertion sort).
@@ -6336,18 +6336,18 @@ test "test_ghsa2_merge_sort_grid_and_z_order" {
     let big_g_kids: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(n_g)
     for i in 0..n_g {
         big_g_kids.push(LayoutBox {
-            kind: BoxKind.Block, flags: 0u8, style_id: item_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+            kind: BoxKind.Block, flags: 0u16, style_id: item_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
             rect: Rect { x: 0.0, y: (n_g - 1u64 - i).to_f64() * 5.0, w: 100.0, h: 4.0 },
             run_start: 0u32, run_len: 0u16, children: []
         })
     }
     let big_g_box = LayoutBox {
-        kind: BoxKind.Grid, flags: 0u8, style_id: grid_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+        kind: BoxKind.Grid, flags: 0u16, style_id: grid_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
         rect: Rect { x: 0.0, y: 0.0, w: 200.0, h: n_g.to_f64() * 5.0 },
         run_start: 0u32, run_len: 0u16, children: move big_g_kids
     }
     let root = LayoutBox {
-        kind: BoxKind.Block, flags: 0u8, style_id: 0u32, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+        kind: BoxKind.Block, flags: 0u16, style_id: 0u32, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
         rect: Rect { x: 0.0, y: 0.0, w: 200.0, h: n_g.to_f64() * 5.0 + 40.0 },
         run_start: 0u32, run_len: 0u16, children: [move g_box, move big_g_box]
     }
@@ -6403,4 +6403,36 @@ test "paginate multicol table breaks between rows and repeats its header" {
     }
     assert pt_page_contains_text(out.pages[0], "Q01") && pt_page_contains_text(out.pages[0], "Q13")
     assert pt_page_contains_text(out.pages[1], "Q30")
+}
+
+test "box flags are distinct bits" {
+    // LayoutBox.flags holds each flag in its own bit: the multi-column table flags once took
+    // the bits of BOX_FLAG_ITEM and BOX_FLAG_SPLIT.
+    let flags = [
+        BOX_FLAG_LAZY_TABLE, BOX_FLAG_SVG_TEXT, BOX_FLAG_EMPTY_CELL_HIDDEN, BOX_FLAG_SVG_IMG, BOX_FLAG_ICB_ABS,
+        BOX_FLAG_RUNS_ONLY, BOX_FLAG_ITEM, BOX_FLAG_SPLIT, BOX_FLAG_MC_CONT, BOX_FLAG_MC_REPEAT,
+    ]
+    let seen = 0u64
+    for f in flags {
+        let b = f.to_u64()
+        assert b != 0u64 && (b & (b - 1u64)) == 0u64
+        assert (seen & b) == 0u64
+        seen = seen | b
+    }
+}
+
+// A <thead> repeated at the top of the next column is a whole copy: it draws its own outline
+// and stays a table part, not a flex or grid item, nor a box split by a page break.
+test "paginate multicol table head copies keep their own outline" {
+    let sb = std.bytes.Bytes.new()
+    pt_mc_table_html(mut sb, 16u64)
+    let html = sb.to_str()?.replace("<style>", "<style>thead{outline:2px solid rgb(0,0,255)}")
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1u64
+    assert pt_page_count_matching_runs(out.pages[0], "HDR") == 2u32
+    let outlines = 0u32
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.StrokeRect { color, .. } && color == Color.rgb(0, 0, 255) { outlines += 1u32 }
+    }
+    assert outlines == 2u32
 }

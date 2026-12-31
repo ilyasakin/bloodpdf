@@ -17,21 +17,21 @@ namespace bloodpdf
 //   - Positioning (static, relative, absolute, fixed), box-sizing, replaced <img>/<svg>
 // ============================================================================
 
-pub const BOX_FLAG_LAZY_TABLE: u8 = 1u8
-pub const BOX_FLAG_SVG_TEXT: u8 = 2u8
-pub const BOX_FLAG_EMPTY_CELL_HIDDEN: u8 = 4u8
-pub const BOX_FLAG_SVG_IMG: u8 = 8u8
-pub const BOX_FLAG_ICB_ABS: u8 = 16u8
+pub const BOX_FLAG_LAZY_TABLE: u16 = 1u16
+pub const BOX_FLAG_SVG_TEXT: u16 = 2u16
+pub const BOX_FLAG_EMPTY_CELL_HIDDEN: u16 = 4u16
+pub const BOX_FLAG_SVG_IMG: u16 = 8u16
+pub const BOX_FLAG_ICB_ABS: u16 = 16u16
 // Paints another box's text, list marker or outline, never its own decorations or children.
-pub const BOX_FLAG_RUNS_ONLY: u8 = 32u8
+pub const BOX_FLAG_RUNS_ONLY: u16 = 32u16
 // Flex or grid item. Page breaks can leave an item without its container box.
-pub const BOX_FLAG_ITEM: u8 = 64u8
+pub const BOX_FLAG_ITEM: u16 = 64u16
 // Leaves its outline, and its marker unless RUNS_ONLY is also set, to a later RUNS_ONLY box.
-pub const BOX_FLAG_SPLIT: u8 = 128u8
+pub const BOX_FLAG_SPLIT: u16 = 128u16
 // A table fragment from a multi-column split that continues in the next box
-pub const BOX_FLAG_MC_CONT: u8 = 64u8
+pub const BOX_FLAG_MC_CONT: u16 = 256u16
 // A <thead> / <tfoot> copy repeated in a table fragment of a multi-column split
-pub const BOX_FLAG_MC_REPEAT: u8 = 128u8
+pub const BOX_FLAG_MC_REPEAT: u16 = 512u16
 
 pub struct LazyTableSection {
     rows: Vec<TableRowInfo>
@@ -605,7 +605,7 @@ pub fn make_layout_box(
 ) -> LayoutBox {
     LayoutBox {
         kind
-        flags: 0u8
+        flags: 0u16
         style_id
         edges_id
         extra_id: BOX_EXTRA_NONE
@@ -12228,7 +12228,7 @@ priv fn drain_pending_list(
     pad_rect: Rect,
     cb_is_rtl: bool,
     clip: bool,
-    flag_mask: u8,
+    flag_mask: u16,
     mut children_boxes: Vec<LayoutBox>,
 ) -> () {
     let n_abs = local_abs.len()
@@ -12283,7 +12283,7 @@ priv fn drain_pending_abs(
             vpush_pending_abs(mut local_abs, move pa)
         }
     }
-    drain_pending_list(mut state, mut fonts, move local_abs, pad_rect, cb_is_rtl, clip, 0u8, mut children_boxes)
+    drain_pending_list(mut state, mut fonts, move local_abs, pad_rect, cb_is_rtl, clip, 0u16, mut children_boxes)
 }
 
 priv fn drain_pending_fixed(
@@ -12309,7 +12309,7 @@ priv fn drain_pending_fixed(
             vpush_pending_abs(mut local_fix, move pf)
         }
     }
-    drain_pending_list(mut state, mut fonts, move local_fix, pad_rect, cb_is_rtl, clip, 0u8, mut children_boxes)
+    drain_pending_list(mut state, mut fonts, move local_fix, pad_rect, cb_is_rtl, clip, 0u16, mut children_boxes)
 }
 
 priv fn length_has_pct(l: Length) -> bool {
@@ -25290,14 +25290,14 @@ priv fn apply_row_height_adds_to_section(
         let rh = sb.children[ri].rect.h
         sb.children[ri].rect.h = rh + add_h
         for cell in mut sb.children[ri].children {
-            if (cell.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8 { continue }
+            if (cell.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u16 { continue }
             let cva = state.styled.pool.styles[cell.style_id.to_u64()].vertical_align
             expand_cell_box_height(mut state, mut fonts, mut cell, cva, add_h)
         }
         let cur_row_y = old_row_y + row_shift
         for pr in 0..ri {
             for cell in mut sb.children[pr].children {
-                if (cell.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8 { continue }
+                if (cell.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u16 { continue }
                 if cell.rect.y + cell.rect.h > cur_row_y + 0.5 {
                     let cva = state.styled.pool.styles[cell.style_id.to_u64()].vertical_align
                     expand_cell_box_height(mut state, mut fonts, mut cell, cva, add_h)
@@ -26935,7 +26935,7 @@ priv fn layout_table_single_row_placed(
         collapsed_grid_opt, global_row, record_col_spans,
     )
     for ci in 0..cells_out.len() {
-        if (cells_out[ci].flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8 { continue }
+        if (cells_out[ci].flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u16 { continue }
         place_aligned_table_cell(mut state, mut fonts, mut cells_out[ci], tr.cells[ci], num_cols, col_x, is_rtl, cur_rh, row_y)
     }
     let row_box = make_layout_box(
@@ -27589,7 +27589,7 @@ priv fn layout_lazy_rowspan_group_in_state(
             continue
         }
         for ci in 0..cells_in.len() {
-            if (cells_in[ci].flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8 { continue }
+            if (cells_in[ci].flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u16 { continue }
             let cell = tr.cells[ci]
             let end_l = std.num.min(grp_n, li + cell.rowspan.to_u64())
             let target_h = 0.0
@@ -28810,7 +28810,7 @@ priv fn layout_table_section(
             let kept_cells: Vec<LayoutBox> = []
             let ci_k: u64 = 0
             for cb in move cells_in {
-                if ci_k < tr.cells.len() && (cb.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) == 0u8 {
+                if ci_k < tr.cells.len() && (cb.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) == 0u16 {
                     let cell = tr.cells[ci_k]
                     let end_r = std.num.min(n_rows, ri + cell.rowspan.to_u64())
                     if end_r > ri + 1u64 {
@@ -28837,7 +28837,7 @@ priv fn layout_table_section(
             continue
         }
         for ci in 0..cells_in.len() {
-            if (cells_in[ci].flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8 { continue }
+            if (cells_in[ci].flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u16 { continue }
             let cell = tr.cells[ci]
             let end_r = std.num.min(n_rows, ri + cell.rowspan.to_u64())
             let target_h = 0.0
@@ -29207,7 +29207,7 @@ priv fn print_multicol_lu_overflow_scale(b: LayoutBox, state: LayoutState, page_
 priv fn print_document_right(root: LayoutBox, state: LayoutState) -> f64 {
     let right = box_margin(root, state.edges).left + print_overflow_right(root, state, 0u32, true)
     for child in root.children {
-        if (child.flags & BOX_FLAG_ICB_ABS) != 0u8 {
+        if (child.flags & BOX_FLAG_ICB_ABS) != 0u16 {
             right = f64_max(right, print_overflow_right(child, state, 1u32))
         }
     }
@@ -29242,7 +29242,7 @@ priv fn print_overflow_right(b: LayoutBox, state: LayoutState, depth: u32, skip_
             }
         }
         for child in b.children {
-            if !skip_icb_abs || (child.flags & BOX_FLAG_ICB_ABS) == 0u8 {
+            if !skip_icb_abs || (child.flags & BOX_FLAG_ICB_ABS) == 0u16 {
                 right = f64_max(right, print_overflow_right(child, state, depth + 1u32))
             }
         }
