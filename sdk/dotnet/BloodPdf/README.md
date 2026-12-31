@@ -76,7 +76,7 @@ See the full **[ISO PDF Standards & ARIA Guide](https://github.com/ilyasakin/blo
 - `engine.ClearFonts()` / `engine.Reset()` / `engine.Dispose()` — manage registered fonts, attachments, and native Wasmtime resources.
 - `engine.Render(html, options?)` — returns deterministic PDF 1.7 `byte[]`.
 - `engine.RenderDetailed(html, options?)` — returns `RenderResult` (`Pdf`, `PageCount`, `RenderMs`, `Bytes`, `Warnings`).
-- `engine.Measure(html, widthPt?, options?)` — returns `MeasureResult` (`HeightPt`, `Warnings`): the height of the content in PDF points, laid out as a render does, without paginating or writing a PDF.
+- `engine.Measure(html, widthPt?, options?)` — returns `MeasureResult` (`Height`, `Warnings`): the height of the content in CSS px, laid out as a render does, without paginating or writing a PDF.
 - `RenderOptions.Scale` — print scale factor between `0.1` and `2.0` (matching Chrome `printToPDF`).
 - `RenderOptions.PdfStandard` / `Attachments` / `CreationDate` / `Lang` — ISO compliance (`PdfStandard.PdfA2b`..`PdfA3a`, `PdfStandard.PdfUa1`), associated files (`PdfAttachment` + `AfRelationship`), deterministic ISO-8601 timestamps, and BCP-47 language overrides.
 - `RenderOptions.Tagged` includes PDF structure tags for assistive technology. Tagging is off by default for plain PDF 1.7 and automatically enabled for `PdfA2a`, `PdfA3a`, and `PdfUa1`.

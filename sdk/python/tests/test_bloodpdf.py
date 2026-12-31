@@ -511,11 +511,16 @@ class BloodPdfPythonTests(unittest.TestCase):
         box = '<body style="margin:0"><div style="width:50%;aspect-ratio:1"></div>'
         with bloodpdf.Engine() as engine:
             before = engine.render(box)
-            self.assertAlmostEqual(engine.measure(box, width=300).height, 150.0)
-            self.assertAlmostEqual(engine.measure(box, width="400px", scale=0.5).height, 150.0)
+            self.assertAlmostEqual(engine.measure(box, width=300).height, 200.0)
+            self.assertAlmostEqual(engine.measure(box, width="400px", scale=0.5).height, 400.0)
             self.assertAlmostEqual(
-                engine.measure(box, page_size=(360, 720), margin=30, css="div { width: 100% !important }").height, 300.0
+                engine.measure(box, page_size=(360, 720), margin=30, css="div { width: 100% !important }").height, 400.0
             )
+            text = '<p style="font:14px Mono">' + "narrow words " * 30
+            own = engine.measure(text, width=300).height
+            mono = {"family": "Mono", "data": self._font_path("IBMPlexMono-Regular.ttf").read_bytes()}
+            self.assertGreater(engine.measure(text, width=300, fonts=[mono]).height, own)
+            self.assertEqual(engine.measure(text, width=300).height, own)
             self.assertEqual(engine.measure("").height, 0.0)
             self.assertTrue(engine.measure('<img src="missing.png">').warnings)
             self.assertEqual(engine.render(box), before)

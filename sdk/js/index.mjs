@@ -1846,7 +1846,7 @@ export class BloodPdfEngine {
    * are ignored) plus `width`, the width available to the content.
    * @param {string} html
    * @param {Parameters<BloodPdfEngine['renderDetailed']>[1] & { width?: number | string }} [options]
-   * @returns {{ height: number, warnings: string[] }} `height` is in PDF points on paper
+   * @returns {{ height: number, warnings: string[] }} `height` is in CSS px, before `scale`
    */
   measure(html, options = {}) {
     this._ensureActive();
@@ -1938,10 +1938,14 @@ export class BloodPdfEngine {
       throw err;
     } finally {
       if (handle !== 0n) {
-        this._freeSlice(cssSlice);
-        this._freeSlice(htmlSlice);
-        if (perCallFonts) {
-          this._e.bloodpdf_destroy(handle);
+        try {
+          this._freeSlice(cssSlice);
+          this._freeSlice(htmlSlice);
+          if (perCallFonts) {
+            this._e.bloodpdf_destroy(handle);
+          }
+        } catch (cleanupErr) {
+          this._recoverFromTrap(cleanupErr);
         }
       }
     }

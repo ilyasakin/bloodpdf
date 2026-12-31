@@ -488,11 +488,11 @@ priv fn join_warnings(font_warnings: [str], warnings: [str]) -> str {
     std.text.from_utf8_lossy(buf.view_of())
 }
 
-/// Lays UTF-8 HTML out as `bloodpdf_render` does and returns the height of its content on paper,
-/// in points, or < 0 on error. Writes no PDF: the last PDF, the fonts and images of the handle and
+/// Lays UTF-8 HTML out as `bloodpdf_render` does and returns the height of its content in CSS px,
+/// before the print scale, or < 0 on error. Writes no PDF: the last PDF, the fonts and images of the handle and
 /// the options set for the next render stay as they are. The last warnings become those of this call.
 ///
-/// `width_pt` is the width of the page content area. Pass `<= 0` to use the width the first page
+/// `width_pt` is the width of the page content area. Pass `<= 0` or a non-finite value to use the width the first page
 /// has. `flags` and the page arguments are those of `bloodpdf_render`.
 @export("bloodpdf_measure")
 pub fn bloodpdf_measure(
@@ -530,7 +530,7 @@ pub fn bloodpdf_measure(
     let res = bloodpdf.measure_html_with_registries(
         std.text.from_utf8_lossy(html),
         move opts,
-        if width_pt > 0.0 { .Some(width_pt) } else { .None },
+        if width_pt > 0.0 && width_pt.is_finite() { .Some(width_pt) } else { .None },
         mut eng.fonts,
         mut eng.images,
     )

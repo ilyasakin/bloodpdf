@@ -178,8 +178,9 @@ export interface MeasureOptions extends RenderOptions {
 
 export interface MeasureResult {
   /**
-   * Height of the content on paper, in PDF points (1/72 in), with `scale` applied. Counts the
-   * margins of `<body>` (8px each unless the document resets them), not the page margins.
+   * Height of the content in CSS px (1/96 in), before `scale` and before content that is too wide
+   * for the page is shrunk to fit it. Counts the margins of `<body>` (8px each unless the document
+   * resets them), not the page margins.
    */
   height: number;
   warnings: string[];

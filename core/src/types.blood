@@ -4459,7 +4459,7 @@ pub struct RenderResult {
 }
 
 pub struct MeasureResult {
-    /// Height of the content on paper, in points, with the margins of `<body>`.
+    /// Height of the content in CSS px, before the print scale, with the margins of `<body>`.
     pub height: f64
     pub warnings: Vec<str>
 }

@@ -3765,8 +3765,7 @@ async function main() {
       const head = '<thead><tr><th>Item</th><th>Description of the goods</th><th>Total</th></tr></thead>';
       const row = `<tr><td>1</td><td>${text}</td><td>1,250.00</td></tr>`;
 
-      const PX = 0.75;
-      // The top of a marker painted right after the content, from the top of the page area.
+      // The top of a marker painted right after the content, from the top of the page area, in CSS px.
       const renderedHeight = (html, options) => {
         const doc = `<div style="display:flow-root">${html}</div><div style="height:6px;background:#00f"></div>`;
         const { pdf, pageCount } = engine.renderDetailed(doc, { css, compress: false, ...options });
@@ -3776,7 +3775,7 @@ async function main() {
         const [, my, mh] = /0 0 1 rg\n[\d.]+ ([\d.]+) [\d.]+ ([\d.]+) re/.exec(s).map(Number);
         const cm = /W n\n([\d.]+) 0 0 [\d.]+ [\d.-]+ ([\d.-]+) cm/.exec(s);
         const [scale, dy] = cm ? [Number(cm[1]), Number(cm[2])] : [1, 0];
-        return y + h - ((my + mh) * scale + dy);
+        return (y + h - ((my + mh) * scale + dy)) / (0.75 * scale);
       };
 
       const pieces = {
@@ -3798,13 +3797,13 @@ async function main() {
         for (const options of layouts) {
           const { height } = engine.measure(html, { css, ...options });
           assert.ok(
-            height > 0 && Math.abs(height - renderedHeight(html, options)) <= PX,
+            height > 0 && Math.abs(height - renderedHeight(html, options)) <= 1,
             `${name} ${JSON.stringify(options)}: measured ${height}, rendered ${renderedHeight(html, options)}`
           );
         }
       }
 
-      const linesAt = (width, margin) => engine.measure(`<div>${text}</div>`, { css, width, margin }).height / (14 * 1.4 * PX);
+      const linesAt = (width, margin) => engine.measure(`<div>${text}</div>`, { css, width, margin }).height / (14 * 1.4);
       const [narrow, wide] = [linesAt('200px'), linesAt('360px')];
       assert.ok(Math.abs(narrow - Math.round(narrow)) < 0.01 && narrow > wide && wide > 1.5, `${narrow} ${wide}`);
       assert.equal(linesAt(150, '30mm'), narrow);
@@ -3816,9 +3815,15 @@ async function main() {
       assert.ok(engine.measure(pieces.paragraph, { css, width: 300, fonts: [mono] }).height > own);
       assert.equal(engine.measure(pieces.paragraph, { css, width: 300 }).height, own);
 
+      const html = engine._writeString('<img src="logo" style="display:block;width:100%">');
+      const raw = (w) => engine._e.bloodpdf_measure(engine._handle, html.ptr, html.len, 0, 0, w, 0, 0, -1, -1, -1, -1, 0, 1);
+      assert.ok(raw(0) > 0 && raw(150) < raw(0));
+      for (const w of [NaN, Infinity, -1]) assert.equal(raw(w), raw(0), `width ${w} falls back to the page`);
+      engine._freeSlice(html);
+
       assert.equal(engine.measure('').height, 0);
       assert.equal(engine.measure('<body></body>', { css: 'body { margin: 0 }' }).height, 0);
-      assert.equal(engine.measure('<body></body>').height, 6);
+      assert.equal(engine.measure('<body></body>').height, 8);
 
       const doc = `<h1>Offer</h1>${Object.values(pieces).join('')}`;
       const before = engine.render(doc, { css });

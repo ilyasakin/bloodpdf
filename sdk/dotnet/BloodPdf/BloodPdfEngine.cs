@@ -288,7 +288,13 @@ public sealed class BloodPdfEngine : IDisposable
     /// elements and absolutely or fixed positioned boxes are not counted.</param>
     /// <param name="widthPt">Width available to the content in PDF points (default: the page content area).</param>
     /// <param name="options">Options of the render the content is measured for.</param>
-    public MeasureResult Measure(string html, double? widthPt = null, RenderOptions? options = null)
+    public MeasureResult Measure(string html, double? widthPt = null, RenderOptions? options = null) =>
+        Measure(html, widthPt, options, default);
+
+    /// <summary>Measures HTML with cancellation while waiting or executing Wasm.</summary>
+    /// <exception cref="OperationCanceledException">The caller cancelled the operation.</exception>
+    /// <exception cref="TimeoutException">The <see cref="RenderOptions.Timeout"/> expired.</exception>
+    public MeasureResult Measure(string html, double? widthPt, RenderOptions? options, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(html);
         if (widthPt is double w && !(double.IsFinite(w) && w > 0.0))
@@ -301,7 +307,7 @@ public sealed class BloodPdfEngine : IDisposable
             if (instance.IsOversized)
                 DiscardStore();
             return result;
-        }, timeout: options?.Timeout);
+        }, nameof(Measure), options?.Timeout, cancellationToken);
     }
 
     private static void ValidateScale(RenderOptions? options)

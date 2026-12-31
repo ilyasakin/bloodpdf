@@ -1034,8 +1034,8 @@ pub fn render_html_to_pdf_with_registries(
     render_html_impl(move html, move options, mut fonts, mut images, false)
 }
 
-/// Lays `html` out as a render with the same options does and returns the height of its content,
-/// without paginating or writing a PDF. `width` replaces the width of the page content area, in
+/// Lays `html` out as a render with the same options does and returns the height of its content
+/// in CSS px, without paginating or writing a PDF. `width` replaces the width of the page content area, in
 /// points, also for named pages; `.None` keeps the width the first page has.
 pub fn measure_html_with_registries(
     html: str,
@@ -1075,10 +1075,8 @@ pub fn measure_html_with_registries(
     for w in move out.warnings {
         warnings.push(move w)
     }
-    let eidx = out.root.extra_id.to_u64()
-    let print_scale = if eidx < out.extras.len() { out.extras[eidx].print_scale } else { scale }
     MeasureResult {
-        height: root_flow_height(out.root, out.style_pool, out.edge_pool, out.extras.view_of()) * print_scale
+        height: root_flow_height(out.root, out.style_pool, out.edge_pool, out.extras.view_of()) / 0.75
         warnings: move warnings
     }
 }

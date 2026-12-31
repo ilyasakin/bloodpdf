@@ -89,7 +89,7 @@ See the full **[ISO PDF Standards & ARIA Guide](https://github.com/ilyasakin/blo
   - `engine.clear_fonts()` / `engine.reset()` / `engine.close()`
   - `engine.render(html, *, css=None, page_size=None, landscape=False, prefer_css_page_size=True, scale=1.0, tagged=False, pdf_standard=None, attachments=None, creation_date=None, lang=None, margin=None, fonts=None, header_template=None, footer_template=None) -> bytes`
   - `engine.render_detailed(html, *, css=None, page_size=None, landscape=False, prefer_css_page_size=True, scale=1.0, tagged=False, pdf_standard=None, attachments=None, creation_date=None, lang=None, margin=None, fonts=None, header_template=None, footer_template=None) -> RenderResult`
-  - `engine.measure(html, *, width=None, css=None, page_size=None, landscape=False, prefer_css_page_size=True, scale=1.0, pdf_standard=None, margin=None) -> MeasureResult` — `height` of the content in PDF points and `warnings`, without writing a PDF
+  - `engine.measure(html, *, width=None, css=None, page_size=None, landscape=False, prefer_css_page_size=True, scale=1.0, pdf_standard=None, margin=None, fonts=None) -> MeasureResult` — `height` of the content in CSS px and `warnings`, without writing a PDF
 - `scale` scales rendering uniformly between `0.1` and `2.0` (matching Chrome `printToPDF`).
 - `pdf_standard` enables ISO compliance (`"pdfa-2b"`, `"pdfa-2u"`, `"pdfa-2a"`, `"pdfa-3b"`, `"pdfa-3u"`, `"pdfa-3a"`, `"pdfua-1"`). `tagged=True` is enabled automatically for `pdfa-2a`, `pdfa-3a`, and `pdfua-1`.
 - `bloodpdf.PdfAttachment(name, data, mime_type="", description="", relationship="data")` — embedded file descriptor (`/EmbeddedFiles` + `/AF`).

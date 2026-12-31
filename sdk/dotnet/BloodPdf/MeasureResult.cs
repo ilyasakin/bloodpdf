@@ -5,15 +5,15 @@ namespace BloodPdf;
 /// </summary>
 public sealed class MeasureResult
 {
-    /// <summary>Height of the content on paper in PDF points, with the margins of <c>&lt;body&gt;</c>.</summary>
-    public double HeightPt { get; }
+    /// <summary>Height of the content in CSS px, before the print scale, with the margins of <c>&lt;body&gt;</c>.</summary>
+    public double Height { get; }
 
     /// <summary>Diagnostic warnings emitted by the engine, if any.</summary>
     public IReadOnlyList<string> Warnings { get; }
 
-    internal MeasureResult(double heightPt, IReadOnlyList<string> warnings)
+    internal MeasureResult(double height, IReadOnlyList<string> warnings)
     {
-        HeightPt = heightPt;
+        Height = height;
         Warnings = warnings;
     }
 }

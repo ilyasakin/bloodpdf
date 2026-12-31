@@ -652,11 +652,14 @@ public sealed class BloodPdfEngineTests
         const string box = "<body style='margin:0'><div style='width:50%;aspect-ratio:1'></div>";
         var before = engine.Render(box);
 
-        Assert.Equal(150.0, engine.Measure(box, 300).HeightPt, 3);
-        Assert.Equal(150.0, engine.Measure(box, 300, new RenderOptions { Scale = 0.5 }).HeightPt, 3);
-        Assert.Equal(0.0, engine.Measure("").HeightPt);
+        Assert.Equal(200.0, engine.Measure(box, 300).Height, 3);
+        Assert.Equal(400.0, engine.Measure(box, 300, new RenderOptions { Scale = 0.5 }).Height, 3);
+        Assert.Equal(0.0, engine.Measure("").Height);
         Assert.NotEmpty(engine.Measure("<img src='missing.png'>").Warnings);
         Assert.Equal(before, engine.Render(box));
         Assert.Throws<ArgumentOutOfRangeException>(() => engine.Measure(box, 0));
+        var cancelled = new CancellationToken(canceled: true);
+        Assert.Throws<OperationCanceledException>(() => engine.Measure(box, 300, null, cancelled));
+        Assert.Equal(200.0, engine.Measure(box, 300).Height, 3);
     }
 }

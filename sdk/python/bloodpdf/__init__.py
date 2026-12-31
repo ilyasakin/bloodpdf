@@ -116,7 +116,7 @@ class MeasureResult:
     """Result returned by :meth:`Engine.measure`."""
 
     height: float
-    """Height of the content on paper in PDF points, with the margins of ``<body>``."""
+    """Height of the content in CSS px, before the print ``scale``, with the margins of ``<body>``."""
     warnings: list[str]
 
 
@@ -1050,6 +1050,7 @@ class Engine:
         scale: float = 1.0,
         pdf_standard: str | None = None,
         margin: float | int | str | Mapping[str, float | int | str] | Sequence[float | int | str] | None = None,
+        fonts: Sequence[Mapping[str, Any]] | None = None,
     ) -> MeasureResult:
         """Lay HTML out as :meth:`render` does and return the height of its content, without
         paginating or writing a PDF.
@@ -1074,20 +1075,38 @@ class Engine:
         )
         html_bytes = html.encode("utf-8")
         css_bytes = extra_css.encode("utf-8")
+        per_call_fonts = bool(fonts)
 
         with self._lock:
             self._ensure_open()
             if "bloodpdf_measure" not in self._funcs:
                 raise BloodPdfError("Loaded bloodpdf.wasm does not export bloodpdf_measure")
+            handle = 0
             html_ptr = html_len = css_ptr = css_len = 0
             trapped = False
             try:
+                handle = int(self._funcs["bloodpdf_create"](self._store)) if per_call_fonts else self._handle
+                if handle == 0:
+                    raise BloodPdfError("bloodpdf_create() failed for scoped measure")
+
+                if per_call_fonts and fonts is not None:
+                    for f in fonts:
+                        self._register_font_on_handle(
+                            handle,
+                            f["family"],
+                            f["data"],
+                            weight=f.get("weight", 400),
+                            italic=f.get("style", f.get("italic", False)),
+                        )
+                    for img_name, img_bytes in self._registered_images:
+                        self._register_image_on_handle(handle, img_name, img_bytes)
+
                 html_ptr, html_len = self._write_bytes(html_bytes)
                 css_ptr, css_len = self._write_bytes(css_bytes)
                 height = float(
                     self._funcs["bloodpdf_measure"](
                         self._store,
-                        self._handle,
+                        handle,
                         html_ptr,
                         html_len,
                         css_ptr,
@@ -1105,15 +1124,20 @@ class Engine:
                 )
                 if height < 0.0:
                     raise BloodPdfError(f"bloodpdf_measure failed ({height})", code=int(height))
-                return MeasureResult(height=height, warnings=self._read_warnings(self._handle))
+                return MeasureResult(height=height, warnings=self._read_warnings(handle))
             except (wasmtime.Trap, wasmtime.WasmtimeError) as exc:
                 trapped = True
                 self._recover_from_trap()
                 raise BloodPdfError(f"Wasm runtime error during measure: {exc}") from exc
             finally:
                 if not trapped:
-                    self._free_slice(css_ptr, css_len)
-                    self._free_slice(html_ptr, html_len)
+                    try:
+                        self._free_slice(css_ptr, css_len)
+                        self._free_slice(html_ptr, html_len)
+                        if per_call_fonts and handle != 0:
+                            self._funcs["bloodpdf_destroy"](self._store, handle)
+                    except Exception:
+                        self._recover_from_trap()
 
     def render(
         self,
