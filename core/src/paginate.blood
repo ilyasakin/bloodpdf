@@ -2765,6 +2765,22 @@ priv fn pair_avoids_break(ba_prev: BreakValue, bb_next: BreakValue) -> bool {
         && (ba_prev == BreakValue.Avoid || bb_next == BreakValue.Avoid)
 }
 
+priv fn box_is_zero_empty_block(b: LayoutBox, style_pool: StylePool, depth: u32) -> bool {
+    if depth >= 16u32 || b.kind != BoxKind.Block || b.rect.h > 0.001 || b.run_len > 0u16 {
+        return false
+    }
+    let st = style_pool.styles[b.style_id.to_u64()]
+    if st.position == Position.Absolute || st.position == Position.Fixed || st.float != FloatKind.None {
+        return false
+    }
+    for i in 0..b.children.len() {
+        if !box_is_zero_empty_block(b.children[i], style_pool, depth + 1u32) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn effective_break_before(b: LayoutBox, style_pool: StylePool, depth: u32) -> BreakValue {
     let own = style_pool.styles[b.style_id.to_u64()].break_before
     if depth >= 32u32 || b.children.is_empty() || b.run_len > 0u16
@@ -2773,6 +2789,7 @@ priv fn effective_break_before(b: LayoutBox, style_pool: StylePool, depth: u32) 
     {
         return own
     }
+    let acc = own
     for i in 0..b.children.len() {
         let c = b.children[i]
         let cs = style_pool.styles[c.style_id.to_u64()]
@@ -2780,12 +2797,15 @@ priv fn effective_break_before(b: LayoutBox, style_pool: StylePool, depth: u32) 
             continue
         }
         if c.kind == BoxKind.TextLine || c.kind == BoxKind.Inline {
-            return own
+            return acc
         }
         let child_bb = effective_break_before(c, style_pool, depth + 1u32)
-        return merge_break_values(own, child_bb)
+        acc = merge_break_values(acc, child_bb)
+        if !box_is_zero_empty_block(c, style_pool, 0u32) {
+            return acc
+        }
     }
-    own
+    acc
 }
 
 priv fn consume_child_forced_break_before(mut b: LayoutBox, mut style_pool: StylePool, depth: u32) -> () {
@@ -2804,13 +2824,16 @@ priv fn consume_child_forced_break_before(mut b: LayoutBox, mut style_pool: Styl
         if b.children[i].kind == BoxKind.TextLine || b.children[i].kind == BoxKind.Inline {
             return
         }
+        let is_zero_empty = box_is_zero_empty_block(b.children[i], style_pool, 0u32)
         if is_forced_break(cs.break_before) {
             let st = style_pool.get(b.children[i].style_id)
             st.break_before = BreakValue.Auto
             b.children[i].style_id = style_pool.intern(move st)
         }
         consume_child_forced_break_before(mut b.children[i], mut style_pool, depth + 1u32)
-        return
+        if !is_zero_empty {
+            return
+        }
     }
 }
 
@@ -3084,42 +3107,50 @@ priv fn single_line_height(st: ComputedStyle) -> f64 {
 }
 
 priv fn min_keep_height_for_next(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, max_cap: f64) -> f64 {
-    if style_pool.styles[b.style_id.to_u64()].break_inside == BreakValue.Avoid {
+    let st = style_pool.styles[b.style_id.to_u64()]
+    if st.break_inside == BreakValue.Avoid {
         return b.rect.h
+    }
+    let e = edge_pool.edges[b.edges_id.to_u64()]
+    if b.kind == BoxKind.Table && !b.children.is_empty() {
+        // Keep heading with at least table top chrome + header + first row (even when table <= 45% page height).
+        let h = if st.border_collapse == BorderCollapse.Collapse { 0.0 } else { e.padding.top + e.border.top }
+        let found_row = for i in 0..b.children.len() {
+            let child = b.children[i]
+            if child.kind == BoxKind.Block
+                && style_pool.styles[child.style_id.to_u64()].display == Display.TableCaption
+                && style_pool.styles[child.style_id.to_u64()].caption_side == CaptionSide.Top
+            {
+                h = h + child.rect.h
+            } else if child.kind == BoxKind.TableHeaderGroup {
+                h = h + child.rect.h
+            } else if child.kind == BoxKind.TableBodyGroup && !child.children.is_empty() {
+                h = h + child.children[0].rect.h
+                break true
+            } else if child.kind == BoxKind.TableBodyGroup && child.flags == BOX_FLAG_LAZY_TABLE {
+                h = h + 20.0
+                break true
+            } else if child.kind == BoxKind.TableRow {
+                h = h + child.rect.h
+                break true
+            }
+        } else {
+            false
+        }
+        if found_row && h > 0.0 {
+            return std.f64.min(h, std.f64.min(b.rect.h, max_cap))
+        }
     }
     if b.rect.h <= max_cap {
         return b.rect.h
     }
-    let e = edge_pool.edges[b.edges_id.to_u64()]
     if all_children_are_text_lines(b) && !b.children.is_empty() {
-        let count = std.num.min(b.children.len(), std.num.max(style_pool.styles[b.style_id.to_u64()].orphans.to_u64(), 1u64))
+        let count = std.num.min(b.children.len(), std.num.max(st.orphans.to_u64(), 1u64))
         let h = e.padding.top + e.border.top
         for i in 0..count {
             h = h + b.children[i].rect.h
         }
         return std.f64.min(h, max_cap)
-    }
-    if b.kind == BoxKind.Table && !b.children.is_empty() {
-        // Keep heading with at least table header + first row
-        let h = 0.0
-        for i in 0..b.children.len() {
-            let child = b.children[i]
-            if child.kind == BoxKind.TableHeaderGroup {
-                h = h + child.rect.h
-            } else if child.kind == BoxKind.TableBodyGroup && !child.children.is_empty() {
-                h = h + child.children[0].rect.h
-                break
-            } else if child.kind == BoxKind.TableBodyGroup && child.flags == BOX_FLAG_LAZY_TABLE {
-                h = h + 20.0
-                break
-            } else if child.kind == BoxKind.TableRow {
-                h = h + child.rect.h
-                break
-            }
-        }
-        if h > 0.0 {
-            return std.f64.min(h, max_cap)
-        }
     }
     if !b.children.is_empty() {
         let first_keep = if b.kind == BoxKind.Grid || b.kind == BoxKind.Flex {
@@ -14145,6 +14176,9 @@ priv fn paginate_into_builders_impl(
         0.0
     }
     let root_can_collapse_top = root_e.padding.top == 0.0 && root_e.border.top == 0.0
+
+    // Collapse leading forced break-before on empty blocks at the very start of Page 1 (like Chrome)
+    consume_child_forced_break_before(mut root_box, mut p.style_pool, 0u32)
 
     // Paginate root's flow children directly (or root itself if it has visible chrome or direct text)
     if has_visible_chrome(root_box, p.style_pool, p.edge_pool, p.extras.view_of()) || root_box.run_len > 0u16

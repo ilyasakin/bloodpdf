@@ -3186,3 +3186,85 @@ test "a background SVG sized in viewport units only shows at a size of its own" 
         assert engine_test_bytes_contains_ascii(pdf.view_of(), "0 1 0 rg") == shown
     }
 }
+
+test "gh281 fixed body before watermark with leading break-before produces one page with watermark" {
+    let html = """
+    <!doctype html><html><head><style>
+    body::before {
+      content: "WM"; position: fixed; inset: 0; z-index: -1;
+    }
+    .page-break { break-before: page; }
+    </style></head><body><p class="page-break"></p><h1>Title</h1></body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 1u32
+    let b = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(b, "(WM) Tj")
+    assert engine_test_bytes_contains_ascii(b, "(Title) Tj")
+}
+
+test "gh287 break-after avoid keeps heading with first table rows instead of moving whole table" {
+    let html = """
+    <!doctype html><style>
+      @page { size: 612pt 792pt; margin: 40px; }
+      body { margin: 0; font: 14px/20px Helvetica; }
+      .heading { break-after: avoid; }
+      table { width: 100%; border-collapse: collapse; }
+      td { height: 30px; padding: 0; }
+    </style>
+    <div style="height: 760px">Filler</div>
+    <div class="heading">Heading</div>
+    <table>
+      <tr><td>Row 1</td></tr><tr><td>Row 2</td></tr><tr><td>Row 3</td></tr><tr><td>Row 4</td></tr><tr><td>Row 5</td></tr>
+      <tr><td>Row 6</td></tr><tr><td>Row 7</td></tr><tr><td>Row 8</td></tr><tr><td>Row 9</td></tr><tr><td>Row 10</td></tr>
+    </table>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 2u32
+    let b = res.pdf_bytes.view_of()
+    let p1_end: u64 = 0u64
+    let needle = "endstream"
+    let i: u64 = 0u64
+    while i + needle.len() <= b.len() {
+        let ok = for j in 0..needle.len() {
+            if b[i + j] != needle.byte(j) { break false }
+        } else { true }
+        if ok { p1_end = i; break }
+        i += 1u64
+    }
+    assert p1_end > 0u64
+    let p1 = b[0..p1_end]
+    assert engine_test_bytes_contains_ascii(p1, "(Heading) Tj")
+    assert engine_test_bytes_contains_ascii(p1, "(Row 1) Tj")
+}
+
+test "gh288 consecutive empty page-break-before blocks inside a wrapper collapse to one break" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let nested = "<!doctype html><p>Before</p><div><div style='page-break-before:always'></div><div style='page-break-before:always'></div><div style='page-break-before:always'></div><div style='page-break-before:always'></div>Title</div>"
+    assert render_html_to_pdf(nested, opts).page_count == 2u32
+
+    let direct_first = "<!doctype html><div style='page-break-before:always'></div><div style='page-break-before:always'></div><div style='page-break-before:always'></div>Title"
+    assert render_html_to_pdf(direct_first, opts).page_count == 1u32
+
+    let direct = "<!doctype html><p>Before</p><div style='page-break-before:always'></div><div style='page-break-before:always'></div><div style='page-break-before:always'></div><div style='page-break-before:always'></div>Title"
+    assert render_html_to_pdf(direct, opts).page_count == 5u32
+
+    let non_empty = "<!doctype html><p>Before</p><div><div style='page-break-before:always;height:1px'></div><div style='page-break-before:always;height:1px'></div>Title</div>"
+    assert render_html_to_pdf(non_empty, opts).page_count == 3u32
+}
+
+test "gh286 extreme colspan values including streamed tables never overflow or trap" {
+    let opts = RenderOptions.default()
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><table><tbody>")
+    for _ in 0..140u64 { b.push_str("<tr><td>a</td></tr>") }
+    b.push_str("<tr><td colspan='99999999999999999999999999'>huge</td></tr></tbody></table>")
+    let html = std.bytes.to_str(std.bytes.Bytes.into_vec(move b).view_of())?
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count >= 1u32
+}

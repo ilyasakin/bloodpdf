@@ -7547,3 +7547,35 @@ test "layout an inline svg with only a viewBox fills a column flex container tha
     // A CSS height still gives it a width through the ratio.
     assert lt_approx(lt_must_id(lo, "di").rect.w, 50.0, 0.05)
 }
+
+test "gh283 flex height 100pct inside height 1px table cell grows row and centers in final height" {
+    let html = """
+    <!doctype html>
+    <style>
+      body { margin: 0; font-size: 10pt; line-height: 1.2; }
+      table { width: 450pt; table-layout: fixed; border-collapse: collapse; }
+      td { border: 1px solid #000; height: 1px; }
+      .box { display: flex; align-items: center; height: 100%; background: #eee; }
+    </style>
+    <table>
+      <colgroup><col style="width: 30%"><col style="width: 112.5pt"><col></colgroup>
+      <tr>
+        <td id="c1"><div id="b1" class="box"><p id="p1" style="margin:0">This notice is long enough that it has to wrap across multiple lines inside the first cell.</p></div></td>
+        <td id="c2"><div id="b2" class="box"><span id="s2">Total</span></div></td>
+        <td>$1</td>
+      </tr>
+    </table>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let c1 = lt_must_id(lo, "c1").rect
+    let b1 = lt_must_id(lo, "b1").rect
+    let p1 = lt_must_id(lo, "p1").rect
+    let b2 = lt_must_id(lo, "b2").rect
+    // Row grows to fit the multi-line text instead of collapsing to 1px
+    assert c1.h > 40.0
+    // Flex box fills the cell height and keeps the wrapped paragraph inside it
+    assert b1.h > 40.0 && b1.h <= c1.h + 0.5
+    assert p1.y >= b1.y - 0.5 && p1.y + p1.h <= b1.y + b1.h + 0.5
+    // Sibling short flex child with height: 100% also stretches to match row height
+    assert lt_approx(b2.h, b1.h, 1.0)
+}

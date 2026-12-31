@@ -2323,7 +2323,9 @@ pub fn StreamingHtmlParser.scan_remaining_tbody_col_tokens(p: StreamingHtmlParse
                             while k < attrs.len() && (attrs.byte(k) == ' ' || attrs.byte(k) == '=' || attrs.byte(k) == '"' || attrs.byte(k) == '\'') { k += 1 }
                             let val: u64 = 0u64
                             while k < attrs.len() && attrs.byte(k) >= '0' && attrs.byte(k) <= '9' {
-                                val = val * 10u64 + (attrs.byte(k) - '0').to_u64()
+                                if val <= 1000u64 {
+                                    val = val * 10u64 + (attrs.byte(k) - '0').to_u64()
+                                }
                                 k += 1
                             }
                             if val >= 1u64 && val <= 64u64 { cur_colspan = val }

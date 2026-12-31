@@ -1801,6 +1801,7 @@ pub struct PageRule {
 pub struct FontFaceRule {
     pub family: str
     pub weight: u16
+    pub weight_max: u16 = 0u16
     pub style: FontStyle
     pub stretch: f64 = 100.0
     pub src_data_uri: str
@@ -3117,6 +3118,7 @@ pub fn FontMetrics.default_sans() -> FontMetrics {
 pub struct FontInput {
     pub family: str
     pub weight: u16
+    pub weight_max: u16 = 0u16
     pub style: FontStyle
     pub stretch: f64 = 100.0
     pub data: Vec<u8>

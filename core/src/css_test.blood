@@ -4183,3 +4183,60 @@ test "th internal center td nowrap img border and tables reset webkit center" {
     assert css_test_approx(im.border_left.width, 1.5) && im.border_left.style == BorderStyle.Solid
     assert st.style_of(css_find_id(tree, "im0")).border_left.style == BorderStyle.None
 }
+
+test "gh282 text-wrap wrap and unset override white-space nowrap" {
+    let html = """
+        <!doctype html>
+        <style>
+            td { white-space: nowrap; }
+            pre { white-space: pre; }
+        </style>
+        <body>
+            <table>
+                <tr><td><div id="d_wrap" style="text-wrap: wrap">wrap</div></td></tr>
+                <tr><td id="td_unset" style="text-wrap: unset">unset on td</td></tr>
+                <tr><td><div id="d_unset" style="text-wrap: unset">unset inherits td nowrap</div></td></tr>
+                <tr><td><div id="d_init" style="text-wrap: initial">initial</div></td></tr>
+            </table>
+            <pre id="pre_wrap" style="text-wrap: wrap">a  b</pre>
+            <p id="p_nw" style="text-wrap: nowrap">nowrap</p>
+        </body>
+    """
+    let tree = parse_html(html)
+    let sheet = parse_stylesheet("td { white-space: nowrap; } pre { white-space: pre; }")
+    let st = compute_styles(tree, sheet, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert st.style_of(css_find_id(tree, "d_wrap")).white_space == WhiteSpace.Normal
+    assert st.style_of(css_find_id(tree, "td_unset")).white_space == WhiteSpace.Normal
+    assert st.style_of(css_find_id(tree, "d_unset")).white_space == WhiteSpace.Nowrap
+    assert st.style_of(css_find_id(tree, "d_init")).white_space == WhiteSpace.Normal
+    assert st.style_of(css_find_id(tree, "pre_wrap")).white_space == WhiteSpace.PreWrap
+    assert st.style_of(css_find_id(tree, "p_nw")).white_space == WhiteSpace.Nowrap
+}
+
+test "gh284 font-face parses font-weight ranges and selects matching face without synthetic bold" {
+    let sheet = parse_stylesheet("""
+        @font-face { font-family: Plex; font-weight: 400; src: url(data:font/ttf;base64,AA==); }
+        @font-face { font-family: Plex; font-weight: 600 700; font-style: italic; src: url(data:font/ttf;base64,AA==); }
+        @font-face { font-family: RangeKw; font-weight: normal bold; src: url(data:font/ttf;base64,AA==); }
+    """)
+    assert sheet.font_faces.len() == 3u64
+    assert sheet.font_faces[0].weight == 400u16 && sheet.font_faces[0].weight_max == 400u16
+    assert sheet.font_faces[1].weight == 600u16 && sheet.font_faces[1].weight_max == 700u16
+    assert sheet.font_faces[2].weight == 400u16 && sheet.font_faces[2].weight_max == 700u16
+
+    let reg = FontRegistry.new()
+    let data = font_test_build_synthetic_ttf()
+    let id_reg = try {
+        reg.register_ttf_owned(FontInput { family: "Plex", weight: 400, weight_max: 400, style: FontStyle.Normal, data: data.clone() })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let id_semi = try {
+        reg.register_ttf_owned(FontInput { family: "Plex", weight: 600, weight_max: 700, style: FontStyle.Normal, data: move data })?
+    } catch { PdfError { .. } => { assert false; return } }
+
+    assert reg.resolve(["Plex"], 400u16, FontStyle.Normal) == id_reg
+    assert reg.resolve(["Plex"], 600u16, FontStyle.Normal) == id_semi
+    assert reg.resolve(["Plex"], 650u16, FontStyle.Normal) == id_semi
+    assert reg.resolve(["Plex"], 700u16, FontStyle.Normal) == id_semi
+    assert !reg.needs_synthetic_bold(id_semi, 700u16)
+    assert reg.needs_synthetic_bold(id_reg, 700u16)
+}

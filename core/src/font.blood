@@ -3088,6 +3088,7 @@ priv struct RegisteredTtf {
     family_lower: str
     family_orig: str
     weight: u16
+    weight_max: u16 = 0u16
     style: FontStyle
     stretch: f64 = 100.0
     is_mono: bool
@@ -3300,12 +3301,14 @@ priv fn font_register_ttf_internal(mut reg: FontRegistry, move input: FontInput,
     if color is .Some(face) {
         reg.color_faces.push(face)
     }
+    let weight_max = if input.weight_max > weight { input.weight_max } else { weight }
     reg.ttfs.push(RegisteredTtf {
         color: color.is_some()
         id
         family_lower: fam_lower
         family_orig: fam_orig
         weight
+        weight_max
         style
         stretch: input.stretch
         is_mono
@@ -3409,6 +3412,7 @@ pub fn FontRegistry.register_font_faces(mut reg: FontRegistry, faces: Vec<FontFa
         let inp = FontInput {
             family: face.family.clone()
             weight: face.weight
+            weight_max: face.weight_max
             style: face.style
             stretch: face.stretch
             data: move raw_bytes
@@ -3509,12 +3513,24 @@ priv fn font_generic_kind_slice(raw: str, s: u64, e: u64) -> u8 {
 
 // How well a face matches the wanted stretch, style and weight (lower is better): stretch first,
 // then style, then weight.
-priv fn font_match_score(weight: u16, style: FontStyle, stretch: f64, face_weight: u16, face_style: FontStyle, face_stretch: f64) -> u32 {
+priv fn font_weight_diff_range(want: u16, w_min: u16, w_max: u16) -> u32 {
+    let hi = if w_max > w_min { w_max } else { w_min }
+    if want >= w_min && want <= hi {
+        return 0u32
+    }
+    if want < w_min {
+        font_weight_diff(want, w_min)
+    } else {
+        font_weight_diff(want, hi)
+    }
+}
+
+priv fn font_match_score(weight: u16, style: FontStyle, stretch: f64, face_weight: u16, face_weight_max: u16, face_style: FontStyle, face_stretch: f64) -> u32 {
     // stretch first, then style, then weight (CSS Fonts 4 §5.2 step 4): each level's
     // factor is above the largest score of the levels after it
     let st_raw = (std.f64.abs(stretch - face_stretch) * 10.0).to_u32()
     let st_diff = if st_raw > 3999u32 { 3999u32 } else { st_raw }
-    st_diff * 1_000_000 + font_style_score(style, face_style) * 10_000 + font_weight_diff(weight, face_weight)
+    st_diff * 1_000_000 + font_style_score(style, face_style) * 10_000 + font_weight_diff_range(weight, face_weight, face_weight_max)
 }
 
 priv fn font_find_best_ttf_slice(
@@ -3545,7 +3561,7 @@ priv fn font_find_best_ttf_slice(
             true
         }
         if matched && (cp == 0u32 || ttf_cmap_lookup(entry.ttf, cp) != 0) {
-            let score = font_match_score(weight, style, stretch, entry.weight, entry.style, entry.stretch)
+            let score = font_match_score(weight, style, stretch, entry.weight, entry.weight_max, entry.style, entry.stretch)
             if score < best_score {
                 best_score = score
                 best_id = .Some(entry.id)
@@ -3563,7 +3579,8 @@ pub fn FontRegistry.needs_synthetic_bold(reg: FontRegistry, font_id: u32, want_w
     }
     let idx = (font_id - 14u32).to_u64()
     if idx < reg.ttfs.len() {
-        reg.ttfs[idx].weight < 600u16
+        let hi = if reg.ttfs[idx].weight_max > reg.ttfs[idx].weight { reg.ttfs[idx].weight_max } else { reg.ttfs[idx].weight }
+        hi < 600u16
     } else {
         false
     }
@@ -3670,6 +3687,7 @@ pub fn FontRegistry.resolve(reg: FontRegistry, families: Vec<str>, weight: u16, 
 pub struct FontChFace {
     family_lower: str
     weight: u16
+    weight_max: u16 = 0u16
     style: FontStyle
     stretch: f64
     is_mono: bool
@@ -3699,6 +3717,7 @@ pub fn FontRegistry.ch_faces(reg: FontRegistry) -> FontChFaces {
         out.push(FontChFace {
             family_lower: e.family_lower.clone()
             weight: e.weight
+            weight_max: e.weight_max
             style: e.style
             stretch: e.stretch
             is_mono: e.is_mono
@@ -3730,7 +3749,7 @@ priv fn font_metric_best(faces: [FontChFace], raw_family: str, fs: u64, fe: u64,
             true
         }
         if matched {
-            let score = font_match_score(weight, style, stretch, f.weight, f.style, f.stretch)
+            let score = font_match_score(weight, style, stretch, f.weight, f.weight_max, f.style, f.stretch)
             if score < best_score {
                 best_score = score
                 best = .Some((f.ratio, f.ex_ratio, f.cap_ratio))
