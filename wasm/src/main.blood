@@ -15,6 +15,8 @@ priv struct WasmEngine {
     creation_date: str
     lang: str
     scale: f64
+    measure_attr: str
+    last_measurements: str
     // Document set by `bloodpdf_set_input`, rendered (and released) by `bloodpdf_render_input`.
     input_html: str = ""
     input_css: str = ""
@@ -39,6 +41,8 @@ priv fn WasmEngine.new() -> WasmEngine {
         creation_date: ""
         lang: ""
         scale: 1.0
+        measure_attr: ""
+        last_measurements: ""
     }
 }
 
@@ -114,6 +118,8 @@ pub fn bloodpdf_reset(handle: u64) -> i32 {
     eng.creation_date = ""
     eng.lang = ""
     eng.scale = 1.0
+    eng.measure_attr = ""
+    eng.last_measurements = ""
     eng.input_html = ""
     eng.input_css = ""
     std.hot.box_put(handle, move eng)
@@ -441,6 +447,21 @@ pub fn bloodpdf_set_scale(handle: u64, scale: f64) -> i32 {
     rc
 }
 
+/// Measures the elements that have this attribute in the NEXT render on this handle.
+/// Returns 0 on success or < 0 on error.
+@export("bloodpdf_set_measure_attr")
+pub fn bloodpdf_set_measure_attr(handle: u64, attribute: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    eng.measure_attr = std.text.from_utf8_lossy(attribute)
+    std.hot.box_put(handle, move eng)
+    0
+}
+
 priv fn layout_options(
     move css: str,
     page_w_pt: f64,
@@ -657,6 +678,7 @@ priv fn render_on_engine(
     eng.last_page_count = 0
     eng.last_warnings = ""
     eng.last_error = ""
+    eng.last_measurements = ""
     eng.fonts.reset_render_state()
 
     let opts = layout_options(
@@ -668,6 +690,8 @@ priv fn render_on_engine(
     opts.lang = std.mem.replace(mut eng.lang, "")
     opts.scale = eng.scale
     eng.scale = 1.0
+    let measures = !eng.measure_attr.is_empty()
+    opts.measure_attr = std.mem.replace(mut eng.measure_attr, "")
     if !eng.attachments.is_empty() {
         opts.attachments = eng.attachments.clone()
     }
@@ -685,6 +709,7 @@ priv fn render_on_engine(
     eng.last_pdf = move res.pdf_bytes
     eng.last_page_count = res.page_count
     eng.last_warnings = join_warnings(eng.font_warnings.view_of(), res.warnings.view_of())
+    if measures { eng.last_measurements = bloodpdf.measurements_to_json(res.measurements.view_of()) }
 
     if eng.last_pdf.len() == 0 {
         eng.last_error = "render produced empty PDF output"
@@ -794,6 +819,34 @@ pub fn bloodpdf_copy_warnings(handle: u64, mut out: [u8]) -> i32 {
         return -2
     }
     let n = copy_str_out(eng.last_warnings, mut out)
+    std.hot.box_put(handle, move eng)
+    n
+}
+
+/// Returns UTF-8 byte length of the last render's measurements, a JSON array.
+@export("bloodpdf_measurements_len")
+pub fn bloodpdf_measurements_len(handle: u64) -> u32 {
+    if handle == 0 {
+        return 0
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return 0
+    }
+    let n = eng.last_measurements.len().to_u32()
+    std.hot.box_put(handle, move eng)
+    n
+}
+
+/// Copies the last render's measurements into `out`.
+@export("bloodpdf_copy_measurements")
+pub fn bloodpdf_copy_measurements(handle: u64, mut out: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    let n = copy_str_out(eng.last_measurements, mut out)
     std.hot.box_put(handle, move eng)
     n
 }
