@@ -9361,3 +9361,44 @@ test "test_reg182_ellipsis_child_span_does_not_rewind_ellipsis_over_text" {
     }
     assert ell_x > 65.0
 }
+
+// The text of the marker run an outside list marker adds to its item box.
+priv fn lt_marker_text(lo: LayoutOutput, id: str) -> str {
+    let li = lt_must_id(lo, id)
+    if li.run_len == 0u16 { return "" }
+    lo.run_pool.run_text_at(li.run_start.to_u64() + li.run_len.to_u64() - 1u64)
+}
+
+// The texts of the last `k` runs of an item box, left to right, joined with "|": an outside
+// marker drawn in several runs.
+priv fn lt_marker_runs(lo: LayoutOutput, id: str, k: u64) -> str {
+    let li = lt_must_id(lo, id)
+    let n = li.run_len.to_u64()
+    if n < k { return "" }
+    let out = ""
+    for i in (n - k)..n {
+        if i > n - k { out.push("|") }
+        out.push(lo.run_pool.run_text_at(li.run_start.to_u64() + i))
+    }
+    out
+}
+
+// A hebrew counter out of its range (<= 0 or > 999999) falls back to decimal digits: those are
+// drawn like a decimal marker ("0. " in an LTR item, ".0" in an RTL one), not reordered as Hebrew.
+test "layout hebrew list marker out of range draws as a decimal marker" {
+    let html = """
+    <html><body style="margin:0;font-family:Helvetica,sans-serif;font-size:12pt">
+      <ol style="list-style-type:hebrew" start="0"><li id="z">zero</li><li id="a">one</li></ol>
+      <ol style="list-style-type:hebrew" start="-1"><li id="n">minus</li></ol>
+      <ol dir="rtl" style="list-style-type:hebrew" start="0"><li id="rz">zero</li><li id="ra">one</li></ol>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_marker_text(lo, "z") == "0. "
+    assert lt_marker_text(lo, "n") == "-1. "
+    assert lt_marker_text(lo, "rz") == ".0"
+    // In range the Hebrew letters and the ". " are separate runs in visual order, so the shaper,
+    // which lays Hebrew out right to left, cannot move the ". " to the other side.
+    assert lt_marker_runs(lo, "a", 2u64) == "א|. "
+    assert lt_marker_runs(lo, "ra", 2u64) == ".|א"
+}
