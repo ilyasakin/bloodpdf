@@ -2740,6 +2740,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
     if a.line_height != b.line_height || a.line_height_is_mult != b.line_height_is_mult
         || a.line_height_is_normal != b.line_height_is_normal
         || a.letter_spacing != b.letter_spacing || a.word_spacing != b.word_spacing
+        || a.word_spacing_pct != b.word_spacing_pct
         || a.text_transform != b.text_transform || a.text_indent != b.text_indent
         || a.text_indent_pct != b.text_indent_pct || a.white_space != b.white_space
         || a.tab_size != b.tab_size || a.tab_size_is_length != b.tab_size_is_length
@@ -2939,6 +2940,7 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
     if s.rotate_prop.is_some() { h = fnv_mix_u64(h, 0x202u64) }
     if s.scale_prop.is_some() { h = fnv_mix_u64(h, 0x303u64) }
     if s.overflow_clip_margin != 0.0 { h = fnv_mix_f64(h, s.overflow_clip_margin) }
+    if s.word_spacing_pct != 0.0 { h = fnv_mix_f64(h, s.word_spacing_pct) }
     if !s.filters.is_empty() { h = fnv_mix_u64(h, s.filters.len() * 97u64 + 7u64) }
     if s.mix_blend_mode != BlendMode.Normal { h = fnv_mix_u64(h, 0x404u64) }
     if s.will_change_sc || s.will_change_fixed_cb || s.contain_paint || s.contain_layout {
