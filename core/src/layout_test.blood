@@ -9361,3 +9361,90 @@ test "test_reg182_ellipsis_child_span_does_not_rewind_ellipsis_over_text" {
     }
     assert ell_x > 65.0
 }
+
+// Rects of the boxes of one kind (pictures: BoxKind.Image / BoxKind.Svg), in tree order.
+priv fn lt_cu_kind_rects(b: LayoutBox, kind: BoxKind, mut out: Vec<Rect>) -> () {
+    if b.kind == kind {
+        out.push(b.rect)
+    }
+    for i in 0..b.children.len() {
+        lt_cu_kind_rects(b.children[i], kind, mut out)
+    }
+}
+
+// The first text run whose text contains `needle`.
+priv fn lt_cu_run(b: LayoutBox, lo: LayoutOutput, needle: str) -> Option<TextRun> {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        if lo.run_pool.run_text_at(rs + ri).contains(needle) {
+            return .Some(lo.run_pool.materialize(rs + ri))
+        }
+    }
+    for i in 0..b.children.len() {
+        if lt_cu_run(b.children[i], lo, needle) is .Some(r) { return .Some(r) }
+    }
+    .None
+}
+
+test "layout content url() on ::before and ::after is a picture at its natural size on the baseline" {
+    let pic = lt_make_rgb_png_data_uri(40u32, 30u32)
+    let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Crect width='16' height='16' fill='red'/%3E%3C/svg%3E"
+    let html = "<html><head><style>body{margin:0;font-size:12px;line-height:20px}p{margin:0}#a::before{content:url($pic)}#b::after{content:\"x \" url($pic) / \"alt words\"}#c::before{content:url(\"$svg\");margin-right:6px}#d::before{content:url($pic);display:block}#e{position:relative;padding-left:40px}#e::before{content:url($pic);position:absolute;left:0;top:0}#f::before{content:url($pic);width:200px;height:5px}</style></head><body><p id=\"a\">After</p><p id=\"b\">Before</p><p id=\"c\">Icon</p><div id=\"d\">Below</div><div id=\"e\">Beside</div><p id=\"f\">Natural</p></body></html>"
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let imgs: Vec<Rect> = []
+    lt_cu_kind_rects(lo.root, BoxKind.Image, mut imgs)
+    assert imgs.len() == 5
+    // 40x30px = 30x22.5pt; the text follows the picture on the line.
+    let a = lt_must_id(lo, "a").rect
+    assert lt_approx(imgs[0].x, a.x, 0.01) && lt_approx(imgs[0].w, 30.0, 0.01) && lt_approx(imgs[0].h, 22.5, 0.01)
+    let .Some(a_run) = lt_cu_run(lo.root, lo, "After") else { assert false; return }
+    assert lt_approx(a_run.x, a.x + 30.0, 0.1)
+    // Its bottom sits on the baseline of the line.
+    assert lt_approx(imgs[0].y + imgs[0].h, a_run.y, 0.6)
+    // ::after: text then picture; the alt text after `/` is not drawn.
+    assert lt_cu_run(lo.root, lo, "alt").is_none()
+    let .Some(b_run) = lt_cu_run(lo.root, lo, "Before") else { assert false; return }
+    assert imgs[1].x > b_run.x + 10.0
+    // display: block puts the picture on a line of its own above the text.
+    let .Some(below) = lt_cu_run(lo.root, lo, "Below") else { assert false; return }
+    assert imgs[2].y + imgs[2].h <= below.y - 5.0
+    // position: absolute at the top left of the padding box.
+    let e = lt_must_id(lo, "e")
+    assert lt_approx(imgs[3].x, e.rect.x, 0.01) && lt_approx(imgs[3].y, e.rect.y, 0.01)
+    // width / height of the pseudo-element do not scale the picture.
+    assert lt_approx(imgs[4].w, 30.0, 0.01) && lt_approx(imgs[4].h, 22.5, 0.01)
+    // An SVG data: URI at its width / height (16px = 12pt), the 6px margin after it.
+    let svgs: Vec<Rect> = []
+    lt_cu_kind_rects(lo.root, BoxKind.Svg, mut svgs)
+    assert svgs.len() == 1 && lt_approx(svgs[0].w, 12.0, 0.01) && lt_approx(svgs[0].h, 12.0, 0.01)
+    let .Some(icon) = lt_cu_run(lo.root, lo, "Icon") else { assert false; return }
+    assert lt_approx(icon.x, lt_must_id(lo, "c").rect.x + 16.5, 0.1)
+}
+
+test "layout content url() inline-block and block pseudo-elements are boxes with their own edges, the picture decoded once" {
+    let pic = lt_make_rgb_png_data_uri(40u32, 30u32)
+    let bad = "data:image/png;base64,AAAA"
+    let html = "<html><head><style>body{margin:0;font-size:12px;line-height:20px}p{margin:0}#g::before{content:url($pic) \"in\";display:inline-block;overflow:hidden}#v::before{content:url($pic) \"in\";display:inline-block}#k::before{content:url($pic);display:block;border:2px solid red;padding:4px}#w::before{content:url($bad) \"x\";display:inline-block}</style></head><body><p id=\"g\">Clip</p><p id=\"v\">Vis</p><div id=\"k\">Below</div><p id=\"w\">Bad</p></body></html>"
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let ibs: Vec<Rect> = []
+    lt_cu_kind_rects(lo.root, BoxKind.InlineBlock, mut ibs)
+    assert ibs.len() == 3
+    // overflow: hidden puts the box's bottom on the baseline; visible, its last line's baseline
+    let .Some(clip) = lt_cu_run(lo.root, lo, "Clip") else { assert false; return }
+    assert lt_approx(ibs[0].y + ibs[0].h, clip.y, 0.3)
+    let .Some(vis) = lt_cu_run(lo.root, lo, "Vis") else { assert false; return }
+    let .Some(vis_in) = lt_cu_run(lt_must_id(lo, "v"), lo, "in") else { assert false; return }
+    assert lt_approx(vis_in.y, vis.y, 0.3) && ibs[1].y + ibs[1].h > vis.y + 1.0
+    // A block with a border and padding holds the picture inside them (2px + 4px = 4.5pt)
+    let imgs: Vec<Rect> = []
+    lt_cu_kind_rects(lo.root, BoxKind.Image, mut imgs)
+    assert imgs.len() == 3
+    let k = lt_must_id(lo, "k")
+    assert lt_approx(imgs[2].x, k.rect.x + 4.5, 0.01) && lt_approx(imgs[2].y, k.rect.y + 4.5, 0.01)
+    // A picture that does not decode warns once, though the shrink-to-fit width looks at it too
+    let n = 0u64
+    for w in lo.warnings {
+        if w.contains("decode failed") { n += 1 }
+    }
+    assert n == 1u64
+}

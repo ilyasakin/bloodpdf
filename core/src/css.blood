@@ -3329,7 +3329,11 @@ priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
             css_push_content(mut tokens, ContentToken.Text { value: std.text.from_utf8_lossy(buf.view_of()) })
             continue
         }
-        // Function token: counter(...), attr(...), string(...)
+        // `/ "alt text"` after the content list (CSS Generated Content 3): not drawn.
+        if b == '/' {
+            break
+        }
+        // Function token: counter(...), attr(...), string(...), url(...)
         let start = i
         while i < n && t.byte(i) != '(' && !css_is_space(t.byte(i)) {
             i += 1
@@ -3366,7 +3370,7 @@ priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
             if i < n && t.byte(i) == ')' {
                 i += 1
             }
-            let fn_id = packed_str_idx(";counter;counters;attr;string;content;element;target-counter;target-counters;target-text;leader;", fn_name)
+            let fn_id = packed_str_idx(";counter;counters;attr;string;content;element;target-counter;target-counters;target-text;leader;url;", fn_name)
             match fn_id {
                 0 => {
                     let cargs = css_split_top_level(arg, ',')
@@ -3458,6 +3462,10 @@ priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
                     if !pat.is_empty() {
                         css_push_content(mut tokens, ContentToken.Leader { pattern: pat })
                     }
+                }
+                10 => {
+                    let url = css_strip_quotes(arg.trim())
+                    if !url.is_empty() { css_push_content(mut tokens, ContentToken.Image { url }) }
                 }
                 _ => {}
             }

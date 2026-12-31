@@ -5118,3 +5118,27 @@ test "test_reg182_painted_body_large_top_margin_not_clipped_off_page" {
         assert pos.len() == 1u64 && pos[0].1 > 0.0 && pos[0].1 < 300.0
     }
 }
+
+test "engine content url(bloodpdf://name) draws the registered picture, embedded once" {
+    // 2x1 24-bit uncompressed BMP
+    let bmp: Vec<u8> = [
+        0x42u8, 0x4Du8, 62u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 54u8, 0u8, 0u8, 0u8,
+        40u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+        1u8, 0u8, 24u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    assert imgs.register_named("pic", move bmp) == 1
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let html = "<html><head><style>li::before{content:url(bloodpdf://pic)} p::after{content:url('bloodpdf://pic')} .no::before{content:url(bloodpdf://nope)}</style></head><body><ul><li>one</li><li>two</li></ul><p>three</p><p class=\"no\">four</p></body></html>"
+    let res = render_html_to_pdf_with_registries(html, opts, mut fonts, mut imgs)
+    let b = res.pdf_bytes.view_of()
+    assert engine_test_count_ascii(b, "/Subtype /Image") == 1u32
+    // li x2, p::after on both paragraphs
+    assert engine_test_count_ascii(b, "/Im1 Do") == 4u32
+    // A picture that is not registered draws nothing and says so.
+    assert res.warnings.len() == 1
+}
