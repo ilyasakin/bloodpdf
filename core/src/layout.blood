@@ -19911,6 +19911,7 @@ priv fn layout_grid_box_impl(
         .None
     }
     let child_avail_h = definite_ch ?? -1.0
+    // Blink keeps a gutter as a LayoutUnit, so a gap of 8pt is 10.65625px there and not 10.667px.
     let s_col_gap = blink_layout_unit_trunc_pt(s.column_gap + (s.column_gap_pct / 100.0) * cw)
     let s_row_gap = blink_layout_unit_trunc_pt(if definite_ch is .Some(dch) { s.row_gap + (s.row_gap_pct / 100.0) * dch } else { s.row_gap })
     let s_justify_content = s.justify_content

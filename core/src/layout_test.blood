@@ -7394,3 +7394,19 @@ test "layout an inline svg with only a viewBox fills a column flex container tha
     // A CSS height still gives it a width through the ratio.
     assert lt_approx(lt_must_id(lo, "di").rect.w, 50.0, 0.05)
 }
+
+test "layout a grid's gap is a whole number of 64ths of a pixel" {
+    let html = """
+    <html><head><style>body { margin: 0; font-size: 10pt; }</style></head><body>
+      <div style="display: grid; grid-template-columns: 30pt minmax(0, 1fr); column-gap: 10.67px; row-gap: 10.67px; width: 300pt">
+        <div style="height: 15pt"></div><div id="a">a</div>
+        <div id="b" style="height: 15pt"></div><div></div>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    // 10.67px is 10.65625px as a LayoutUnit, which is 7.99219pt.
+    assert lt_approx(lt_must_id(lo, "a").rect.x, 37.99219, 0.002)
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 262.00781, 0.002)
+    assert lt_approx(lt_must_id(lo, "b").rect.y, 22.99219, 0.002)
+}
