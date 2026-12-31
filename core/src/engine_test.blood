@@ -5119,12 +5119,19 @@ test "test_reg182_painted_body_large_top_margin_not_clipped_off_page" {
     }
 }
 
+// The document laid out whole, without streaming (as it is when no table or block batch streams)
+priv fn engine_test_render_whole(html: str, opts: RenderOptions) -> RenderResult {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    render_dom_impl(parse_html(html), opts.clone(), mut fonts, mut imgs, true)
+}
+
 test "inline content after a streamed table is drawn in an anonymous block" {
-    // The body's children after a streamed table are laid out one by one, and only element
-    // children were: text right in the body after </table> was dropped, and inline elements
-    // were laid out without a line box. Each run of inline content now goes in an anonymous
-    // block, so it is drawn on its own line, as in the same document rendered whole. (280 rows:
-    // the text after the table is not at a page break.)
+    // The children after a streamed table (in the body, or in a wrapper around the table) are
+    // laid out one by one, and only element children were: text right after </table> was
+    // dropped, and inline elements were laid out without a line box. Each run of inline content
+    // now goes in an anonymous block, so it is drawn on its own line, as in the same document
+    // laid out whole. (280 rows: the text after the table is not at a page break.)
     let opts = RenderOptions.default()
     opts.compress = false
     let rows = std.bytes.Bytes.new()
@@ -5135,17 +5142,36 @@ test "inline content after a streamed table is drawn in an anonymous block" {
     }
     let table = "<table><tbody>${rows.into_str_lossy()}</tbody></table>"
     let after = "TOTALX <b>BOLDX</b><br>LINETWOX<div>BLOCKX</div>TAILX <span style=\"display:none\">HIDDENX</span> ENDX"
-    let streamed = render_html_to_pdf("<html><body>$table$after</body></html>", opts)
-    let whole = render_html_to_pdf("<html><body><div>$table</div>$after</body></html>", opts)
-    assert streamed.page_count == whole.page_count
-    // Strings as the PDF writes them (a run per font, its spaces included).
-    for name in ["TOTALX ", "BOLDX", "LINETWOX", "BLOCKX", "TAILX ENDX"] {
-        let a = engine_test_text_pos(streamed.pdf_bytes.view_of(), name)
-        let b = engine_test_text_pos(whole.pdf_bytes.view_of(), name)
-        assert a.len() == 1u64
-        assert b.len() == 1u64
-        assert std.f64.abs(a[0].0 - b[0].0) < 0.01
-        assert std.f64.abs(a[0].1 - b[0].1) < 0.01
+    // The anonymous block inherits all of its parent's inherited properties (a line height in
+    // px or as a number, a text-indent in %, ...), as the parent's own block layout does.
+    let body_styles = ["", "line-height:30px", "line-height:2", "text-indent:10%"]
+    // Directly in the body, and inside wrappers (which stream too, with the content after each
+    // wrapper laid out a level at a time)
+    let docs = ["$table$after", "<div>$table$after</div>", "<div><section>$table$after</section>AFTERWRAPX</div>"]
+    for bs in body_styles {
+        for doc in docs {
+            let html = "<html><body style=\"$bs\">$doc</body></html>"
+            let streamed = render_html_to_pdf(html, opts)
+            let whole = engine_test_render_whole(html, opts)
+            assert streamed.page_count == whole.page_count
+            // Strings as the PDF writes them (a run per font, its spaces included).
+            for name in ["TOTALX ", "BOLDX", "LINETWOX", "BLOCKX", "TAILX ENDX"] {
+                let a = engine_test_text_pos(streamed.pdf_bytes.view_of(), name)
+                let b = engine_test_text_pos(whole.pdf_bytes.view_of(), name)
+                assert a.len() == b.len()
+                assert !a.is_empty()
+                assert std.f64.abs(a[0].0 - b[0].0) < 0.01
+                assert std.f64.abs(a[0].1 - b[0].1) < 0.01
+            }
+            let a = engine_test_text_pos(streamed.pdf_bytes.view_of(), "AFTERWRAPX")
+            let b = engine_test_text_pos(whole.pdf_bytes.view_of(), "AFTERWRAPX")
+            assert a.len() == b.len()
+            assert a.is_empty() == !doc.contains("AFTERWRAPX")
+            if !a.is_empty() {
+                assert std.f64.abs(a[0].0 - b[0].0) < 0.01
+                assert std.f64.abs(a[0].1 - b[0].1) < 0.01
+            }
+            assert !engine_test_bytes_contains_ascii(streamed.pdf_bytes.view_of(), "HIDDENX")
+        }
     }
-    assert !engine_test_bytes_contains_ascii(streamed.pdf_bytes.view_of(), "HIDDENX")
 }
