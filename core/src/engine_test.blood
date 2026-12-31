@@ -5212,3 +5212,65 @@ test "a tagged streamed table has one TFoot for a tfoot written after its tbody"
     assert engine_test_count_ascii(res2.pdf_bytes.view_of(), "FOOTC") == 1u32
     assert engine_test_count_ascii(res2.pdf_bytes.view_of(), "/S /TFoot") == 2u32
 }
+
+test "a style sheet after a streamed table's first rows applies to the whole document" {
+    // The sheet is made when the first batch of 128 rows is ready; a <style> parsed later (in a
+    // later row, or after the table) was ignored. Chrome applies every sheet to the whole
+    // document, so the result must be the one with the same sheet at the end of <head>.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let late_css = "td{padding:3px 12px;font-size:15px}h2{margin-top:40px}"
+    let rows = std.bytes.Bytes.new()
+    for i in 1..301u64 {
+        rows.push_str("<tr><td>R")
+        rows.push_u64(i)
+        rows.push_str("X</td><td>V</td></tr>")
+    }
+    let body_rows = rows.into_str_lossy()
+    let early = render_html_to_pdf("<html><head><style>p{margin:0}</style><style>$late_css</style></head><body><table><tbody>$body_rows</tbody></table><h2>NOTESX</h2></body></html>", opts)
+    let after_table = render_html_to_pdf("<html><head><style>p{margin:0}</style></head><body><table><tbody>$body_rows</tbody></table><h2>NOTESX</h2><style>$late_css</style></body></html>", opts)
+    let in_row = render_html_to_pdf("<html><head><style>p{margin:0}</style></head><body><table><tbody>${body_rows.replace("<td>R250X</td>", "<td><style>$late_css</style>R250X</td>")}</tbody></table><h2>NOTESX</h2></body></html>", opts)
+    assert early.page_count >= 3u32
+    assert after_table.page_count == early.page_count
+    assert in_row.page_count == early.page_count
+    assert engine_test_bytes_equal(after_table.pdf_bytes.view_of(), early.pdf_bytes.view_of())
+    assert after_table.warnings.is_empty()
+}
+
+test "a style sheet the lookahead could not see is reported" {
+    // The sheets after the first rows are found in the buffered input. Fed in small chunks, a
+    // <style> after the table is not buffered yet when the first rows are laid out, so it
+    // cannot apply to them: a warning says so. Fed whole, it applies and nothing is reported.
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><head></head><body><table><tbody>")
+    for i in 1..301u64 {
+        b.push_str("<tr><td>R")
+        b.push_u64(i)
+        b.push_str("X</td><td>V</td></tr>")
+    }
+    b.push_str("</tbody></table><style>td{padding:3px 12px;font-size:15px}</style></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let v = raw.view_of()
+    let msg = "a <style> after the first streamed rows or blocks was not applied to the whole document"
+    let chunked = StreamingRenderer.new(RenderOptions.default())
+    let pos: u64 = 0u64
+    while pos < v.len() {
+        let e = std.num.min(pos + 4096u64, v.len())
+        chunked.push_html_chunk(v[pos..e])
+        chunked.clear_output()
+        pos = e
+    }
+    while chunked.finish_step() { chunked.clear_output() }
+    assert chunked.active
+    let warned = for w in chunked.warnings() {
+        if w == msg { break true }
+    } else {
+        false
+    }
+    assert warned
+    let whole = StreamingRenderer.new(RenderOptions.default())
+    whole.push_html_chunk(v)
+    while whole.finish_step() { whole.clear_output() }
+    assert whole.active
+    assert whole.warnings().is_empty()
+}

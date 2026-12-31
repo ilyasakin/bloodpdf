@@ -2467,6 +2467,86 @@ pub fn StreamingHtmlParser.styles(p: StreamingHtmlParser) -> [str] {
     p.builder.styles.view_of()
 }
 
+// The text of the <style> sheets ahead of the parser in the buffered input, as the parser will
+// collect them (in HTML or SVG, not in a <template>, not blank). A sheet not buffered in full
+// ends the scan. Like the column lookahead (scan_remaining_tbody_col_tokens), it sees the whole
+// document for an in-memory render and the current chunk when the input is streamed.
+pub fn StreamingHtmlParser.scan_remaining_styles(p: StreamingHtmlParser) -> Vec<str> {
+    let out: Vec<str> = []
+    let s = p.buf_str
+    let n = s.len()
+    let i = p.cursor
+    let tmpl: u32 = p.builder.template_depth
+    let svg: u32 = p.builder.svg_depth
+    while i < n {
+        if s.byte(i) != '<' {
+            i += 1u64
+            continue
+        }
+        if i + 3u64 < n && s.byte(i + 1u64) == '!' && s.byte(i + 2u64) == '-' && s.byte(i + 3u64) == '-' {
+            let j = i + 4u64
+            while j + 2u64 < n && !(s.byte(j) == '-' && s.byte(j + 1u64) == '-' && s.byte(j + 2u64) == '>') { j += 1u64 }
+            if j + 2u64 >= n { break }
+            i = j + 3u64
+            continue
+        }
+        let close = i + 1u64 < n && s.byte(i + 1u64) == '/'
+        let ns = if close { i + 2u64 } else { i + 1u64 }
+        let te = ns
+        let q: u8 = 0u8
+        while te < n {
+            let tb = s.byte(te)
+            if q != 0u8 {
+                if tb == q { q = 0u8 }
+            } else if tb == '"' || tb == '\'' {
+                q = tb
+            } else if tb == '>' {
+                break
+            }
+            te += 1u64
+        }
+        if te >= n { break }
+        let tag_end = te + 1u64
+        let self_closing = te > ns && s.byte(te - 1u64) == '/'
+        if html_tag_at(s, ns, "template") {
+            if close { if tmpl > 0u32 { tmpl -= 1u32 } } else if !self_closing { tmpl += 1u32 }
+        } else if html_tag_at(s, ns, "svg") {
+            if close { if svg > 0u32 { svg -= 1u32 } } else if !self_closing { svg += 1u32 }
+        } else if !close {
+            // Raw text as the parser reads it: <style> in HTML and SVG, <script>, <textarea> and
+            // <title> in HTML only.
+            let raw = if html_tag_at(s, ns, "style") { "style" }
+                else if svg > 0u32 { "" }
+                else if html_tag_at(s, ns, "script") { "script" }
+                else if html_tag_at(s, ns, "textarea") { "textarea" }
+                else if html_tag_at(s, ns, "title") { "title" }
+                else { "" }
+            if !raw.is_empty() {
+                let j = tag_end
+                let found = false
+                while j + 1u64 < n {
+                    if s.byte(j) == '<' && s.byte(j + 1u64) == '/' && html_tag_at(s, j + 2u64, raw) {
+                        found = true
+                        break
+                    }
+                    j += 1u64
+                }
+                if !found { break }
+                if raw == "style" && tmpl == 0u32 {
+                    let v: view str = s[tag_end..j]
+                    if !v.trim().is_empty() {
+                        out.push(v.to_owned())
+                    }
+                }
+                i = j
+                continue
+            }
+        }
+        i = tag_end
+    }
+    out
+}
+
 pub fn StreamingHtmlParser.disable_streaming(mut p: StreamingHtmlParser) {
     p.stream_disabled = true
 }

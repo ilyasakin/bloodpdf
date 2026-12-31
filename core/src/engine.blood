@@ -502,6 +502,31 @@ pub struct StreamingRenderer {
     priv measurements: Vec<ElementMeasurement> = []
     priv finish_stage: u8
     priv templates: PageTemplates
+    // <style> sheets after the first batch: how many the lookahead found in the buffered input
+    // and put in the sheet (StreamingHtmlParser.scan_remaining_styles), and how many the parser
+    // handed out with later batches (it hands each sheet out once, with the batch it was read in).
+    priv late_found: u64 = 0u64
+    priv late_seen: u64 = 0u64
+}
+
+// The sheet for the first batch: the document's sheets parsed so far and, after them, the ones
+// still ahead in the buffered input (Chrome applies every sheet to the whole document). Not
+// inlined, so its locals stay out of sr_process_batch's frame.
+@inline(never)
+priv fn sr_first_batch_sheets(mut r: StreamingRenderer) -> (Stylesheet, f64, f64, f64, f64) {
+    let late = r.parser.scan_remaining_styles()
+    r.late_found = late.len()
+    if late.is_empty() {
+        return parse_and_resolve_sheets(r.parser.styles(), r.options)
+    }
+    let all: Vec<str> = []
+    for st in r.parser.styles() {
+        all.push(st.clone())
+    }
+    for st in move late {
+        all.push(move st)
+    }
+    parse_and_resolve_sheets(all.view_of(), r.options)
 }
 
 priv fn streaming_renderer_new_impl(move options: RenderOptions, register_option_fonts: bool) -> StreamingRenderer {
@@ -553,7 +578,7 @@ priv fn sr_process_batch(
     let more_rows = if is_table_rows { r.parser.rows_after_batch() } else { r.parser.blocks_after_batch() }
     let more_rows_parent = if more_rows > 0u32 { container_id } else { DOM_NONE }
     if !r.active {
-        let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(r.parser.styles(), r.options)
+        let (sheet, viewport_w, viewport_h, content_w, content_h) = sr_first_batch_sheets(mut r)
         let dom = r.parser.preview_dom()
         register_doc_fonts(mut r.options, mut sheet, mut fonts, r.register_option_fonts, mut r.warnings)
         fonts.set_forbid_notdef(!r.options.pdf_standard.is_none())
@@ -730,6 +755,7 @@ priv fn sr_process_batch(
 
     // Batch 1..K: style only newly parsed batch, lay out & paginate straight to StreamingPdfWriter, rewind!
     let dom = r.parser.take_dom_for_batch()
+    r.late_seen += dom.styles.len()
     if std.mem.take(mut r.css) is .Some(css) {
         dom.root_font_size = css.rem_pt / 0.75
         if std.mem.take(mut r.sess) is .Some(sess) {
@@ -873,6 +899,12 @@ pub fn StreamingRenderer.finish_step_with_registries(
         }
 
         let dom = r.parser.finish_dom()
+        r.late_seen += dom.styles.len()
+        if r.late_seen > r.late_found {
+            // Read after the rows or blocks before it were written (the input is streamed in
+            // chunks and the lookahead did not reach it).
+            r.warnings.push("a <style> after the first streamed rows or blocks was not applied to the whole document")
+        }
         let min_nid = r.last_mark.nodes_len.to_u32()
         if std.mem.take(mut r.css) is .Some(css) {
             dom.root_font_size = css.rem_pt / 0.75
