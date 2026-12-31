@@ -4045,17 +4045,6 @@ priv fn warn_unsupported_svg(mut state: LayoutState, owner: u32, names: [str]) {
     for name in names { warn_image_once(mut state.warnings, "svg: $name is not supported") }
 }
 
-priv const SVG_GRADIENT_TEXT: str = "svg: gradient on <text> is not supported"
-
-// Gradient text is painted after all when something else on the page makes the PDF list its gradients.
-priv fn drop_painted_gradient_warning(mut state: LayoutState, root: LayoutBox) {
-    let at = for i in 0..state.warnings.len() { if state.warnings[i] == SVG_GRADIENT_TEXT { break i } } else { return }
-    let painted = box_tree_needs_writer_objects(root.children.view_of(), state.styled.pool, state.extras.view_of(), 0u32)
-        || box_tree_needs_writer_objects(state.fixed_boxes.view_of(), state.styled.pool, state.extras.view_of(), 0u32)
-        || (for st in state.styled.pool.styles { if style_needs_writer_bg(st) { break true } } else { false })
-    if painted { let _ = state.warnings.remove(at) ?? "" }
-}
-
 // Draws an SVG document that is used as an image. When it paints images, it is drawn again with them,
 // so images in unused definitions are never decoded.
 priv fn draw_svg_image(
@@ -28523,7 +28512,6 @@ priv fn layout_document_impl(
             state.extras[canvas_eidx].background_tile_ids = []
         }
     }
-    drop_painted_gradient_warning(mut state, root_box)
     ext_images = move state.ext_images
 
     report_unresolved_images(state.unresolved, mut state.warnings)
