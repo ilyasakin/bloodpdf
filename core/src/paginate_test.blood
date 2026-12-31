@@ -6446,3 +6446,31 @@ test "paginate margin box with direction rtl orders its runs right to left" {
     // text-align: start in an RTL box is its right edge
     assert foot[2].x + foot[2].width > 300.0
 }
+
+test "paginate margin box text keeps font-variant-numeric through bidi and font fallback" {
+    // "Digits" has 600-unit tnum forms of its proportional digits ("1111" is 14.4pt at 10pt,
+    // 24pt tabular). Margin box runs are shaped per bidi level and font run, and each run has
+    // to be shaped with the box's font-variant-numeric.
+    let fonts = FontRegistry.new()
+    let ok = try {
+        let _ = fonts.register_ttf_owned(FontInput { family: "Digits", weight: 400, style: FontStyle.Normal, data: font_test_build_digits_ttf(true) })?
+        true
+    } catch { PdfError { .. } => false }
+    assert ok
+    let html = """
+    <html><head><style>
+      @page {
+        size: 400pt 300pt;
+        margin: 30pt;
+        @bottom-left { content: "1111"; font-family: Digits; font-size: 10pt; font-variant-numeric: tabular-nums; }
+        @bottom-right { content: "1111"; font-family: Digits; font-size: 10pt; }
+      }
+    </style></head><body style="font-family: Digits"><p>A</p></body></html>
+    """
+    let out = pt_run_paginate_with_fonts(html, RenderOptions.default(), mut fonts)
+    let foot = pt_page_runs_in_band(out.pages[0], 270.0, 300.0)
+    assert foot.len() == 2u64
+    let (left, right) = if foot[0].x < foot[1].x { (foot[0].clone(), foot[1].clone()) } else { (foot[1].clone(), foot[0].clone()) }
+    assert pt_approx(left.width, 24.0, 0.01)
+    assert pt_approx(right.width, 14.4, 0.01)
+}
