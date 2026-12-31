@@ -7394,3 +7394,17 @@ test "layout an inline svg with only a viewBox fills a column flex container tha
     // A CSS height still gives it a width through the ratio.
     assert lt_approx(lt_must_id(lo, "di").rect.w, 50.0, 0.05)
 }
+
+test "layout a flex item's fixed width is a whole number of 64ths of a pixel" {
+    let html = """
+    <html><head><style>body { margin: 0; font-size: 10pt; }</style></head><body>
+      <div style="display: flex; width: 300pt"><div style="width: 53.34px"></div><div id="a" style="flex: 1">a</div></div>
+      <div style="display: flex; width: 300pt"><div style="flex: 0 0 53.34px"></div><div id="b" style="flex: 1">b</div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    // 53.34px is 53.328125px as a LayoutUnit, which is 39.99609pt.
+    assert lt_approx(lt_must_id(lo, "a").rect.x, 39.99609, 0.002)
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 260.00391, 0.002)
+    assert lt_approx(lt_must_id(lo, "b").rect.x, 39.99609, 0.002)
+}

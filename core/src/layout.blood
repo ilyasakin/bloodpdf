@@ -17295,6 +17295,7 @@ priv fn layout_flex_box_impl(
                 // FLX-12: flex-basis: content bypasses width and uses unclamped content size
                 base_main = ar_transferred_outer ?? intrinsic_max_outer
             } else if resolve_sizing_content_w(state, fonts, cid, cs, cs.flex_basis, cw, cp, cb, cm) is .Some(fb_c) {
+                // Blink keeps a length as a LayoutUnit, so a basis of 40pt is 53.328125px there and not 53.333px.
                 base_main = blink_layout_unit_trunc_pt(fb_c + h_ch)
             } else if resolve_sizing_content_w(state, fonts, cid, cs, cs.width, cw, cp, cb, cm) is .Some(w_c) {
                 base_main = blink_layout_unit_trunc_pt(w_c + h_ch)
