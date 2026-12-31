@@ -1448,3 +1448,32 @@ test "test_ghsa2_lead7_attr_dedupe_generation_array" {
     assert big_dom.node_get_attr(mid, "p0") == .Some("ok0")
     assert big_dom.node_get_attr(mid, "p1999") == .Some("ok1999")
 }
+
+test "html trailing tfoot lookahead finds the table's own footer source when it is buffered" {
+    let rows = "<tr><td>a<table><tfoot><tr><td>INNER</td></tr></tfoot></table></td></tr><!-- </table><tfoot> --><tr><td><script>x='</table>'</script></td></tr>"
+    let foot = "<tfoot class=\"f\" title=\"a>b\"><tr><td>F &amp; G</td></tr></tfoot>"
+    let s1 = "$rows</tbody>$foot</table><p>after</p>"
+    if html_scan_trailing_tfoot(s1, 0u64) is .Some((fs, fe)) {
+        assert s1[fs..fe] == foot
+    } else {
+        assert false
+    }
+    // A footer ended by the next row group or by the end of the table.
+    let s2 = "$rows</tbody><tfoot><tr><td>F</td></tr><tbody><tr><td>b</td></tr></tbody></table>"
+    if html_scan_trailing_tfoot(s2, 0u64) is .Some((fs, fe)) {
+        assert s2[fs..fe] == "<tfoot><tr><td>F</td></tr>"
+    } else {
+        assert false
+    }
+    let s3 = "$rows</tbody><tfoot><tr><td>F</td></tr></table>"
+    if html_scan_trailing_tfoot(s3, 0u64) is .Some((fs, fe)) {
+        assert s3[fs..fe] == "<tfoot><tr><td>F</td></tr>"
+    } else {
+        assert false
+    }
+    // None: no footer before the table ends, a footer not yet buffered in full, or one with a
+    // <style> (the parser would read the sheet twice).
+    assert html_scan_trailing_tfoot("$rows</tbody></table><table><tfoot></tfoot></table>", 0u64).is_none()
+    assert html_scan_trailing_tfoot("$rows</tbody><tfoot><tr><td>F</td>", 0u64).is_none()
+    assert html_scan_trailing_tfoot("$rows</tbody><tfoot><tr><td><style>b{}</style>F</td></tr></tfoot></table>", 0u64).is_none()
+}
