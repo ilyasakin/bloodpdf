@@ -5142,3 +5142,72 @@ test "legacy colour and face attributes evaluate no CSS functions or keywords" {
     assert st.style_of(css_find_id(tree, "f5")).font_family[0] == "Foo (Bold)"
     assert st.style_of(css_find_id(tree, "f6")).font_family[0] == "inherit"
 }
+
+// <table bordercolor> is a presentational hint in Chrome; it used to be ignored, so the borders
+// stayed outset / inset in the default colour.
+test "table bordercolor attribute colours the table and cell borders like Chrome" {
+    let html = """
+    <html><body>
+    <table id="t" border="3" bordercolor="red"><tr><td id="a">a</td><th id="h">h</th></tr></table>
+    <table id="g" border="1"><tr><td id="b">b</td></tr></table>
+    <table id="n" bordercolor="blue" style="border-width:2px;border-style:solid"><tr><td id="c">c</td></tr></table>
+    <div id="d" bordercolor="green" style="border:1px solid">d</div>
+    </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let t = st.style_of(css_find_id(tree, "t"))
+    assert t.border_top.style == BorderStyle.Solid && t.border_top.color == Color.rgb(255, 0, 0)
+    assert css_test_approx(t.border_top.width, 2.25)
+    let a = st.style_of(css_find_id(tree, "a"))
+    assert a.border_left.style == BorderStyle.Solid && a.border_left.color == Color.rgb(255, 0, 0)
+    assert css_test_approx(a.border_left.width, 0.75)
+    assert st.style_of(css_find_id(tree, "h")).border_top.color == Color.rgb(255, 0, 0)
+    let g = st.style_of(css_find_id(tree, "g"))
+    assert g.border_top.style == BorderStyle.Outset
+    let b = st.style_of(css_find_id(tree, "b"))
+    assert b.border_left.style == BorderStyle.Inset
+    let n = st.style_of(css_find_id(tree, "n"))
+    assert n.border_top.style == BorderStyle.Solid && n.border_top.color == Color.rgb(0, 0, 255)
+    assert st.style_of(css_find_id(tree, "d")).border_top.color == Color.rgb(0, 0, 0)
+}
+
+// bordercolor is read with the legacy colour rules, so any text gives one colour and no CSS is
+// evaluated (values checked in Chrome); it also applies with border="0". A non-empty value that
+// gives no colour ("transparent") still makes the borders solid, in currentcolor, as in Chrome.
+test "table bordercolor values are legacy colours and apply with border 0" {
+    let html = """
+    <html><body>
+    <table id="t1" border="3" bordercolor="notacolor"><tr><td id="c1">a</td></tr></table>
+    <table id="t2" border="3" bordercolor="red blue green yellow"><tr><td id="c2">a</td></tr></table>
+    <table id="t3" border="3" bordercolor="var(--x)" style="--x: lime"><tr><td id="c3">a</td></tr></table>
+    <table id="t4" border="3" bordercolor="revert"><tr><td id="c4">a</td></tr></table>
+    <table id="t5" border="3" bordercolor="rgb(0,0,255)"><tr><td id="c5">a</td></tr></table>
+    <table id="t6" border="3" bordercolor="transparent" style="color: purple"><tr><td id="c6">a</td></tr></table>
+    <table id="t7" border="0" bordercolor="blue" style="border-width:2px;border-style:solid"><tr><td id="c7">a</td></tr></table>
+    <table id="t8" border="0" bordercolor="blue"><tr><td id="c8">a</td></tr></table>
+    <table id="t9" border="3" bordercolor=""><tr><td id="c9">a</td></tr></table>
+    </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let solid = [
+        ("t1", "c1", Color.rgb(0, 172, 0)), ("t2", "c2", Color.rgb(14, 224, 0)), ("t3", "c3", Color.rgb(160, 0, 0)),
+        ("t4", "c4", Color.rgb(14, 14, 0)), ("t5", "c5", Color.rgb(0, 0, 37)), ("t6", "c6", Color.rgb(128, 0, 128)),
+    ]
+    for (t, c, col) in solid {
+        let ts = st.style_of(css_find_id(tree, t))
+        assert ts.border_top.style == BorderStyle.Solid && ts.border_top.color == col && ts.border_left.color == col
+        let cs = st.style_of(css_find_id(tree, c))
+        assert cs.border_top.style == BorderStyle.Solid && cs.border_top.color == col
+    }
+    let t7 = st.style_of(css_find_id(tree, "t7"))
+    assert t7.border_top.style == BorderStyle.Solid && t7.border_top.color == Color.rgb(0, 0, 255)
+    assert css_test_approx(t7.border_top.width, 1.5)
+    let t8 = st.style_of(css_find_id(tree, "t8"))
+    assert t8.border_top.style == BorderStyle.None && t8.border_top.color == Color.rgb(0, 0, 255)
+    assert st.style_of(css_find_id(tree, "c8")).border_top.style == BorderStyle.None
+    let t9 = st.style_of(css_find_id(tree, "t9"))
+    assert t9.border_top.style == BorderStyle.Outset
+    assert st.style_of(css_find_id(tree, "c9")).border_top.style == BorderStyle.Inset
+}
