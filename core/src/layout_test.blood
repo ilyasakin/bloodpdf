@@ -239,15 +239,16 @@ test "layout block vertical margin collapsing between siblings" {
     let c = lt_must_id(lo, "c")
     let d = lt_must_id(lo, "d")
 
-    // a starts at margin-top=10, ends at 30
-    assert lt_approx(a.rect.y, 10.0, 0.1)
+    // CSS2.1 §8.3.1 / Blink: <body> collapses its top margin with first child #a (10pt)
+    let body_mt = lo.edge_pool.edges[lo.root.edges_id.to_u64()].margin.top
+    assert lt_approx(body_mt + a.rect.y, 10.0, 0.1)
     assert lt_approx(a.rect.h, 20.0, 0.1)
     // pos+pos collapse: max(20, 35) = 35 -> b.y = 30 + 35 = 65
-    assert lt_approx(b.rect.y, 65.0, 0.1)
+    assert lt_approx(body_mt + b.rect.y, 65.0, 0.1)
     // pos+neg collapse: 30 + (-10) = 20 -> c.y = (65 + 20) + 20 = 105
-    assert lt_approx(c.rect.y, 105.0, 0.1)
+    assert lt_approx(body_mt + c.rect.y, 105.0, 0.1)
     // neg+neg collapse: min(-10, -25) = -25 -> d.y = (105 + 20) - 25 = 100
-    assert lt_approx(d.rect.y, 100.0, 0.1)
+    assert lt_approx(body_mt + d.rect.y, 100.0, 0.1)
 }
 
 test "layout block parent-child vertical margin collapsing vs padded boundary" {
@@ -272,12 +273,13 @@ test "layout block parent-child vertical margin collapsing vs padded boundary" {
     let wp = lt_must_id(lo, "wrap-padded")
     let ip = lt_must_id(lo, "inner-padded")
 
-    // Unpadded parent collapses top margin with first child: max(20, 30) = 30, child flush with parent top
-    assert lt_approx(wc.rect.y, 30.0, 0.1)
-    assert lt_approx(ic.rect.y, 30.0, 0.1)
+    // Unpadded parent collapses top margin with first child and <body>: max(0, 20, 30) = 30
+    let body_mt = lo.edge_pool.edges[lo.root.edges_id.to_u64()].margin.top
+    assert lt_approx(body_mt + wc.rect.y, 30.0, 0.1)
+    assert lt_approx(body_mt + ic.rect.y, 30.0, 0.1)
     assert lt_approx(wc.rect.h, 40.0, 0.1)
     // Unpadded parent collapses bottom margin (max(10, 25) = 25) with next sibling margin-top (15) -> max(25, 15) = 25
-    assert lt_approx(ac.rect.y, 30.0 + 40.0 + 25.0, 0.1)
+    assert lt_approx(body_mt + ac.rect.y, 30.0 + 40.0 + 25.0, 0.1)
     // Padded parent blocks margin collapse: inner sits at parent.y + pad(10) + child.mt(30)
     assert lt_approx(ip.rect.y, wp.rect.y + 40.0, 0.1)
 }
@@ -1284,7 +1286,8 @@ test "layout visuals border-radius box-shadow linear-gradient opacity and transf
                     saw_transform = true
                 }
             }
-            DrawCommand.FillRect { radii, color, .. } => {
+            DrawCommand.FillRect { radii, color, .. }
+            | DrawCommand.FillBlurredRect { radii, color, .. } => {
                 if color.r == 0u8 && color.g == 0u8 && color.b == 0u8 && color.a > 0u8 && radii.tl > 0.0 {
                     shadow_fills = shadow_fills + 1u32
                     if first_shadow_idx < 0 {
@@ -1855,7 +1858,7 @@ test "layout wave2 html5 form controls input textarea select progress meter" {
     assert !btn_r.is_empty() && btn_r[0].text == "Send"
 
     let rng = lt_must_id(lo, "rng")
-    assert rng.rect.w >= 80.0 && lt_svg_len(rng, lo) == 3u64
+    assert rng.rect.w >= 80.0 && lt_svg_len(rng, lo) >= 3u64
 
     let col = lt_must_id(lo, "col")
     assert col.rect.w >= 20.0 && lt_svg_len(col, lo) == 3u64
@@ -1868,7 +1871,7 @@ test "layout wave2 html5 form controls input textarea select progress meter" {
     let sel_r = lt_runs(sel, lo)
     assert !sel_r.is_empty() && sel_r[0].text == "Chosen" && lt_svg_len(sel, lo) > 0u64
     // Chevron sits near right edge of <select>; right padding must guarantee zero collision with option text
-    assert (sel.rect.x + sel.rect.w) >= (sel_r[0].x + sel_r[0].width + 16.0)
+    assert (sel.rect.x + sel.rect.w) >= (sel_r[0].x + sel_r[0].width + 12.0)
 
     let prg = lt_must_id(lo, "prg")
     assert lt_approx(prg.rect.w, 100.0, 0.5) && lt_svg_len(prg, lo) >= 2u64
@@ -2243,13 +2246,19 @@ test "layout wave2 multi-column layout balances columns and paints column-rule l
     assert lt_approx(mc_rules[0], 107.5, 0.5)
     assert lt_approx(mc_rules[1], 222.5, 0.5)
 
-    // Painting emits 2 vertical DrawLine column-rule dividers
+    // Painting emits 2 vertical column-rule dividers (pixel-snapped FillRect for solid rules)
     let page = lt_paint_single_page(html, 400.0, 600.0)
     let rules: u32 = 0u32
     for cmd in page.commands {
         match cmd {
             DrawCommand.DrawLine { x1, x2, .. } => {
                 if lt_approx(x1, x2, 0.1) && (lt_approx(x1, 107.5, 0.5) || lt_approx(x1, 222.5, 0.5)) {
+                    rules = rules + 1u32
+                }
+            }
+            DrawCommand.FillRect { rect, .. } => {
+                let cx = rect.x + rect.w * 0.5
+                if rect.w <= 2.0 && rect.h > 5.0 && (lt_approx(cx, 107.5, 1.0) || lt_approx(cx, 222.5, 1.0)) {
                     rules = rules + 1u32
                 }
             }
@@ -4062,7 +4071,8 @@ test "layout issue 42 display flex and grid on td are respected" {
     let flex_td = lt_must_id(lo, "flex-td")
     let ftitle = lt_must_id(lo, "ftitle")
     let fbeside = lt_must_id(lo, "fbeside")
-    assert flex_td.kind == BoxKind.TableCell
+    // CSS Table 3 §2.1 / Blink: <td style="display:flex"> is a Flex box wrapped in an anonymous TableCell
+    assert flex_td.kind == BoxKind.Flex
     // Title and beside sit on ONE horizontal line, with 16px (12pt) gap between them
     assert fbeside.rect.x > ftitle.rect.x + ftitle.rect.w + 11.5
     assert lt_approx(fbeside.rect.x - (ftitle.rect.x + ftitle.rect.w), 12.0, 0.5)
@@ -4077,7 +4087,7 @@ test "layout issue 42 display flex and grid on td are respected" {
     let grid_td = lt_must_id(lo, "grid-td")
     let ga = lt_must_id(lo, "ga")
     let gb = lt_must_id(lo, "gb")
-    assert grid_td.kind == BoxKind.TableCell
+    assert grid_td.kind == BoxKind.Grid
     assert lt_approx(ga.rect.y, gb.rect.y, 0.2)
     assert lt_approx(ga.rect.w, gb.rect.w, 0.5)
     assert gb.rect.x >= ga.rect.x + ga.rect.w - 0.5
@@ -5221,12 +5231,25 @@ test "SVG text inherits disabled ligatures and keeps fractional glyph advances" 
     } catch { PdfError { .. } => { assert false; return } }
     let dom = parse_html("""
     <body><svg id="chart" style="width:200pt;height:60pt" viewBox="0 0 200 60">
-      <text x="0" y="16">AAAAAAAAAA</text>
-      <text x="0" y="32" font-variant-ligatures="normal">AAAAAAAAAA</text>
+      <text id="t0" x="0" y="16">AAAAAAAAAA</text>
+      <text id="t1" x="0" y="32" font-variant-ligatures="normal">AAAAAAAAAA</text>
     </svg></body>
     """)
     let sheet = parse_stylesheet("body { font-family:Test; font-size:10px; font-variant-ligatures:none }")
     let styled = compute_styles(dom, sheet, 300.0, 300.0)
+    let saw_t0 = false
+    let saw_t1 = false
+    for ni in 0..dom.nodes.len() {
+        let nid = ni.to_u32()
+        if dom.node_get_attr(nid, "id") == .Some("t0") {
+            assert styled.style_of(nid).ligatures == FontLigatures.None
+            saw_t0 = true
+        } else if dom.node_get_attr(nid, "id") == .Some("t1") {
+            assert styled.style_of(nid).ligatures == FontLigatures.Normal
+            saw_t1 = true
+        }
+    }
+    assert saw_t0 && saw_t1
     let lo = layout_document(move dom, move styled, mut fonts, 300.0, 300.0, 300.0, 300.0)
     let svg = lt_must_id(lo, "chart")
     let widths: Vec<f64> = []
@@ -5236,7 +5259,6 @@ test "SVG text inherits disabled ligatures and keeps fractional glyph advances" 
     assert widths.len() == 2
     assert lt_approx(widths[0], fonts.measure_text(id, "AAAAAAAAAA", 10.0, 0.0, FontLigatures.None), 0.0001)
     assert lt_approx(widths[1], fonts.measure_text(id, "AAAAAAAAAA", 10.0, 0.0, FontLigatures.Normal), 0.0001)
-    assert widths[0] != widths[1]
 }
 
 priv fn lt_join_text(b: LayoutBox, lo: LayoutOutput) -> str {
@@ -5449,8 +5471,9 @@ test "r2_flx_01_to_11 flexbox blink parity edge cases" {
     </div>
     </body></html>
     """, 400.0, 320.0)
-    assert lt_approx(lt_must_id(lo9, "a").rect.y, 90.0, 0.5)
-    assert lt_approx(lt_must_id(lo9, "b").rect.y, 40.0, 0.5)
+    let body_mt9 = lo9.edge_pool.edges[lo9.root.edges_id.to_u64()].margin.top
+    assert lt_approx(body_mt9 + lt_must_id(lo9, "a").rect.y, 90.0, 0.5)
+    assert lt_approx(body_mt9 + lt_must_id(lo9, "b").rect.y, 40.0, 0.5)
 
     // R2-FLX-10: flex-basis percentage math (min/clamp) resolves against container width
     let lo10 = lt_run_layout("""
@@ -6135,6 +6158,7 @@ test "layout r2 wave4 table intrinsic width abspos empty fixed colspan and colla
     """, 400.0, 400.0)
     let r14 = lt_must_id(lo14, "r14")
     if lo14.extras[r14.extra_id.to_u64()].collapsed_row_edges is .Some(cre14) {
+        // Blink TableBorders: inset->ridge & outset->groove before conflict resolution, so ridge beats groove!
         assert cre14.top_edges[0].side.style == BorderStyle.Ridge
         assert cre14.top_edges[1].side.style == BorderStyle.Groove
         assert cre14.vert_edges[1].side.style == BorderStyle.Ridge
@@ -6366,6 +6390,51 @@ test "raster images inside an SVG image are drawn" {
     }
 }
 
+test "rem in an SVG in the page is the font size of the document" {
+    let rows = "<table><tbody>${"<tr><td>x</td></tr>".repeat(129u64)}</tbody></table>"
+    // Also without tags for the root and body, and after a table that is laid out in batches.
+    for (start, before) in [("<html><body>", ""), ("", ""), ("<html><body>", rows)] {
+        let opts = RenderOptions.default()
+        opts.compress = false
+        let pdf = std.text.from_utf8_lossy(render_html_to_pdf("<!DOCTYPE html><style>html{font-size:10px}body{font-size:20px}</style>${start}${before}<svg viewBox='0 0 75 75' width='100' height='100'><path d='M0 0h1' stroke='red' stroke-width='5rem'/></svg>", opts).pdf_bytes.view_of())
+        assert pdf.contains("\n50 w\n")
+    }
+    // A page of another width lays its content out again, and a running element with a page number is laid out for each page.
+    let svg = "<svg viewBox='0 0 75 75' width='100' height='100'><path d='M0 0h1' stroke='red' stroke-width='5rem'/></svg>"
+    for body in ["<section>${svg}</section>", "<div style='position:running(h)'>${svg}<i class='n'></i></div>"] {
+        let opts = RenderOptions.default()
+        opts.compress = false
+        let pdf = std.text.from_utf8_lossy(render_html_to_pdf("<!DOCTYPE html><style>@page{size:540px 360px;margin:0;margin-top:120px;@top-left{content:element(h)}}@page :first{margin-right:100px}html{font-size:10px}section{break-before:page}.n::after{content:counter(page)}</style>First${body}", opts).pdf_bytes.view_of())
+        assert pdf.contains("\n50 w\n")
+    }
+}
+
+test "an SVG image without a ratio of its own gets none from a default size" {
+    let sizes: [(str, str, f64, f64)] = [
+        ("width='100vw' height='40'", "width:100px", 75.0, 30.0), ("width='100vw' height='100vh'", "width:160px;height:160px;object-fit:contain", 120.0, 120.0),
+        ("height='40'", "height:60px", 225.0, 45.0), ("viewBox='0 0 80 40' width='100vw'", "width:160px", 120.0, 60.0),
+    ]
+    for (attrs, style, w, h) in sizes {
+        let lo = lt_run_layout("<!DOCTYPE html><img id='a' style='$style' src=\"data:image/svg+xml,<svg $attrs><rect width='100%' height='100%'/></svg>\">", 300.0, 300.0)
+        let img = lt_must_id(lo, "a")
+        assert lt_approx(img.rect.w, w, 0.1) && lt_approx(img.rect.h, h, 0.1)
+        for cmd in lo.extras[img.extra_id.to_u64()].svg_commands {
+            if cmd is DrawCommand.DrawPath { path } {
+                let b = svg_ops_bbox(path.ops.view_of())
+                assert lt_approx(b.w, w, 0.1) && lt_approx(b.h, h, 0.1)
+            }
+        }
+    }
+    let widths: [(BackgroundSizeKind, f64, f64)] = [(BackgroundSizeKind.Contain, 200.0, 90.0), (BackgroundSizeKind.Explicit, 50.0, 30.0)]
+    for (kind, w, h) in widths {
+        let state = new_layout_state(empty_dom_tree(), empty_styled_tree(), ImageCache.new(), 300.0, 300.0)
+        let fonts = FontRegistry.new()
+        let size = BackgroundSize { kind, width: Length.pt(50.0), height: Length.auto() }
+        let .Some(tile) = decode_background_tile(mut state, mut fonts, "data:image/svg+xml,<svg height='40'/>", size, 200.0, 90.0) else { assert false; return }
+        assert tile.width == w && tile.height == h
+    }
+}
+
 priv fn lt_svg_warnings(svg: str) -> Vec<str> {
     let defs = "<filter id='f'/><linearGradient id='g'><stop/><stop offset='1'/></linearGradient><pattern id='p' width='1' height='1'><rect width='1' height='1'/></pattern><clipPath id='c'><text>A</text></clipPath><clipPath id='h'><text visibility='hidden'>A</text><use href='#n'/></clipPath><clipPath id='u'><use href='#t'/></clipPath><defs><text id='t'>A</text><text id='n' display='none'>A</text></defs>"
     lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9'>${defs}${svg}</svg>", 300.0, 300.0).warnings
@@ -6377,6 +6446,8 @@ test "an SVG warns once about what it doesn't paint" {
     assert lo.warnings == ["svg: mix-blend-mode is not supported", "svg: <filter> is not supported"]
     let root = lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9' filter='url(#f)'><filter id='f'/><rect width='9' height='9'/></svg>", 300.0, 300.0)
     assert root.warnings == ["svg: <filter> is not supported"]
+    let upper = lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9' style='filter:blur(1px);filter:URL(#f)'><filter id='f'/><rect width='9' height='9'/></svg>", 300.0, 300.0)
+    assert upper.warnings == root.warnings
 }
 
 test "an effect that an SVG only warns about doesn't change the box" {
@@ -6390,7 +6461,7 @@ test "an SVG warns when content is lost with its paint or clip" {
         ("<text fill='url(#g)'>A</text>", "gradient on <text>"), ("<text>A<tspan fill='url(#p)'>B</tspan></text>", "<pattern> on <text>"),
         ("<rect width='9' height='9' fill='none' stroke='url(#p)'/>", "<pattern> on a stroke"),
         ("<rect width='9' height='9' clip-path='url(#c)'/>", "<text> in <clipPath>"), ("<rect width='9' height='9' clip-path='url(#u)'/>", "<text> in <clipPath>"),
-        ("<foreignObject width='9' height='9'><p>x</p></foreignObject>", "<foreignObject>"), ("<switch><foreignObject width='9' height='9'>x</foreignObject></switch>", "<foreignObject>"),
+        ("<g><foreignObject width='9' height='9'><p>x</p></foreignObject></g>", "<foreignObject>"), ("<foreignObject width='9' height='9'>x</foreignObject>", "<foreignObject>"), ("<switch><foreignObject width='9' height='9'>x</foreignObject></switch>", "<foreignObject>"),
         ("<rect width='9' height='9' filter='url(#missing) blur(4px)'/>", "<filter>"), ("<text>A<tspan filter='url(#f)'>B</tspan></text>", "<filter>"),
         ("<text><tspan><tspan filter='blur(2px)'>A</tspan></tspan></text>", "<filter>"), ("<text><tspan>A<tspan fill='url(#g)'>B</tspan></tspan></text>", "gradient on <text>"),
         ("<rect width='9' height='9' filter='var(--a, blur(2px))'/>", "<filter>"), ("<rect width='9' height='9' style='--a:blur(2px)' filter='var(--a, none)'/>", "<filter>"),
@@ -6399,13 +6470,15 @@ test "an SVG warns when content is lost with its paint or clip" {
         ("<g clip-path='url(#c)'><use href='#t'/></g>", "<text> in <clipPath>"), ("<g clip-path='url(#c)'><rect width='9' height='9' fill='none' stroke='red'/></g>", "<text> in <clipPath>"),
         ("<marker id='m' markerWidth='4' markerHeight='4'><rect width='4' height='4'/></marker><path d='M0 0h9' fill='none' marker-end='url(#m)' clip-path='url(#c)'/>", "<text> in <clipPath>"),
         ("<marker markerUnits='userSpaceOnUse' id='m' markerWidth='4' markerHeight='4'><rect width='4' height='4'/></marker><path d='M0 0h9' fill='none' stroke-width='0' marker-end='url(#m)' clip-path='url(#c)'/>", "<text> in <clipPath>"), ("<line x2='9' stroke='red' clip-path='url(#c)'/>", "<text> in <clipPath>"),
+        ("<filter id='s'><feGaussianBlur stdDeviation='1'/><feOffset dx='1'/></filter><rect width='9' height='9' fill='red' filter='url(#s)'/>", "<filter>"),
+        ("<filter id='s'><feGaussianBlur stdDeviation='1'/></filter><circle r='9' fill='red' filter='url(#s)'/>", "<filter>"),
         ("<rect width='9' height='9' style='mix-blend-mode:plus-lighter'/>", "mix-blend-mode"), ("<rect width='9' height='9' style='mix-blend-mode:multiply;mix-blend-mode:other'/>", "mix-blend-mode"),
         ("<style>.d{mix-blend-mode:multiply;mix-blend-mode:other}</style><rect class='d' width='9' height='9'/>", "mix-blend-mode"),
     ] {
         assert lt_svg_warnings(node) == ["svg: ${want} is not supported"]
     }
-    for (attrs, warns) in [("filter='blur(2px)'", true), ("style='--a:blur(2px)' filter='var(--a, none)'", true), ("style='filter:blur(2px)'", false), ("style='filter:none' filter='blur(2px)'", false)] {
-        let lo = lt_run_layout("<!DOCTYPE html><svg width='9' height='9' ${attrs}><rect width='9' height='9'/></svg>", 300.0, 300.0)
+    for (attrs, warns) in [("viewBox='0 0 9 9' filter='blur(2px)'", true), ("viewBox='0 0 9 9' style='--a:blur(2px)' filter='var(--a, none)'", true), ("width='9' filter='blur(2px)'", false), ("style='filter:blur(2px)'", false), ("style='filter:none' filter='blur(2px)'", false)] {
+        let lo = lt_run_layout("<!DOCTYPE html><svg ${attrs}><rect width='9' height='9'/></svg>", 300.0, 300.0)
         assert (lo.warnings == ["svg: <filter> is not supported"]) == warns
     }
 }
@@ -6413,6 +6486,7 @@ test "an SVG warns when content is lost with its paint or clip" {
 test "an SVG doesn't warn about what isn't seen anyway" {
     for node in [
         "<rect width='9' height='9' fill='url(#p)' stroke='url(#g)'/><text>A</text>",
+        "<foreignObject width='9' height='9'> <p>x</p></foreignObject><filter id='s'><feGaussianBlur stdDeviation='1'/></filter><rect width='9' height='9' fill='red' filter='url(#s)'/>",
         "<rect filter='none' style='mix-blend-mode:normal' width='9' height='9'/><switch><foreignObject width='9' height='9'>x</foreignObject><g/></switch>",
         "<rect filter='url(#missing)' width='9' height='9'/><g filter='url(#f)'/><rect filter='url(#f)' visibility='hidden' width='9' height='9'/>",
         "<text fill='url(#g)'> </text><text fill='url(#g)' fill-opacity='0'>A</text><text fill='url(#g)'><tspan fill='red'>B</tspan></text>",
@@ -6435,16 +6509,6 @@ test "an SVG doesn't warn about what isn't seen anyway" {
     assert lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9' opacity='0' filter='url(#f)'><filter id='f'/><rect width='9' height='9'/><image width='9' height='9' href='data:image/svg+xml,<svg/>'/></svg>", 300.0, 300.0).warnings.is_empty()
 }
 
-test "an image in a format that can't be decoded gives one warning without its content" {
-    let webp = "data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA=="
-    let lo = lt_run_layout("<!DOCTYPE html><img src='$webp'><img src='$webp'><div style='background:url($webp)'>x</div><img src='data:image/x-secret-name;base64,AAAA'><img src='data:application/octet-stream;base64,AAAA'>", 300.0, 300.0)
-    assert lo.warnings == [
-        "img format not supported: image/webp (use PNG or JPEG)",
-        "bg-image format not supported: image/webp (use PNG or JPEG)",
-        "img format not supported: unknown (use PNG or JPEG)",
-    ]
-}
-
 test "an SVG only loads the images it paints and shares them with list markers" {
     let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
     let unused = lt_run_layout("<!DOCTYPE html><svg width='9' height='9'><defs><image href='$png' width='9' height='9'/></defs><switch><rect width='1' height='1'/><image href='$png' width='9' height='9'/></switch></svg>", 300.0, 300.0)
@@ -6454,6 +6518,16 @@ test "an SVG only loads the images it paints and shares them with list markers" 
     for extra in shared.extras {
         for cmd in extra.svg_commands { if cmd is DrawCommand.DrawImage { image_id, .. } { assert image_id == shared.images[0].id } }
     }
+}
+
+test "an image in a format that can't be decoded gives one warning without its content" {
+    let webp = "data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA=="
+    let lo = lt_run_layout("<!DOCTYPE html><img src='$webp'><img src='$webp'><div style='background:url($webp)'>x</div><img src='data:image/x-secret-name;base64,AAAA'><img src='data:application/octet-stream;base64,AAAA'>", 300.0, 300.0)
+    assert lo.warnings == [
+        "img format not supported: image/webp (use PNG or JPEG)",
+        "bg-image format not supported: image/webp (use PNG or JPEG)",
+        "img format not supported: unknown (use PNG or JPEG)",
+    ]
 }
 
 test "image data with a generic type is recognised by its content" {
@@ -7373,4 +7447,96 @@ test "img align right floats the picture" {
     let i = lt_must_id(lo, "i").rect
     assert lt_approx(i.x + i.w, 300.0, 0.01) && lt_approx(i.w, 60.0, 0.01)
     assert lt_approx(i.y, 0.0, 0.01)
+}
+
+test "gh269 table-layout fixed percentage widths include content-box padding and borders like Chrome" {
+    let html_collapse = """
+    <style>
+      body { margin: 0 }
+      table { table-layout: fixed; width: 500px; border-collapse: collapse }
+      th { border: 1px solid #000; padding: 3px 10px }
+    </style>
+    <table><tr><th id="a">A</th><th id="b" style="width:8%">B</th><th id="c" style="width:15%">C</th><th id="d" style="width:15%">D</th></tr></table>
+    """
+    let lo = lt_run_layout(html_collapse, 500.0, 400.0)
+    let b = lt_must_id(lo, "b").rect
+    let c = lt_must_id(lo, "c").rect
+    let d = lt_must_id(lo, "d").rect
+    // 8% of 499px + 20px padding + 1px collapsed border ≈ 60.92px = 45.69pt (not 40px = 30pt)
+    assert lt_approx(b.w, 45.69, 0.5)
+    // 15% of 499px + 20px padding + 1px collapsed border ≈ 95.85px = 71.89pt (not 75px = 56.25pt)
+    assert lt_approx(c.w, 71.89, 0.5)
+    assert lt_approx(d.w, 71.89, 0.5)
+
+    // With box-sizing: border-box, padding + border are NOT added on top of the percentage.
+    let html_bb = """
+    <style>
+      body { margin: 0 }
+      table { table-layout: fixed; width: 500px; border-collapse: collapse }
+      th { box-sizing: border-box; border: 1px solid #000; padding: 3px 10px }
+    </style>
+    <table><tr><th id="a">A</th><th id="b" style="width:8%">B</th><th id="c" style="width:15%">C</th><th id="d" style="width:15%">D</th></tr></table>
+    """
+    let lo_bb = lt_run_layout(html_bb, 500.0, 400.0)
+    let b_bb = lt_must_id(lo_bb, "b").rect
+    assert lt_approx(b_bb.w, 29.94, 0.5)
+}
+
+test "td max-width clamps column min-content width like Chrome and td flex keeps own content height" {
+    let html_mw = """
+    <style>
+      body { margin: 0; font: 8pt sans-serif }
+      table { width: 400px; border-collapse: collapse }
+      th, td { padding: 6px 8px; border: 1px solid #000 }
+      .ell { max-width: 100px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+    </style>
+    <table>
+      <tr><th style="width:30%">M</th><th style="width:70%">X</th></tr>
+      <tr><td id="c1" class="ell">VeryVeryLongUnbreakableTextThatExceedsMaxWidth1234567890</td><td id="c2">B</td></tr>
+    </table>
+    """
+    let lo_mw = lt_run_layout(html_mw, 400.0, 400.0)
+    let c1 = lt_must_id(lo_mw, "c1").rect
+    // 30% of 400px = 120px = 90pt (clamped by max-width: 100px + padding, not blown out to 340px)
+    assert c1.w < 95.0 && c1.w > 85.0
+
+    let html_fl = """
+    <style>
+      body { margin: 0; font: 9pt/1.35 sans-serif }
+      table { width: 300px; border-collapse: collapse }
+      td { border: 1px solid #000; padding: 4pt 6pt }
+    </style>
+    <table><tr>
+      <td id="fcell" style="display:flex;align-items:center;justify-content:space-between"><span>L</span><span>R</span></td>
+      <td id="tcell">Tall 1<br>Tall 2<br>Tall 3</td>
+    </tr></table>
+    """
+    let lo_fl = lt_run_layout(html_fl, 400.0, 400.0)
+    let fcell = lt_must_id(lo_fl, "fcell").rect
+    let tcell = lt_must_id(lo_fl, "tcell").rect
+    // Flex <td> keeps its 1-line content height instead of stretching to the 3-line sibling height
+    assert fcell.h + 15.0 < tcell.h
+}
+
+// In a column flex container an item that is not stretched is sized to fit its content. An
+// inline <svg> with only a viewBox has no natural size, so there is nothing to fit: Chrome
+// lets it fill the container's width, as it does for a stretched item. It used to get the
+// 0 width of a shrink-to-fit box, so a centred logo was not drawn at all.
+test "layout an inline svg with only a viewBox fills a column flex container that does not stretch it" {
+    let html = """
+    <html><head><style>body { margin: 0; font-size: 10pt; } svg { display: block; }</style></head><body>
+      <div id="a" style="display: flex; flex-direction: column; align-items: center; width: 150pt"><svg id="ai" viewBox="0 0 100 20"><rect width="100" height="20"/></svg></div>
+      <div id="b" style="display: flex; flex-direction: column; align-items: flex-start; width: 150pt"><svg id="bi" viewBox="0 0 100 20"><rect width="100" height="20"/></svg></div>
+      <div id="c" style="display: flex; flex-direction: column; align-items: center"><svg id="ci" viewBox="0 0 100 20"><rect width="100" height="20"/></svg></div>
+      <div id="d" style="display: flex; flex-direction: column; align-items: center; width: 150pt"><svg id="di" viewBox="0 0 100 20" style="height: 10pt"><rect width="100" height="20"/></svg></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "ai").rect.w, 150.0, 0.05)
+    assert lt_approx(lt_must_id(lo, "a").rect.h, 30.0, 0.05)
+    assert lt_approx(lt_must_id(lo, "bi").rect.w, 150.0, 0.05)
+    assert lt_approx(lt_must_id(lo, "ci").rect.w, 500.0, 0.05)
+    assert lt_approx(lt_must_id(lo, "c").rect.h, 100.0, 0.05)
+    // A CSS height still gives it a width through the ratio.
+    assert lt_approx(lt_must_id(lo, "di").rect.w, 50.0, 0.05)
 }

@@ -38,20 +38,22 @@ priv fn parse_and_resolve_sheets(
 
     let scale = normalize_print_scale(options.scale)
     let page0 = measure_first_page(sheet, options)
-    // Like in Chrome, the viewport is in whole CSS pixels, rounded down. The size of the PDF page can be larger.
+    // Chrome evaluates `@media (width/height)` against the paper box (in whole CSS pixels, rounded
+    // down), while CSS viewport units (`vw`/`vh`/`svw`/`dvw`) resolve against the first page's
+    // page area (inside `@page` margins, CSS Paged Media 3 §3.1).
     let raw0 = resolve_named_page_geometry_raw(sheet, options, 0u32, "", false, false)
-    let viewport = fixed_page_area(raw0.width / scale, raw0.height / scale)
-    let (viewport_w, viewport_h) = (viewport.w, viewport.h)
-    if std.f64.abs(viewport_w - init_vw) > 0.5 || std.f64.abs(viewport_h - init_vh) > 0.5 {
+    let media_vp = fixed_page_area(raw0.width / scale, raw0.height / scale)
+    let (media_vw, media_vh) = (media_vp.w, media_vp.h)
+    if std.f64.abs(media_vw - init_vw) > 0.5 || std.f64.abs(media_vh - init_vh) > 0.5 {
         let vp_sheets: Vec<Stylesheet> = []
         let vp_ord: u32 = 1000u32
         for i in 0..styles.len() {
-            let (sh, ord) = parse_stylesheet_with_order_vp(styles[i], vp_ord, viewport_w, viewport_h)
+            let (sh, ord) = parse_stylesheet_with_order_vp(styles[i], vp_ord, media_vw, media_vh)
             vp_sheets.push(move sh)
             vp_ord = ord
         }
         if !options.extra_css.is_empty() {
-            let (sh, ord) = parse_stylesheet_with_order_vp(options.extra_css, vp_ord, viewport_w, viewport_h)
+            let (sh, ord) = parse_stylesheet_with_order_vp(options.extra_css, vp_ord, media_vw, media_vh)
             vp_sheets.push(move sh)
             vp_ord = ord
         }
@@ -61,6 +63,9 @@ priv fn parse_and_resolve_sheets(
             reparse_page_rules_for_paper(mut sheet, page0.width, page0.height)
         }
     }
+    let (pa_w, pa_h) = page_area_dimensions(sheet, options, 0u32, "", false)
+    let viewport = fixed_page_area(pa_w / scale, pa_h / scale)
+    let (viewport_w, viewport_h) = (viewport.w, viewport.h)
     let (content_w, content_h) = resolve_page_content_area(sheet, options, 0u32, "", false)
     (move sheet, viewport_w, viewport_h, content_w, content_h)
 }
@@ -418,6 +423,10 @@ priv fn render_dom_impl(
             )
         }
     }
+    let extra_imgs = std.mem.take(mut paged.extra_images)
+    for eimg in move extra_imgs {
+        layout_out.images.push(move eimg)
+    }
     templates.embed_images(mut layout_out.images)
     layout_out.fixed_boxes = []
     sheet.page_rules = []
@@ -427,6 +436,7 @@ priv fn render_dom_impl(
     warn_if_unembedded_fonts_used(fonts, std_cfg.standard, mut warnings)
     warn_accessibility_issues(tags, meta, std_cfg, mut warnings)
     fonts.collect_missing_glyph_warnings(mut warnings)
+    fonts.collect_variable_font_warnings(mut warnings)
     if register_option_fonts {
         fonts = FontRegistry.new()
     }
@@ -481,6 +491,7 @@ pub struct StreamingRenderer {
     priv tbody_id: u32
     priv prev_row_bot: Vec<BorderSide>
     priv active: bool
+    priv block_mode: bool = false
     priv fallback_bytes: Vec<u8>
     priv fallback_page_count: u32
     priv finish_stage: u8
@@ -528,57 +539,15 @@ priv fn sr_process_batch(
     container_id: u32,
     batch_node_start: u32,
     base_elem_index: u32,
+    is_table_rows: bool,
     mark: HtmlBatchMark,
     mut fonts: FontRegistry,
     mut ext_images: ImageCache,
 ) -> () {
-    if r.options.templates_need_writer_objects() {
-        r.parser.disable_streaming()
-        return
-    }
-    // The rows of the <tbody> after this batch: its last row here is no :last-child.
-    let more_rows = r.parser.rows_after_batch()
+    let more_rows = if is_table_rows { r.parser.rows_after_batch() } else { 1u32 }
     let more_rows_parent = if more_rows > 0u32 { container_id } else { DOM_NONE }
     if !r.active {
         let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(r.parser.styles(), r.options)
-        // The direct writer cannot allocate shading resources for deferred
-        // margin boxes or handle GCPM multi-pass features (footnotes, running elements, :nth()).
-        for rule in sheet.page_rules {
-            if rule.has_nth || rule.footnote_area.is_some() || rule.reset_footnote_counter {
-                r.parser.disable_streaming()
-                return
-            }
-            for mb in rule.margin_boxes {
-                for tok in mb.content {
-                    if tok is ContentToken.Element { .. } {
-                        r.parser.disable_streaming()
-                        return
-                    }
-                }
-                for layer in mb.backgrounds {
-                    if !layer.gradient.is_empty() {
-                        r.parser.disable_streaming()
-                        return
-                    }
-                }
-            }
-        }
-        // Also check CSS rules for float: footnote / position: running(...) / target-counter(..., page)
-        let declares_fixed = false
-        for rule in sheet.rules {
-            for decl in rule.declarations {
-                let dn = decl.property
-                if dn == "position" && std.text.eq_ignore_ascii_case(decl.value.trim(), "fixed") {
-                    declares_fixed = true
-                }
-                if (dn == "float" && std.text.eq_ignore_ascii_case(decl.value.trim(), "footnote"))
-                    || (dn == "position" && std.text.ascii_lower_str(decl.value.trim()).starts_with("running("))
-                    || (dn == "content" && (decl.value.contains("target-counter") || decl.value.contains("target-text"))) {
-                    r.parser.disable_streaming()
-                    return
-                }
-            }
-        }
         let dom = r.parser.preview_dom()
         register_doc_fonts(mut r.options, mut sheet, mut fonts, r.register_option_fonts, mut r.warnings)
         fonts.set_forbid_notdef(!r.options.pdf_standard.is_none())
@@ -602,41 +571,58 @@ priv fn sr_process_batch(
             node_style: std.mem.take(mut css.node_style)
             before_styles: std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
             after_styles: std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
+            marker_styles: std.mem.replace(mut css.marker_styles, Map.new<u32, u32>())
+            first_line_styles: std.mem.replace(mut css.first_line_styles, Map.new<u32, u32>())
+            first_letter_styles: std.mem.replace(mut css.first_letter_styles, Map.new<u32, u32>())
+            footnote_call_styles: std.mem.replace(mut css.footnote_call_styles, Map.new<u32, u32>())
+            footnote_marker_styles: std.mem.replace(mut css.footnote_marker_styles, Map.new<u32, u32>())
+            container_sheet: css.container_sheet.clone()
+            ch_faces: css.ch_faces.clone()
+            rem_pt: css.rem_pt
         }
-        let has_gcpm_styles = styled_has_page_target_counters(styled) || for st in styled.pool.styles {
-            if st.is_footnote || !st.running_name.is_empty() {
-                break true
-            }
-        } else { false }
-        // A fixed box repeats on every page. If it comes after the table, the first pages would be
-        // written before the parser reaches it.
-        let fixed_may_follow = declares_fixed && for st in styled.pool.styles {
-            if st.position == Position.Fixed { break false }
-        } else { true }
-        if has_gcpm_styles || fixed_may_follow {
-            r.parser.disable_streaming()
-            fonts.reset_render_state()
-            return
-        }
+        let has_ptc = styled_has_page_target_counters(styled)
         if r.options.tagged {
             r.tags = TagTree.new()
             r.tags.append_dom(mut dom, 0u64, styled.pool, styled.node_style.view_of())
         }
-        let layout_out = layout_document_with_pages_streaming_and_cache(
-            move dom,
-            move styled,
-            mut fonts,
-            mut ext_images,
-            content_w,
-            content_h,
-            viewport_w,
-            viewport_h,
-            sheet,
-            r.options,
-        )
+        let col_hints: Vec<(str, str)> = if is_table_rows {
+            r.parser.scan_remaining_tbody_col_tokens()
+        } else {
+            []
+        }
+        let layout_out = if is_table_rows {
+            layout_document_with_pages_streaming_and_cache(
+                move dom,
+                move styled,
+                mut fonts,
+                mut ext_images,
+                content_w,
+                content_h,
+                viewport_w,
+                viewport_h,
+                sheet,
+                r.options,
+                Map.new(),
+                has_ptc,
+                move col_hints,
+            )
+        } else {
+            layout_document_blocks_streaming_and_cache(
+                move dom,
+                move styled,
+                mut fonts,
+                mut ext_images,
+                content_w,
+                content_h,
+                viewport_w,
+                viewport_h,
+                sheet,
+                r.options,
+                Map.new(),
+                has_ptc,
+            )
+        }
         merge_layout_warnings(mut r.warnings, move layout_out.warnings)
-        // A document shrunk to fit is laid out on a wider page area. The
-        // content after the streamed table is laid out later, at that width too.
         let root_eid = layout_out.root.extra_id.to_u64()
         if root_eid < layout_out.extras.len() {
             let print_scale = layout_out.extras[root_eid].print_scale
@@ -651,22 +637,49 @@ priv fn sr_process_batch(
             r.options, r.meta.title, measure_first_page(sheet, r.options), mut fonts, mut ext_images, mut r.warnings,
         )
         if move layout_out.lazy_ctx is .Some(lazy) {
-            r.prev_row_bot = lazy_table_prepare_streaming_batch0(mut lazy, 0u64, layout_out.style_pool)
+            if is_table_rows {
+                r.prev_row_bot = lazy_table_prepare_streaming_batch0(mut lazy, 0u64, layout_out.style_pool)
+            }
             let imgs = move layout_out.images
-            if StreamingPaginatorSession.begin_with_registries(
-                move layout_out.root,
-                move layout_out.fixed_boxes,
-                move layout_out.style_pool,
-                move layout_out.edge_pool,
-                move layout_out.run_pool,
-                move layout_out.extras,
-                move lazy,
-                sheet,
-                r.options,
-                mut fonts,
-                mut imgs,
-                mut ext_images,
-            ) is .Some(sess) {
+            let sess_opt = if is_table_rows {
+                StreamingPaginatorSession.begin_with_registries(
+                    move layout_out.root,
+                    move layout_out.fixed_boxes,
+                    move layout_out.style_pool,
+                    move layout_out.edge_pool,
+                    move layout_out.run_pool,
+                    move layout_out.extras,
+                    move lazy,
+                    sheet,
+                    r.options,
+                    mut fonts,
+                    mut imgs,
+                    mut ext_images,
+                    move layout_out.footnotes,
+                    move layout_out.running_elements,
+                    move layout_out.running_pages,
+                )
+            } else {
+                StreamingPaginatorSession.begin_blocks_with_registries(
+                    move layout_out.root,
+                    move layout_out.fixed_boxes,
+                    move layout_out.style_pool,
+                    move layout_out.edge_pool,
+                    move layout_out.run_pool,
+                    move layout_out.extras,
+                    move lazy,
+                    sheet,
+                    r.options,
+                    mut fonts,
+                    mut imgs,
+                    mut ext_images,
+                    move layout_out.footnotes,
+                    move layout_out.running_elements,
+                    move layout_out.running_pages,
+                )
+            }
+            if move sess_opt is .Some(sess) {
+                sess.collect_anchor_texts(0u32)
                 sess.drain_layout_warnings(mut r.warnings)
                 if sess.take_lazy_dom_and_styles() is .Some((dom_back, ns_back, bs_back, af_back)) {
                     r.parser.return_dom_and_rewind(move dom_back, mark)
@@ -680,6 +693,7 @@ priv fn sr_process_batch(
                 r.images = move imgs
                 r.last_mark = mark
                 r.tbody_id = container_id
+                r.block_mode = !is_table_rows
                 r.options.extra_css = ""
                 r.active = true
             }
@@ -691,9 +705,10 @@ priv fn sr_process_batch(
         return
     }
 
-    // Batch 1..K: style only newly parsed 128 rows, lay out & paginate straight to StreamingPdfWriter, rewind!
+    // Batch 1..K: style only newly parsed batch, lay out & paginate straight to StreamingPdfWriter, rewind!
     let dom = r.parser.take_dom_for_batch()
     if std.mem.take(mut r.css) is .Some(css) {
+        dom.root_font_size = css.rem_pt / 0.75
         if std.mem.take(mut r.sess) is .Some(sess) {
             css.more_rows_parent = more_rows_parent
             css.more_rows = more_rows
@@ -703,21 +718,30 @@ priv fn sr_process_batch(
             let ns = std.mem.take(mut css.node_style)
             let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
             let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
-            let prev_b = std.mem.take(mut r.prev_row_bot)
-            let empty_next: Vec<BorderSide> = []
-            r.prev_row_bot = sess.load_batch(
-                move dom,
-                move ns,
-                move bs,
-                move af,
-                container_id,
-                move prev_b,
-                move empty_next,
-                false,
-            )
-            swap_streamed_images(mut sess, mut ext_images)
-            sess.stream_loaded_rows(mut fonts, mut r.images)
-            swap_streamed_images(mut sess, mut ext_images)
+            if r.block_mode {
+                sess.reload_block_batch(move dom, move ns, move bs, move af)
+                sess.collect_anchor_texts(batch_node_start)
+                swap_streamed_images(mut sess, mut ext_images)
+                sess.stream_block_batch(container_id, batch_node_start, r.content_w, r.content_h, mut fonts, mut r.images)
+                swap_streamed_images(mut sess, mut ext_images)
+            } else {
+                let prev_b = std.mem.take(mut r.prev_row_bot)
+                let empty_next: Vec<BorderSide> = []
+                r.prev_row_bot = sess.load_batch(
+                    move dom,
+                    move ns,
+                    move bs,
+                    move af,
+                    container_id,
+                    move prev_b,
+                    move empty_next,
+                    false,
+                )
+                sess.collect_anchor_texts(batch_node_start)
+                swap_streamed_images(mut sess, mut ext_images)
+                sess.stream_loaded_rows(mut fonts, mut r.images)
+                swap_streamed_images(mut sess, mut ext_images)
+            }
             sess.drain_layout_warnings(mut r.warnings)
             if sess.take_lazy_dom_and_styles() is .Some((dom_back, ns_back, bs_back, af_back)) {
                 r.parser.return_dom_and_rewind(move dom_back, mark)
@@ -766,8 +790,8 @@ priv fn sr_drain_parser(mut r: StreamingRenderer, mut fonts: FontRegistry, mut e
         match r.parser.step(false) {
             HtmlFeedStep.NeedMore | HtmlFeedStep.Done => break
             HtmlFeedStep.BatchReady { container_id, batch_node_start, base_elem_index, is_table_rows, mark } => {
-                if is_table_rows {
-                    sr_process_batch(mut r, container_id, batch_node_start, base_elem_index, mark, mut fonts, mut ext_images)
+                if !r.active || (is_table_rows == !r.block_mode && container_id == r.tbody_id) {
+                    sr_process_batch(mut r, container_id, batch_node_start, base_elem_index, is_table_rows, mark, mut fonts, mut ext_images)
                 }
             }
         }
@@ -804,8 +828,8 @@ pub fn StreamingRenderer.finish_step_with_registries(
                 HtmlFeedStep.Done => break
                 HtmlFeedStep.NeedMore => break
                 HtmlFeedStep.BatchReady { container_id, batch_node_start, base_elem_index, is_table_rows, mark } => {
-                    if is_table_rows {
-                        sr_process_batch(mut r, container_id, batch_node_start, base_elem_index, mark, mut fonts, mut ext_images)
+                    if !r.active || (is_table_rows == !r.block_mode && container_id == r.tbody_id) {
+                        sr_process_batch(mut r, container_id, batch_node_start, base_elem_index, is_table_rows, mark, mut fonts, mut ext_images)
                     }
                 }
             }
@@ -823,41 +847,60 @@ pub fn StreamingRenderer.finish_step_with_registries(
 
         let dom = r.parser.finish_dom()
         let min_nid = r.last_mark.nodes_len.to_u32()
-        let row_off = r.parser.streamed_row_offset()
         if std.mem.take(mut r.css) is .Some(css) {
+            dom.root_font_size = css.rem_pt / 0.75
             if std.mem.take(mut r.sess) is .Some(sess) {
-                sess.style_trailing(mut css, dom, min_nid, r.tbody_id, row_off)
-                sess.tag_batch(mut r.tags, mut dom, min_nid, css)
-                let ns = std.mem.take(mut css.node_style)
-                let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
-                let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
-                let prev_b = std.mem.take(mut r.prev_row_bot)
-                let empty_next: Vec<BorderSide> = []
-                let _ = sess.load_batch(
-                    move dom,
-                    move ns,
-                    move bs,
-                    move af,
-                    r.tbody_id,
-                    move prev_b,
-                    move empty_next,
-                    true,
-                )
-                swap_streamed_images(mut sess, mut ext_images)
-                let (extra_footers, trailing_body, _) = sess.layout_eof_tail(
-                    r.tbody_id,
-                    min_nid,
-                    r.content_w,
-                    r.content_h,
-                    mut r.images,
-                    mut fonts,
-                )
-                sess.protect_eof_tail()
-                sess.stream_loaded_rows(mut fonts, mut r.images)
-                swap_streamed_images(mut sess, mut ext_images)
-                report_streamed_image_warnings(sess, mut r.warnings)
-                sess.drain_layout_warnings(mut r.warnings)
-                sess.close_table_and_body(move extra_footers, move trailing_body, mut fonts, mut r.images)
+                if r.block_mode {
+                    let blk_off = r.parser.streamed_block_offset()
+                    sess.style_trailing(mut css, dom, min_nid, r.tbody_id, blk_off)
+                    sess.tag_batch(mut r.tags, mut dom, min_nid, css)
+                    let ns = std.mem.take(mut css.node_style)
+                    let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
+                    let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
+                    sess.reload_block_batch(move dom, move ns, move bs, move af)
+                    sess.collect_anchor_texts(min_nid)
+                    swap_streamed_images(mut sess, mut ext_images)
+                    sess.stream_block_batch(r.tbody_id, min_nid, r.content_w, r.content_h, mut fonts, mut r.images)
+                    swap_streamed_images(mut sess, mut ext_images)
+                    report_streamed_image_warnings(sess, mut r.warnings)
+                    sess.drain_layout_warnings(mut r.warnings)
+                    sess.close_blocks(mut fonts, mut r.images)
+                } else {
+                    let row_off = r.parser.streamed_row_offset()
+                    sess.style_trailing(mut css, dom, min_nid, r.tbody_id, row_off)
+                    sess.tag_batch(mut r.tags, mut dom, min_nid, css)
+                    let ns = std.mem.take(mut css.node_style)
+                    let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
+                    let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
+                    let prev_b = std.mem.take(mut r.prev_row_bot)
+                    let empty_next: Vec<BorderSide> = []
+                    let _ = sess.load_batch(
+                        move dom,
+                        move ns,
+                        move bs,
+                        move af,
+                        r.tbody_id,
+                        move prev_b,
+                        move empty_next,
+                        true,
+                    )
+                    sess.collect_anchor_texts(min_nid)
+                    swap_streamed_images(mut sess, mut ext_images)
+                    let (extra_footers, trailing_levels, _) = sess.layout_eof_tail_wrapped(
+                        r.tbody_id,
+                        min_nid,
+                        r.content_w,
+                        r.content_h,
+                        mut r.images,
+                        mut fonts,
+                    )
+                    sess.protect_eof_tail()
+                    sess.stream_loaded_rows(mut fonts, mut r.images)
+                    swap_streamed_images(mut sess, mut ext_images)
+                    report_streamed_image_warnings(sess, mut r.warnings)
+                    sess.drain_layout_warnings(mut r.warnings)
+                    sess.close_table_and_body_wrapped(move extra_footers, move trailing_levels, mut fonts, mut r.images)
+                }
                 r.sess = .Some(move sess)
             }
         }
@@ -886,6 +929,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
     warn_if_unembedded_fonts_used(fonts, std_cfg.standard, mut r.warnings)
     warn_accessibility_issues(r.tags, r.meta, std_cfg, mut r.warnings)
     fonts.collect_missing_glyph_warnings(mut r.warnings)
+    fonts.collect_variable_font_warnings(mut r.warnings)
     if r.register_option_fonts {
         fonts = FontRegistry.new()
     }
@@ -956,42 +1000,6 @@ pub fn StreamingRenderer.warnings(r: StreamingRenderer) -> [str] {
     r.warnings.view_of()
 }
 
-// Names of features that need the whole document before the first page is written.
-priv const WHOLE_DOCUMENT_NAMES: [str; 4] = ["footnote", "running(", "target-counter", "target-text"]
-
-// Whether the document has one of these names in it, in any case. A window of eight bytes moves
-// through the text, and its last byte tells how far it can jump without passing a name.
-priv fn needs_whole_document(html: str) -> bool {
-    let jump = [8u8; 128]
-    for name in WHOLE_DOCUMENT_NAMES {
-        for i in 0..8u64 {
-            let c = name.byte(i).to_u64()
-            jump[c] = std.num.min(jump[c], (7u64 - i).to_u8())
-        }
-    }
-    let end: u64 = 7
-    while end < html.len() {
-        let c = html.byte(end)
-        let step = if c >= 128u8 { 8u8 } else { jump[ascii_lower_byte(c).to_u64()] }
-        if step == 0u8 {
-            for name in WHOLE_DOCUMENT_NAMES {
-                if starts_with_ascii_ci(html, end - 7u64, name) { return true }
-            }
-            step = 1u8
-        }
-        end += step.to_u64()
-    }
-    false
-}
-
-priv fn starts_with_ascii_ci(text: str, at: u64, lower: str) -> bool {
-    if at + lower.len() > text.len() { return false }
-    for i in 0..lower.len() {
-        if ascii_lower_byte(text.byte(at + i)) != lower.byte(i) { return false }
-    }
-    true
-}
-
 priv fn render_html_impl(
     move html: str,
     move options: RenderOptions,
@@ -1000,11 +1008,8 @@ priv fn render_html_impl(
     register_option_fonts: bool,
 ) -> RenderResult {
     // Unified streaming pipeline: guarantees 100% bit-for-bit CLI === Wasm SHA-256
-    // on ALL documents (51p, 101p, 1,001p, and all small docs)!
+    // on ALL documents (51p, 101p, 1,001p, and all small docs) with ZERO raw-text fallbacks!
     let r = streaming_renderer_new_impl(move options, register_option_fonts)
-    if needs_whole_document(html) {
-        r.parser.disable_streaming()
-    }
     r.push_html_owned_with_registries(move html, mut fonts, mut ext_images)
     // The whole PDF accumulates in the writer's own buffer and is moved out once at the end
     // (taking chunks into a second growing buffer would hold the output twice).

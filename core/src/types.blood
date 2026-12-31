@@ -352,6 +352,10 @@ pub struct DomTree {
     pub tag_pool: Vec<str>
     pub styles: Vec<str>
     pub meta: DocumentMeta
+    // In px, for `rem` in SVG attributes.
+    pub root_font_size: f64 = 16.0
+    // The root element when this is an SVG document, whose font size `rem` counts from.
+    pub svg_root: u32 = DOM_NONE
 }
 
 pub fn DomTree.node_tag(tree: DomTree, node_id: u32) -> str {
@@ -533,6 +537,7 @@ pub enum LengthKind {
     FitContent
     FitContentBound
     Content
+    Stretch
 }
 
 // Linear length representation:
@@ -591,6 +596,10 @@ pub fn Length.content() -> Length {
     Length { kind: LengthKind.Content, value: 0.0, pct: 0.0 }
 }
 
+pub fn Length.stretch() -> Length {
+    Length { kind: LengthKind.Stretch, value: 0.0, pct: 0.0 }
+}
+
 pub fn Length.is_auto(l: Length) -> bool {
     l.kind == LengthKind.Auto
 }
@@ -605,6 +614,7 @@ pub fn Length.is_intrinsic(l: Length) -> bool {
         || l.kind == LengthKind.FitContent
         || l.kind == LengthKind.FitContentBound
         || l.kind == LengthKind.Content
+        || l.kind == LengthKind.Stretch
 }
 
 pub fn Length.resolve(l: Length, base: f64) -> f64 {
@@ -623,6 +633,7 @@ pub fn Length.resolve(l: Length, base: f64) -> f64 {
         LengthKind.FitContent => 0.0
         LengthKind.FitContentBound => 0.0
         LengthKind.Content => 0.0
+        LengthKind.Stretch => 0.0
     }
 }
 
@@ -638,6 +649,7 @@ pub fn Length.resolve_signed(l: Length, base: f64) -> f64 {
         LengthKind.FitContent => 0.0
         LengthKind.FitContentBound => 0.0
         LengthKind.Content => 0.0
+        LengthKind.Stretch => 0.0
     }
 }
 
@@ -657,6 +669,7 @@ pub fn Length.resolve_opt(l: Length, base: f64) -> Option<f64> {
         LengthKind.FitContent => .None
         LengthKind.FitContentBound => .None
         LengthKind.Content => .None
+        LengthKind.Stretch => .None
     }
 }
 
@@ -858,6 +871,8 @@ pub enum JustifyItems {
     Stretch
     Start
     End
+    Left
+    Right
     Center
     Auto
 }
@@ -920,6 +935,7 @@ pub fn FontLigatures.enabled(ligatures: FontLigatures, letter_spacing: f64) -> b
 pub enum FontNumeric {
     Normal
     Tabular
+    Frac
     Unsupported
 }
 
@@ -1128,6 +1144,11 @@ pub enum ClipPathSpec {
         fill_rule: FillRule
         ref_box: ClipGeometryBox = ClipGeometryBox.BorderBox
     }
+    Path {
+        data: str
+        fill_rule: FillRule
+        ref_box: ClipGeometryBox = ClipGeometryBox.BorderBox
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -1212,6 +1233,13 @@ pub enum ListStyleType {
     LowerRoman
     UpperRoman
     LowerGreek
+    CjkDecimal
+    Armenian
+    Georgian
+    Hebrew
+    Hiragana
+    Katakana
+    ArabicIndic
     DisclosureOpen
     DisclosureClosed
     Custom
@@ -1240,6 +1268,8 @@ pub enum JustifyContent {
     FlexEnd
     Start
     End
+    Left
+    Right
     Center
     SpaceBetween
     SpaceAround
@@ -1334,6 +1364,7 @@ pub struct GridPlacement {
     pub end: i32 = 0
     pub start_name: str = ""
     pub end_name: str = ""
+    pub span_name: str = ""
 }
 
 pub fn GridPlacement.auto() -> GridPlacement {
@@ -1577,6 +1608,9 @@ pub enum TransformOp {
     SkewX { deg: f64 }
     SkewY { deg: f64 }
     Matrix { m: Matrix2D }
+    Perspective { depth: f64 }
+    RotateX { deg: f64 }
+    RotateY { deg: f64 }
 }
 
 pub struct CssDeclaration {
@@ -1774,12 +1808,21 @@ pub struct FontFaceRule {
     pub src_bytes: Vec<u8>
 }
 
+pub struct CssCounterStyle {
+    pub name: str
+    pub system: str
+    pub symbols: Vec<str>
+    pub prefix: str
+    pub suffix: str
+}
+
 pub struct Stylesheet {
     pub rules: Vec<CssRule>
     pub page_rules: Vec<PageRule>
     pub font_faces: Vec<FontFaceRule>
     pub layer_order: Vec<str> = []
     pub property_defs: Vec<CssPropertyDef> = []
+    pub counter_styles: Vec<CssCounterStyle> = []
     // Computed style of the root element (<html>), once styles are computed: the page
     // context, and through it the page-margin boxes, inherit from it (CSS Paged Media 3).
     // (a Vec of 0 or 1, so a Stylesheet stays small where it is copied)
@@ -1918,6 +1961,8 @@ pub struct ComputedStyle {
     pub column_gap: f64
     pub row_gap_pct: f64 = 0.0
     pub column_gap_pct: f64 = 0.0
+    pub row_gap_set: bool = false
+    pub column_gap_set: bool = false
 
     pub grid_template_columns: Vec<GridTrackSize>
     pub grid_template_rows: Vec<GridTrackSize>
@@ -2019,6 +2064,16 @@ pub struct ComputedStyle {
     pub bookmark_level: i8 = -1i8
     pub bookmark_label: Vec<ContentToken> = []
     pub bookmark_state_closed: bool = false
+    pub color_scheme_dark: bool = false
+    pub list_style_custom_rule: str = ""
+    pub border_image_gradient: Option<LinearGradient> = .None
+    pub border_image_slice: f64 = 100.0
+    pub border_image_slice_is_pct: bool = true
+    pub text_shadows: Vec<BoxShadow> = []
+    pub text_indent_hanging: bool = false
+    pub text_indent_each_line: bool = false
+    pub text_decoration_skip_ink_none: bool = false
+    pub font_features: Vec<(str, i32)> = []
 }
 
 pub const Z_INDEX_AUTO: i32 = -2_000_000_000i32
@@ -2232,6 +2287,7 @@ priv fn fnv_mix_len(h: u64, l: Length) -> u64 {
         LengthKind.FitContent => 7
         LengthKind.FitContentBound => 8
         LengthKind.Content => 9
+        LengthKind.Stretch => 10
     }
     let h1 = fnv_mix_u64(h, k)
     let h2 = fnv_mix_f64(h1, l.value)
@@ -2368,6 +2424,18 @@ priv fn transform_op_eq(a: TransformOp, b: TransformOp) -> bool {
         TransformOp.Matrix { m } => match b {
             TransformOp.Matrix { m: bm } =>
                 m.a == bm.a && m.b == bm.b && m.c == bm.c && m.d == bm.d && m.e == bm.e && m.f == bm.f
+            _ => false
+        }
+        TransformOp.Perspective { depth } => match b {
+            TransformOp.Perspective { depth: bd } => depth == bd
+            _ => false
+        }
+        TransformOp.RotateX { deg } => match b {
+            TransformOp.RotateX { deg: bd } => deg == bd
+            _ => false
+        }
+        TransformOp.RotateY { deg } => match b {
+            TransformOp.RotateY { deg: bd } => deg == bd
             _ => false
         }
     }
@@ -2551,7 +2619,20 @@ priv fn clip_path_eq(a: ClipPathSpec, b: ClipPathSpec) -> bool {
             }
             _ => false
         }
+        ClipPathSpec.Path { data, fill_rule, ref_box } => match b {
+            ClipPathSpec.Path { data: bd, fill_rule: bf, ref_box: brb } =>
+                ref_box == brb && fill_rule == bf && data == bd
+            _ => false
+        }
     }
+}
+
+priv fn font_features_eq(a: [(str, i32)], b: [(str, i32)]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].0 != b[i].0 || a[i].1 != b[i].1 { return false }
+    }
+    true
 }
 
 priv fn counter_ops_eq(a: [CounterOp], b: [CounterOp]) -> bool {
@@ -2651,6 +2732,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || !len_eq(a.flex_basis, b.flex_basis) || a.order != b.order
         || a.row_gap != b.row_gap || a.column_gap != b.column_gap
         || a.row_gap_pct != b.row_gap_pct || a.column_gap_pct != b.column_gap_pct
+        || a.row_gap_set != b.row_gap_set || a.column_gap_set != b.column_gap_set
         || a.grid_column != b.grid_column || a.grid_row != b.grid_row
     {
         return false
@@ -2765,6 +2847,14 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         && a.bookmark_level == b.bookmark_level
         && a.bookmark_state_closed == b.bookmark_state_closed
         && content_vec_eq(a.bookmark_label.view_of(), b.bookmark_label.view_of())
+        && opt_lin_grad_eq(a.border_image_gradient, b.border_image_gradient)
+        && a.border_image_slice == b.border_image_slice
+        && a.border_image_slice_is_pct == b.border_image_slice_is_pct
+        && shadows_eq(a.text_shadows.view_of(), b.text_shadows.view_of())
+        && a.text_indent_hanging == b.text_indent_hanging
+        && a.text_indent_each_line == b.text_indent_each_line
+        && a.text_decoration_skip_ink_none == b.text_decoration_skip_ink_none
+        && font_features_eq(a.font_features.view_of(), b.font_features.view_of())
 }
 
 priv fn computed_style_hash(s: ComputedStyle) -> u64 {
@@ -2849,6 +2939,14 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
             | (if s.bookmark_state_closed { 1u64 } else { 0u64 })
             | (s.bookmark_label.len() << 1))
     }
+    if s.border_image_gradient.is_some() { h = fnv_mix_u64(h, 0x515u64) }
+    if !s.text_shadows.is_empty() { h = fnv_mix_u64(h, s.text_shadows.len() * 41u64 + 3u64) }
+    if s.text_indent_hanging || s.text_indent_each_line || s.text_decoration_skip_ink_none {
+        h = fnv_mix_u64(h, (if s.text_indent_hanging { 1u64 } else { 0u64 })
+            | (if s.text_indent_each_line { 2u64 } else { 0u64 })
+            | (if s.text_decoration_skip_ink_none { 4u64 } else { 0u64 }))
+    }
+    if !s.font_features.is_empty() { h = fnv_mix_u64(h, s.font_features.len() * 53u64 + 11u64) }
     h
 }
 
@@ -3056,9 +3154,25 @@ pub struct PdfFontResource {
     pub to_unicode_cmap: str
 }
 
+pub struct Type3GlyphDef {
+    pub subset_slot: u32 = 0u32
+    pub code: u8
+    pub width_1000: i32
+    pub bbox_min_x: i32
+    pub bbox_min_y: i32
+    pub bbox_max_x: i32
+    pub bbox_max_y: i32
+    pub ops: Vec<PathOp>
+    pub unicode: u32
+    pub unicode_seq: str = ""
+}
+
 pub struct TextRun {
     pub color_glyphs: Vec<bool> = []
     pub color_layers: Vec<VectorPath> = []
+    pub t3_glyphs: Vec<Type3GlyphDef> = []
+    pub t3_codes: Vec<u8> = []
+    pub t3_mark_codes: Vec<u8> = []
     pub x: f64
     pub y: f64
     pub font_id: u32
@@ -3205,6 +3319,7 @@ pub struct VectorPath {
     pub stroke_gradient: Option<LinearGradient> = .None
     pub stroke_radial_gradient: Option<RadialGradient> = .None
     pub paint_order_stroke_first: bool = false
+    pub clip_fill_rect: Option<Rect> = .None
 }
 
 pub fn VectorPath.empty() -> VectorPath {
@@ -3264,6 +3379,8 @@ pub enum DrawCommand {
     ClipPath { ops: Vec<PathOp>, fill_rule: FillRule }
     ClipText { runs: Vec<TextRun> }
     FillRect { rect: Rect, radii: CornerRadii, color: Color }
+    FillBlurredRect { rect: Rect, radii: CornerRadii, color: Color, sigma: f64 }
+    FillBlurredInsetRect { pad_rect: Rect, hole: Rect, hole_radii: CornerRadii, outer_rect: Rect, color: Color, sigma: f64 }
     StrokeRect { rect: Rect, radii: CornerRadii, color: Color, width: f64, style: BorderStyle }
     FillLinearGradient { rect: Rect, radii: CornerRadii, gradient: LinearGradient }
     FillRadialGradient { rect: Rect, radii: CornerRadii, gradient: RadialGradient }
@@ -4037,6 +4154,8 @@ pub struct TableRowCollapsedEdges {
     pub vert_edges: Vec<CollapsedGridEdge>
     pub frag_top_half: bool = false
     pub frag_bot_half: bool = false
+    pub is_repeated_thead: bool = false
+    pub is_repeated_footer: bool = false
 }
 
 pub struct TablePartBgLayer {
@@ -4054,6 +4173,7 @@ pub struct LayoutExtra {
     pub node_id: Option<u32>
     pub content_rect_override: Option<Rect>
     pub image_id: Option<u32>
+    pub img_color_filtered: bool = false
     pub background_tiles: Vec<BackgroundTile>
     pub background_tile_ids: Vec<u32>
     pub svg_commands: Vec<DrawCommand>
@@ -4078,6 +4198,9 @@ pub struct LayoutExtra {
     pub mc_gap: f64 = 0.0
     pub slice_stitched_y_offset: f64 = 0.0
     pub slice_stitched_total_h: f64 = 0.0
+    pub slice_stitched_x_offset: f64 = 0.0
+    pub slice_stitched_total_w: f64 = 0.0
+    pub slice_span_id: u32 = 0u32
     pub slice_cut_edges: u8 = 0u8
     pub table_grid_rect: Option<Rect> = .None
     pub collapsed_row_edges: Option<TableRowCollapsedEdges> = .None

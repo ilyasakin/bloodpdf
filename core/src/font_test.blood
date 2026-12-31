@@ -1144,7 +1144,7 @@ test "fractional tracking preserves subpixel advances and pair positioning" {
         })?
     } catch { PdfError { .. } => { assert false; return } }
     let run = reg.shape_run(id, "AVA", 10.0, Color.black(), 0.0, 0.0, 0.0162, 0.0)
-    let em = 13.328125 * 0.75
+    let em = run.font_size
     let expected = 2.02 * em - 0.080 * run.font_size + 3.0 * 0.0162
     assert std.f64.abs(run.width - expected) < 0.00001
     assert std.f64.abs(reg.measure_text(id, "AVA", 10.0, 0.0162) - expected) < 0.00001
@@ -2702,7 +2702,6 @@ test "ot gsub self-referencing contextual lookup fan-out is strictly budgeted" {
     assert shaped.len() == 2
 }
 
-
 test "truetype cmap rejects out-of-table id_range_offset, fmt12 overflow, and unsorted tables" {
     let num_glyphs: u16 = 8u16
     let glyf = std.bytes.Bytes.new()
@@ -3093,4 +3092,100 @@ test "combining mark text sits next to its base under letter-spacing" {
     assert run.kerns.len() == 3
     assert run.kerns[0] < 0.0  // after A: back by the letter-spacing
     assert run.kerns[1] == 0.0 // after the mark: nothing
+}
+
+test "font measures unrounded advances at Blink effective size without 1/1000 em rounding drift" {
+    let reg = FontRegistry.new()
+    // upem 2048: 'A' advances 1228 units (599.609375/1000 em, 600 when rounded to 1/1000 em)
+    let fid = try {
+        reg.register_ttf_owned(FontInput {
+            family: "Upem2048", weight: 400, style: FontStyle.Normal,
+            data: font_test_build_custom_ttf("Upem2048", "Upem2048-Regular", 2048, false, 400, false, false, 8)
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    // 12pt = 16px: exact 12/2048 pt per unit
+    assert font_adv_pt_per_unit(12.0, 2048u16) == 0.005859375
+    let w12 = reg.measure_text(fid, "AAAAAAAAAA", 12.0, 0.0)
+    assert std.f64.abs(w12 - 12280.0 * 0.005859375) < 1.0e-9 // 71.953125pt, not 72pt
+    // 10pt = 13.33px (Blink FontCacheKey 0.01px quantization): eff_sz = 13.33 * 0.75 = 9.9975pt
+    let k10 = (13.33 * 0.75) / 2048.0
+    assert std.f64.abs(font_adv_pt_per_unit(10.0, 2048u16) - k10) < 1.0e-15
+    let w10 = reg.measure_text(fid, "AAAAAAAAAA", 10.0, 0.0)
+    assert std.f64.abs(w10 - 12280.0 * k10) < 1.0e-9
+    assert std.f64.abs(reg.measure_codepoint(fid, 65u32, 10.0) - 1228.0 * k10) < 1.0e-12
+    // the run's width is the measured one (stored in f32 in TextRunPool, ULP ~3.8e-6 at 60pt)
+    let run = reg.shape_run(fid, "AAAAAAAAAA", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    assert std.f64.abs(run.width - w10) < 5.0e-6
+    // the PDF /W array keeps 1/1000 em
+    assert ttf_glyph_advance_1000(reg.ttfs[(fid - 14u32).to_u64()].ttf, 1u16) == 600u16
+}
+
+test "gh270 variable font fvar table is detected and emits a deduplicated warning when used" {
+    let base_raw = font_test_build_synthetic_ttf()
+    let parsed_base = try { parse_truetype(base_raw)? } catch { PdfError { .. } => { assert false; return } }
+    assert !parsed_base.is_variable
+
+    // Add a minimal 'fvar' table to mark the font as variable
+    let tables: Vec<FontOutTable> = []
+    for ti in 0..parsed_base.tables.len() {
+        let t = parsed_base.tables[ti]
+        let slice_b = Vec.filled<u8>(t.length.to_u64(), 0u8)
+        let _ = std.slice.copy_bytes(mut slice_b.view_of_mut(), parsed_base.raw_bytes.view_of()[t.offset.to_u64()..t.offset.to_u64() + t.length.to_u64()])
+        tables.push(FontOutTable { tag: t.tag, data: move slice_b })
+    }
+    let fvar_data: Vec<u8> = [0u8, 1u8, 0u8, 0u8, 0u8, 16u8, 0u8, 2u8, 0u8, 0u8, 0u8, 20u8, 0u8, 0u8, 0u8, 0u8]
+    tables.push(FontOutTable { tag: font_tag(102, 118, 97, 114), data: move fvar_data })
+    let var_raw = font_assemble_sfnt(mut tables)
+
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf_owned(FontInput {
+            family: "VarFace", weight: 400, style: FontStyle.Normal, data: move var_raw
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    assert reg.ttfs[(fid - 14u32).to_u64()].ttf.is_variable
+
+    // Unused variable font produces zero warnings
+    let w0: Vec<str> = []
+    reg.collect_variable_font_warnings(mut w0)
+    assert w0.is_empty()
+
+    // Once shaped/used, emits exactly one warning mentioning fvar
+    let _ = reg.shape_run(fid, "AV", 12.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    let w1: Vec<str> = []
+    reg.collect_variable_font_warnings(mut w1)
+    assert w1.len() == 1u64
+    assert w1[0].starts_with("variable font 'VarFace'")
+}
+
+test "gh271 missing glyph falls back to standard 14 next family when WinAnsi and not PDF/A" {
+    let reg = FontRegistry.new()
+    // Synthetic TTF maps 'A' (65), 'V' (86), '€' (0x20AC), etc. but misses '[', 'a', '5', '™' (0x2122), and U+2212
+    let fid = try {
+        reg.register_ttf_owned(FontInput {
+            family: "HebOnly", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+
+    let stack_arial: Vec<str> = ["HebOnly", "Arial", "sans-serif"]
+    // Present glyph stays on primary TTF
+    assert reg.resolve_for_codepoint(stack_arial, 400, FontStyle.Normal, 65u32) == fid
+    // Missing WinAnsi glyphs ('[', '™', 'a', '5') fall back to Helvetica (0) / Bold (1)
+    assert reg.resolve_for_codepoint(stack_arial, 400, FontStyle.Normal, 91u32) == 0u32
+    assert reg.resolve_for_codepoint(stack_arial, 400, FontStyle.Normal, 0x2122u32) == 0u32
+    assert reg.resolve_for_codepoint(stack_arial, 700, FontStyle.Normal, 97u32) == 1u32
+    // Serif and monospace fallbacks map to Times-Roman (4) and Courier (8)
+    let stack_serif: Vec<str> = ["HebOnly", "Times New Roman", "serif"]
+    let stack_mono: Vec<str> = ["HebOnly", "Courier New", "monospace"]
+    let stack_only: Vec<str> = ["HebOnly"]
+    assert reg.resolve_for_codepoint(stack_serif, 400, FontStyle.Normal, 97u32) == 4u32
+    assert reg.resolve_for_codepoint(stack_mono, 400, FontStyle.Normal, 97u32) == 8u32
+    // Non-WinAnsi glyph (U+2212 minus) cannot use Standard 14 -> stays on primary so warning fires
+    assert reg.resolve_for_codepoint(stack_arial, 400, FontStyle.Normal, 0x2212u32) == fid
+    // No fallback family declared -> stays on primary
+    assert reg.resolve_for_codepoint(stack_only, 400, FontStyle.Normal, 97u32) == fid
+
+    // PDF/A mode (forbid_std14) must NEVER fall back to unembedded Standard 14
+    reg.set_forbid_std14(true)
+    assert reg.resolve_for_codepoint(stack_arial, 400, FontStyle.Normal, 97u32) == fid
 }

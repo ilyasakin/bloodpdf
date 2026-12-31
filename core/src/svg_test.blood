@@ -297,12 +297,12 @@ test "svg primitives rect sharp rounded circle ellipse line polygon polyline" {
 
     // Sharp rect: MoveTo + 3 LineTo + Close = 5 ops
     match cmds[0] { DrawCommand.DrawPath { path } => assert path.ops.len() == 5, _ => assert false }
-    // Rounded rect with rx=50 clamped to w/2=10, ry=h/2=5: MoveTo + 4 LineTo + 4 CurveTo + Close = 10 ops
-    match cmds[1] { DrawCommand.DrawPath { path } => assert path.ops.len() == 10, _ => assert false }
-    // Circle: MoveTo(60,50) + 4 CurveTo + Close = 6 ops
+    // Rounded rect with rx=50 clamped to w/2=10, ry=h/2=5: subdivided quarter-arc cubics + sides + Close
+    match cmds[1] { DrawCommand.DrawPath { path } => assert path.ops.len() >= 10, _ => assert false }
+    // Circle: MoveTo(60,50) + subdivided quadrant cubics + Close
     match cmds[2] {
         DrawCommand.DrawPath { path } => {
-            assert path.ops.len() == 6
+            assert path.ops.len() >= 6
             match path.ops[0] { PathOp.MoveTo { x, y } => assert svg_test_near(x, 60.0) && svg_test_near(y, 50.0), _ => assert false }
         }
         _ => assert false
@@ -310,7 +310,7 @@ test "svg primitives rect sharp rounded circle ellipse line polygon polyline" {
     // Ellipse: starts at (cx+rx, cy) = (70, 50)
     match cmds[3] {
         DrawCommand.DrawPath { path } => {
-            assert path.ops.len() == 6
+            assert path.ops.len() >= 6
             match path.ops[0] { PathOp.MoveTo { x, y } => assert svg_test_near(x, 70.0) && svg_test_near(y, 50.0), _ => assert false }
         }
         _ => assert false
@@ -553,7 +553,7 @@ test "svg paint colors stroke styles dasharray opacities and fill rule" {
             assert path.line_join == LineJoin.Round
             assert path.fill_rule == FillRule.NonZero
             assert path.dash_array.is_empty() // stroke-dasharray: none clears inherited/attr dashes
-            assert path.ops.len() == 10       // rx=4, ry=2 rounded rect
+            assert path.ops.len() >= 10       // rx=4, ry=2 rounded rect with subdivided quarter-arcs
         }
         _ => assert false
     }
@@ -674,7 +674,7 @@ test "svg clipPath url reference evenodd and group clipping" {
     match cmds[0] { DrawCommand.SaveState => {}, _ => assert false }
     match cmds[1] {
         DrawCommand.ClipPath { ops, fill_rule } => {
-            assert ops.len() == 6 // circle clip path
+            assert ops.len() >= 6 // circle clip path with subdivided quadrant arcs
             assert fill_rule == FillRule.EvenOdd
         }
         _ => assert false
@@ -1663,14 +1663,30 @@ test "the size of an SVG image follows its units and font size" {
             if cmd is DrawCommand.DrawPath { path } { assert svg_ops_bbox(path.ops.view_of()).w == want }
         }
     }
-    let (bad, bad_root) = svg_parse_mini_dom("<svg width='50foo' height='20'></svg>")
-    assert !svg_intrinsic_size(bad, bad_root ?? 0u32).has_width
+    for w in ["50foo", "50vw", "50vh", "50vmin", "50VMAX"] {
+        let (auto, auto_root) = svg_parse_mini_dom("<svg width='$w' height='20'></svg>")
+        assert !svg_intrinsic_size(auto, auto_root ?? 0u32, true).has_width
+    }
 }
 
-test "looking for clipped content to warn about leaves the bounding boxes of the drawing alone" {
-    let uses = "<use href='#r'/>".repeat(5u64)
-    let svg = "<svg viewBox='0 0 9 9'><clipPath id='c'><text>A</text></clipPath><g id='r' clip-path='url(#c)'>$uses</g><clipPath id='b' clipPathUnits='objectBoundingBox'><rect width='1' height='1'/></clipPath><rect width='9' height='9' fill='red' clip-path='url(#b)'/></svg>"
-    assert svg_test_fills(svg) == [Color.rgb(255, 0, 0)]
+test "rem in an SVG image is the font size of its root" {
+    let rect = "<rect x='5rem' width='5rem' height='10rem' stroke='red' stroke-width='.5rem'/>"
+    let em = "<rect x='5em' width='5em' height='10em' stroke-width='.5em'/>"
+    // A rem in the font size of the root itself is 16px.
+    let roots: [(str, f64)] = [("font-size='10'>", 10.0), ("style='font-size:10px'>", 10.0), ("><style>svg{font-size:10px}</style>", 10.0), ("font-size='2rem'>", 32.0), ("><style>svg{font-size:2rem}</style>", 32.0), ("><style>:root{font-size:2rem}</style>", 32.0), (">", 16.0)]
+    for (root, rem) in roots {
+        let reg = FontRegistry.new()
+        let paths: u64 = 0
+        for cmd in render_svg_str("<svg viewBox='0 0 99 99' ${root}${rect}${em}<g style='font-size:1rem'>${em}</g></svg>", Rect { x: 0.0, y: 0.0, w: 99.0, h: 99.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.DrawPath { path } {
+                let b = svg_ops_bbox(path.ops.view_of())
+                assert svg_test_near(b.x, 5.0 * rem) && svg_test_near(b.w, 5.0 * rem) && svg_test_near(b.h, 10.0 * rem)
+                assert svg_test_near(path.stroke_width, 0.5 * rem)
+                paths += 1
+            }
+        }
+        assert paths == 3
+    }
 }
 
 test "a skewed linear gradient keeps its tilted bands" {
@@ -1688,4 +1704,32 @@ test "a skewed linear gradient keeps its tilted bands" {
     // The bands run along (1, 1), so the vector crosses them along (1, -1).
     assert svg_test_near(g.x1, 0.0) && svg_test_near(g.y1, 0.0)
     assert svg_test_near(g.x2, 50.0) && svg_test_near(g.y2, -50.0)
+}
+
+test "em in a gradient is the font size of the SVG" {
+    let reg = FontRegistry.new()
+    let grad: Option<LinearGradient> = .None
+    for cmd in render_svg_str("""
+    <svg viewBox="0 0 200 9" font-size="20">
+      <linearGradient id="g" gradientUnits="userSpaceOnUse" x2="5em"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+      <rect width="200" height="9" fill="url(#g)"/>
+    </svg>
+    """, Rect { x: 0.0, y: 0.0, w: 200.0, h: 9.0 }, mut reg, Color.black()) {
+        if cmd is DrawCommand.DrawPath { path } { grad = path.fill_gradient.clone() }
+    }
+    let .Some(g) = grad else { assert false; return }
+    assert svg_test_near(g.x2, 100.0)
+}
+
+test "styles are only kept for drawing when the size of an SVG image can't change them" {
+    for (css, attr, kept) in [("rect{fill:red}", "", true), ("@media (width>9px){rect{fill:red}}", "", false), ("rect{width:5vw}", "", false), ("rect{fill:red}", "style='width:5VH'", false), ("", "d='M1 2v3'", true)] {
+        let (dom, root) = svg_parse_mini_dom("<svg width='1em' height='1em'><style>svg{font-size:8px}$css</style><rect $attr/></svg>")
+        assert svg_intrinsic_size(dom, root ?? 0u32, true).styled.is_some() == kept
+    }
+}
+
+test "looking for clipped content to warn about leaves the bounding boxes of the drawing alone" {
+    let uses = "<use href='#r'/>".repeat(5u64)
+    let svg = "<svg viewBox='0 0 9 9'><clipPath id='c'><text>A</text></clipPath><g id='r' clip-path='url(#c)'>$uses</g><clipPath id='b' clipPathUnits='objectBoundingBox'><rect width='1' height='1'/></clipPath><rect width='9' height='9' fill='red' clip-path='url(#b)'/></svg>"
+    assert svg_test_fills(svg) == [Color.rgb(255, 0, 0)]
 }
