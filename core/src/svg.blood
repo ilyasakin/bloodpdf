@@ -672,6 +672,7 @@ priv struct SvgState {
     font_weight: u16
     font_style: FontStyle
     ligatures: FontLigatures = FontLigatures.Normal
+    numeric: FontNumeric = FontNumeric.Normal
     letter_spacing: f64
     word_spacing: f64
     text_anchor: str
@@ -750,6 +751,7 @@ priv fn svg_clone_child_state(s: SvgState) -> SvgState {
         font_weight: s.font_weight
         font_style: s.font_style
         ligatures: s.ligatures
+        numeric: s.numeric
         letter_spacing: s.letter_spacing
         word_spacing: s.word_spacing
         text_anchor: s.text_anchor.clone()
@@ -1128,7 +1130,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
         svg_apply_pending_transform(mut st, vb_w, vb_h)
         // Convert computed text lengths from points to CSS pixels before applying the SVG transform.
         let s = styled.pool.styles[styled.node_style[idx].to_u64()]
-        let props = if st.use_inheritance { s.svg_text_props } else { 0x7Fu8 }
+        let props = if st.use_inheritance { s.svg_text_props } else { 0xFFu8 }
         if (props & 1u8) != 0 { st.font_size = s.font_size / 0.75 }
         if (props & 2u8) != 0 { st.letter_spacing = s.letter_spacing / 0.75 }
         if (props & 4u8) != 0 { st.word_spacing = s.word_spacing / 0.75 }
@@ -1136,6 +1138,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
         if (props & 16u8) != 0 { st.font_weight = s.font_weight }
         if (props & 32u8) != 0 { st.font_style = s.font_style }
         if (props & 64u8) != 0 { st.ligatures = s.ligatures }
+        if (props & 128u8) != 0 { st.numeric = s.numeric }
         return
     }
     // Standalone SVG (render_svg_str / render_svg_node without StyledTree)
@@ -1914,7 +1917,7 @@ priv fn svg_shape_text_chunk_item(
     let p = if simple { Matrix2D.apply(st.ctm, origin) } else { origin }
     if st.font_size * scale <= 0.05 { return (.None, 0.0) }
     let run = reg.shape_run(font_id, txt, st.font_size * scale, col, p.x, p.y,
-        st.letter_spacing * scale, st.word_spacing * scale, st.ligatures)
+        st.letter_spacing * scale, st.word_spacing * scale, st.ligatures, st.numeric)
     let advance = run.width / scale
     let stroke_scale = if st.non_scaling_stroke {
         if simple { 0.75 } else { 0.75 / std.f64.max(1.0e-6, svg_matrix_scale_factor(st.ctm)) }
@@ -2059,6 +2062,18 @@ priv fn svg_resolve_linear_gradient(
     let u2 = if user_space { q2 } else { Point { x: ubbox.x + q2.x * ubbox.w, y: ubbox.y + q2.y * ubbox.h } }
     let p1 = Matrix2D.apply(ctm, u1)
     let p2 = Matrix2D.apply(ctm, u2)
+    // The colour bands stand at right angles to the vector in the gradient's
+    // own space. A skew or an uneven scale tilts them, so point the drawn
+    // vector straight across the bands as they end up.
+    let side = Matrix2D.apply(grad_transform, Point { x: x1 - (y2 - y1), y: y1 + (x2 - x1) })
+    let u3 = if user_space { side } else { Point { x: ubbox.x + side.x * ubbox.w, y: ubbox.y + side.y * ubbox.h } }
+    let p3 = Matrix2D.apply(ctm, u3)
+    let (bx, by) = (p3.x - p1.x, p3.y - p1.y)
+    let band_len2 = bx * bx + by * by
+    let along = (p2.x - p1.x) * bx + (p2.y - p1.y) * by
+    if band_len2 > 0.0 && std.f64.abs(along) > 1.0e-6 * band_len2 {
+        p2 = Point { x: p2.x - bx * along / band_len2, y: p2.y - by * along / band_len2 }
+    }
     let angle_deg = std.f64.rem_euclid(std.f64.atan2(p2.x - p1.x, -(p2.y - p1.y)) * (180.0 / std.f64.PI), 360.0)
     .Some(LinearGradient {
         angle_deg
@@ -2213,6 +2228,10 @@ priv fn svg_resolve_radial_gradient(
             fy: pf.y - tx_bbox.y
             r0: r0 * sx
             is_pct: false
+            cx_is_pct: false
+            cy_is_pct: false
+            rx_is_pct: false
+            ry_is_pct: false
             repeating
             stops
             grad_matrix: .None

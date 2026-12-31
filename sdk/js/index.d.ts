@@ -7,6 +7,12 @@ export type WasmSource =
   | Response
   | string;
 
+/**
+ * Bytes in an `ArrayBuffer` of their own, so `new Blob([pdf])`, `new Response(pdf)` and
+ * `crypto.subtle` take them. This is `Uint8Array<ArrayBuffer>` from TypeScript 5.7 on.
+ */
+export type PdfBytes = ReturnType<Uint8Array['slice']>;
+
 export type PageSizeName =
   | 'A0'
   | 'A1'
@@ -184,7 +190,7 @@ export interface TopLevelRenderOptions extends RenderOptions {
 }
 
 export interface RenderDetailedResult {
-  pdf: Uint8Array;
+  pdf: PdfBytes;
   pageCount: number;
   renderMs: number;
   bytes: number;
@@ -238,7 +244,7 @@ export class BloodPdfEngine {
   registerAttachment(attachment: PdfAttachment): number;
   clearAttachments(): void;
   reset(): void;
-  render(html: string, options?: RenderOptions): Uint8Array;
+  render(html: string, options?: RenderOptions): PdfBytes;
   renderDetailed(html: string, options?: RenderOptions): RenderDetailedResult;
   /**
    * Lays `html` out as `render()` does and returns the height of its content, without paginating
@@ -246,7 +252,7 @@ export class BloodPdfEngine {
    * absolutely or fixed positioned boxes are not counted.
    */
   measure(html: string, options?: MeasureOptions): MeasureResult;
-  renderAsync(html: string, options?: RenderOptions): Promise<Uint8Array>;
+  renderAsync(html: string, options?: RenderOptions): Promise<PdfBytes>;
   renderDetailedAsync(html: string, options?: RenderOptions): Promise<RenderDetailedResult>;
   dispose(): void;
 }
@@ -258,7 +264,7 @@ export function createEngine(
 export function renderPdf(
   html: string,
   options?: TopLevelRenderOptions
-): Promise<Uint8Array>;
+): Promise<PdfBytes>;
 export function renderPdfDetailed(
   html: string,
   options?: TopLevelRenderOptions

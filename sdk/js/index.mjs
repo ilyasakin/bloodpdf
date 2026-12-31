@@ -378,6 +378,27 @@ function normalizeAttachmentDescriptor(att) {
 }
 
 /**
+ * Import a Node.js builtin. The specifier isn't a literal, so bundlers for browsers and
+ * edge runtimes don't try to resolve a module that only the Node.js branches load.
+ * @param {string} name
+ */
+function importNodeBuiltin(name) {
+  return import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ name);
+}
+
+/**
+ * @param {string} reason
+ * @param {unknown} cause
+ */
+function missingWasmError(reason, cause) {
+  return new BloodPdfError(
+    `Unable to load bloodpdf.wasm: ${reason}. If the SDK is bundled, keep 'bloodpdf' external, or pass the bytes, ` +
+      "the URL or the WebAssembly.Module of 'bloodpdf/bloodpdf.wasm' to createEngine().",
+    { cause }
+  );
+}
+
+/**
  * Load `bloodpdf.wasm` from bytes, `WebAssembly.Module`, `Response`, `URL`, file path,
  * or auto-discovered local/bundled path across Node.js, Browser, Cloudflare Workers, Deno, and Bun.
  * @param {Uint8Array | ArrayBuffer | ArrayBufferView | WebAssembly.Module | URL | Response | string} [source]
@@ -406,21 +427,31 @@ async function loadWasmModule(source) {
     Boolean(process.versions && process.versions.node);
 
   if (source === undefined || source === null) {
-    const bundledUrl = new URL('./bloodpdf.wasm', import.meta.url);
-    if (isNode) {
-      const { readFile } = await import('node:fs/promises');
-      const { fileURLToPath } = await import('node:url');
+    let bundledUrl;
+    try {
+      bundledUrl = new URL('./bloodpdf.wasm', import.meta.url);
+    } catch (cause) {
+      // A CommonJS bundle has no import.meta.url.
+      throw missingWasmError('the location of the SDK is unknown', cause);
+    }
+    // Vite can turn the file into a data: URL, which fetch() reads below.
+    if (isNode && bundledUrl.protocol === 'file:') {
+      const { readFile } = await importNodeBuiltin('node:fs/promises');
+      const { fileURLToPath } = await importNodeBuiltin('node:url');
+      let buf;
       try {
-        const buf = await readFile(fileURLToPath(bundledUrl));
-        const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-        return { module: await WebAssembly.compile(bytes), byteLength: bytes.byteLength };
-      } catch {
-        const { dirname, resolve } = await import('node:path');
-        const distPath = resolve(dirname(fileURLToPath(bundledUrl)), '..', '..', 'dist', 'bloodpdf.wasm');
-        const buf = await readFile(distPath);
-        const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-        return { module: await WebAssembly.compile(bytes), byteLength: bytes.byteLength };
+        buf = await readFile(fileURLToPath(bundledUrl));
+      } catch (cause) {
+        // In a checkout of the repository the build is in dist/.
+        const distDir = new URL('../../dist/', bundledUrl);
+        try {
+          buf = await readFile(fileURLToPath(new URL('bloodpdf.wasm', distDir)));
+        } catch {
+          throw missingWasmError(`there is no file at ${bundledUrl}`, cause);
+        }
       }
+      const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+      return { module: await WebAssembly.compile(bytes), byteLength: bytes.byteLength };
     }
     if (typeof fetch === 'function') {
       const resp = await fetch(bundledUrl);
@@ -437,8 +468,8 @@ async function loadWasmModule(source) {
 
   if (source instanceof URL) {
     if (source.protocol === 'file:' && isNode) {
-      const { readFile } = await import('node:fs/promises');
-      const { fileURLToPath } = await import('node:url');
+      const { readFile } = await importNodeBuiltin('node:fs/promises');
+      const { fileURLToPath } = await importNodeBuiltin('node:url');
       const buf = await readFile(fileURLToPath(source));
       const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
       return { module: await WebAssembly.compile(bytes), byteLength: bytes.byteLength };
@@ -461,9 +492,9 @@ async function loadWasmModule(source) {
       return { module: await WebAssembly.compile(bytes), byteLength: bytes.byteLength };
     }
     if (isNode) {
-      const { readFile } = await import('node:fs/promises');
+      const { readFile } = await importNodeBuiltin('node:fs/promises');
       const target = source.startsWith('file://')
-        ? (await import('node:url')).fileURLToPath(source)
+        ? (await importNodeBuiltin('node:url')).fileURLToPath(source)
         : source;
       const buf = await readFile(target);
       const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -579,6 +610,9 @@ function normalizeDecodedImageToDataUri(decoded) {
   }
   return null;
 }
+
+/** Size of the scratch block an image is given to the engine through, in parts. */
+const IMAGE_PART_BYTES = 1 << 16;
 
 const EXT_IMAGE_DATA_URI_RE = /data:(image\/(?:webp|avif));base64,([A-Za-z0-9+/=\s]+)/gi;
 const WOFF2_DATA_URI_HAS_RE =
@@ -1194,21 +1228,33 @@ export class BloodPdfEngine {
       throw new BloodPdfError(`Image "${name}" has empty data`);
     }
     const nameBytes = textEncoder.encode(name.trim());
+    // Given in parts, the engine reserves the image's size and keeps those bytes: linear memory
+    // holds the picture once, not this copy and the engine's at the same time.
+    const parted =
+      typeof this._e.bloodpdf_image_begin === 'function' &&
+      typeof this._e.bloodpdf_image_append === 'function' &&
+      typeof this._e.bloodpdf_image_register === 'function';
     let nameSlice = { ptr: 0, len: 0, allocLen: 0 };
     let dataSlice = { ptr: 0, len: 0, allocLen: 0 };
     let trapped = false;
     try {
       nameSlice = this._writeBytes(nameBytes);
-      dataSlice = this._writeBytes(dataBytes);
-      const rc = Number(
-        this._e.bloodpdf_register_image(
-          handle,
-          nameSlice.ptr,
-          nameSlice.len,
-          dataSlice.ptr,
-          dataSlice.len
-        )
-      );
+      let rc;
+      if (parted) {
+        this._writeImageParts(handle, dataBytes);
+        rc = Number(this._e.bloodpdf_image_register(handle, nameSlice.ptr, nameSlice.len));
+      } else {
+        dataSlice = this._writeBytes(dataBytes);
+        rc = Number(
+          this._e.bloodpdf_register_image(
+            handle,
+            nameSlice.ptr,
+            nameSlice.len,
+            dataSlice.ptr,
+            dataSlice.len
+          )
+        );
+      }
       if (rc < 0) {
         const msg = this._readError(handle);
         throw new BloodPdfError(msg || `bloodpdf_register_image failed (${rc})`, { code: rc });
@@ -1223,6 +1269,45 @@ export class BloodPdfEngine {
       if (!trapped) {
         this._freeSlice(dataSlice);
         this._freeSlice(nameSlice);
+      }
+    }
+  }
+
+  /**
+   * Give the engine an image's bytes in parts (`bloodpdf_image_begin` / `bloodpdf_image_append`)
+   * through one small scratch block of linear memory.
+   * @param {bigint} handle
+   * @param {Uint8Array} bytes
+   */
+  _writeImageParts(handle, bytes) {
+    const total = bytes.byteLength >>> 0;
+    const beginRc = Number(this._e.bloodpdf_image_begin(handle, total));
+    if (beginRc < 0) {
+      throw new BloodPdfError(`bloodpdf_image_begin failed (${beginRc})`, { code: beginRc });
+    }
+    const scratchLen = Math.min(IMAGE_PART_BYTES, Math.max(16, total));
+    const ptr = this._e.blood_alloc(scratchLen, 16) >>> 0;
+    if (ptr === 0) {
+      throw new BloodPdfError(`Wasm blood_alloc(${scratchLen}) failed`);
+    }
+    let trapped = false;
+    try {
+      for (let off = 0; off < total; off += scratchLen) {
+        const n = Math.min(scratchLen, total - off);
+        new Uint8Array(this._e.memory.buffer, ptr, n).set(bytes.subarray(off, off + n));
+        const rc = Number(this._e.bloodpdf_image_append(handle, ptr, n));
+        if (rc < 0) {
+          throw new BloodPdfError(`bloodpdf_image_append failed (${rc})`, { code: rc });
+        }
+      }
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        trapped = true;
+      }
+      throw err;
+    } finally {
+      if (!trapped) {
+        this._e.blood_free(ptr, scratchLen);
       }
     }
   }
@@ -1572,22 +1657,53 @@ export class BloodPdfEngine {
         }
       }
 
-      const rc = Number(
-        this._e.bloodpdf_render(
-          handle,
-          htmlSlice.ptr,
-          htmlSlice.len,
-          cssSlice.ptr,
-          cssSlice.len,
-          pageW,
-          pageH,
-          margin.top,
-          margin.right,
-          margin.bottom,
-          margin.left,
-          renderFlags
-        )
-      );
+      let rc;
+      if (
+        typeof this._e.bloodpdf_set_input === 'function' &&
+        typeof this._e.bloodpdf_render_input === 'function'
+      ) {
+        // Hand the document to the engine and free this copy before rendering, so a document
+        // with large data: URIs is not held twice in linear memory during the render.
+        const setRc = Number(
+          this._e.bloodpdf_set_input(handle, htmlSlice.ptr, htmlSlice.len, cssSlice.ptr, cssSlice.len)
+        );
+        this._freeSlice(cssSlice);
+        cssSlice = { ptr: 0, len: 0, allocLen: 0 };
+        this._freeSlice(htmlSlice);
+        htmlSlice = { ptr: 0, len: 0, allocLen: 0 };
+        if (setRc < 0) {
+          throw new BloodPdfError(`bloodpdf_set_input failed (${setRc})`, { code: setRc });
+        }
+        rc = Number(
+          this._e.bloodpdf_render_input(
+            handle,
+            pageW,
+            pageH,
+            margin.top,
+            margin.right,
+            margin.bottom,
+            margin.left,
+            renderFlags
+          )
+        );
+      } else {
+        rc = Number(
+          this._e.bloodpdf_render(
+            handle,
+            htmlSlice.ptr,
+            htmlSlice.len,
+            cssSlice.ptr,
+            cssSlice.len,
+            pageW,
+            pageH,
+            margin.top,
+            margin.right,
+            margin.bottom,
+            margin.left,
+            renderFlags
+          )
+        );
+      }
 
       if (rc < 0) {
         const errMsg = this._readError(handle);
@@ -1608,7 +1724,36 @@ export class BloodPdfEngine {
       const warnings = this._readWarnings(handle);
 
       let pdf = new Uint8Array(0);
-      if (outLen > 0) {
+      const OUT_CHUNK = 1 << 20;
+      if (outLen > OUT_CHUNK && typeof this._e.bloodpdf_copy_output_range === 'function') {
+        // Read a large PDF through one 1 MiB buffer instead of a second full-size copy in Wasm.
+        pdf = new Uint8Array(outLen);
+        const bufPtr = this._e.blood_alloc(OUT_CHUNK, 16) >>> 0;
+        if (bufPtr === 0) {
+          throw new BloodPdfError(`Wasm blood_alloc(${OUT_CHUNK}) failed for PDF output`);
+        }
+        let copyTrapped = false;
+        try {
+          let off = 0;
+          while (off < outLen) {
+            const n = Number(this._e.bloodpdf_copy_output_range(handle, off, bufPtr, OUT_CHUNK));
+            if (n <= 0) {
+              throw new BloodPdfError(`bloodpdf_copy_output_range failed (${n})`, { code: n });
+            }
+            pdf.set(new Uint8Array(this._e.memory.buffer, bufPtr, n), off);
+            off += n;
+          }
+        } catch (err) {
+          if (err instanceof WebAssembly.RuntimeError) {
+            copyTrapped = true;
+          }
+          throw err;
+        } finally {
+          if (!copyTrapped) {
+            this._e.blood_free(bufPtr, OUT_CHUNK);
+          }
+        }
+      } else if (outLen > 0) {
         const outPtr = this._e.blood_alloc(outLen, 16) >>> 0;
         if (outPtr === 0) {
           throw new BloodPdfError(`Wasm blood_alloc(${outLen}) failed for PDF output`);
