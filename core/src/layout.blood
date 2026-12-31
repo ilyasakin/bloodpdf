@@ -1603,9 +1603,8 @@ priv fn saturating_add_i32(a: i32, b: i32) -> i32 {
 // it and is not inherited by following siblings, so it gets `own_scope`: in
 // `<section><h2 style="counter-reset: c">` an h4 after the section still counts the outer c.
 priv fn counters_instantiate(mut state: LayoutState, name: str, value: i32, scope: u32, own_scope: u32) -> () {
-    let nested = false
     let n = state.counters.len()
-    for ri in 0..n {
+    let nested = for ri in 0..n {
         let idx = n - 1u64 - ri
         if state.counters[idx].name != name {
             continue
@@ -1616,8 +1615,9 @@ priv fn counters_instantiate(mut state: LayoutState, name: str, value: i32, scop
             state.counters[idx].value = value
             return
         }
-        nested = true
-        break
+        break true
+    } else {
+        false
     }
     let d = if nested { own_scope } else { scope }
     vpush_counter(mut state.counters, CounterEntry { name: name.clone(), value, scope_depth: d, nested })
@@ -1712,6 +1712,23 @@ priv fn counters_exit_node(mut state: LayoutState, prev_depth: u32) -> () {
         } else {
             break
         }
+    }
+    // The counters deeper than the parent go out of scope here wherever they are in the stack: a
+    // counter this element nests in an inherited one (at its own depth) can sit under one it made
+    // afterwards at its parent's depth, which following siblings keep.
+    let deeper = for i in 0..state.counters.len() {
+        if state.counters[i].scope_depth > prev_depth { break true }
+    } else {
+        false
+    }
+    if deeper {
+        let kept: Vec<CounterEntry> = []
+        for e in state.counters {
+            if e.scope_depth <= prev_depth {
+                kept.push(e.clone())
+            }
+        }
+        state.counters = move kept
     }
     state.counter_depth = prev_depth
 }

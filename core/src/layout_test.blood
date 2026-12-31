@@ -9414,3 +9414,27 @@ test "layout counter-reset nested in an inherited counter stays inside its eleme
     assert lt_text_of(lo, "n2").starts_with("1.1 ")
     assert lt_text_of(lo, "n3").starts_with("2 ")
 }
+
+// An element that nests a counter in an inherited one and then makes another counter at its
+// parent's scope: the nested counter still goes out of scope when the element is left.
+test "layout nested counter-reset under a sibling-scope counter does not leak to following siblings" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .outer { counter-reset: a 10; }
+      .mid { counter-reset: a 0 b 5; }
+      .mid2 { counter-reset: a 0; counter-increment: c 7; }
+      p::before { content: counter(a) "/" counter(b) " "; }
+      .q::before { content: counter(a) "/" counter(c) " "; }
+    </style></head><body>
+      <div class="outer"><div class="mid"><p id="in">x</p></div><p id="after">x</p></div>
+      <div class="outer"><div class="mid2"><p id="in2" class="q">x</p></div><p id="after2" class="q">x</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    assert lt_text_of(lo, "in").starts_with("0/5 ")
+    // Chrome: 10/5 (the outer a again; b was made at the outer div's scope and stays)
+    assert lt_text_of(lo, "after").starts_with("10/5 ")
+    assert lt_text_of(lo, "in2").starts_with("0/7 ")
+    assert lt_text_of(lo, "after2").starts_with("10/7 ")
+}
