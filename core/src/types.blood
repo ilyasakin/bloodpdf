@@ -4480,5 +4480,7 @@ pub struct RenderResult {
 pub struct MeasureResult {
     /// Height of the content in CSS px, before the print scale, with the margins of `<body>`.
     pub height: f64
+    /// One entry for each element with the attribute `RenderOptions.measure_attr`, in document order.
+    pub measurements: Vec<ElementMeasurement> = []
     pub warnings: Vec<str>
 }

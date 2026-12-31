@@ -164,7 +164,7 @@ Enable `--tagged` (CLI), `{ tagged: true }` (JS/TS), `tagged=True` (Python), or 
 
 ## Measuring Content
 
-`measure` lays HTML out as a render with the same options does and returns the height of its content, without paginating or writing a PDF. Use it to decide page breaks yourself:
+`measure` lays HTML out as a render with the same options does and returns the height of its content, without writing a PDF. Use it to decide page breaks yourself:
 
 ```js
 const css = 'body { margin: 0 } table { width: 100%; border-collapse: collapse }';
@@ -174,6 +174,7 @@ const { height } = engine.measure(`<table><tbody>${rowHtml}</tbody></table>`, { 
 - **Unit:** CSS px (1/96 in), before `scale` and before content that is too wide for the page is shrunk to fit it. The height on paper in points is `height * 0.75 * scale`.
 - **`width`:** Width available to the content, as a number of points or a CSS length. Defaults to the page content area. It is rounded up to whole CSS pixels, as page areas are.
 - **What counts:** The flow content and the margins of `<body>` (`8px` each unless you reset them), not the page margins. Forced page breaks do not add height. Footnotes, running elements and absolutely or fixed positioned boxes are not counted.
+- **Elements:** With `measureAttr: 'data-measure'`, `measurements` lists every element that has the attribute, with the values `renderDetailed` gives for it: the page and position, the size of the box, and the client and scroll sizes. This also places the content on its pages, so leave it out when the height is enough.
 - **Pieces of a document:** Content is laid out as a document of its own. Give every table the column widths of the final table, for example with `table-layout: fixed`, and set the context the piece inherits, such as the font.
 - **All runtimes:** `engine.measure(html, { width })` (JS/TS), `engine.measure(html, width=...)` (Python), `engine.Measure(html, widthPt)` (.NET).
 

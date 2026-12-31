@@ -1056,7 +1056,8 @@ pub fn render_html_to_pdf_with_registries(
 }
 
 /// Lays `html` out as a render with the same options does and returns the height of its content
-/// in CSS px, without paginating or writing a PDF. `width` replaces the width of the page content area, in
+/// in CSS px, without writing a PDF. Measures the elements with `options.measure_attr` too, which takes
+/// placing the content on its pages. `width` replaces the width of the page content area, in
 /// points, also for named pages; `.None` keeps the width the first page has.
 pub fn measure_html_with_registries(
     html: str,
@@ -1077,6 +1078,7 @@ pub fn measure_html_with_registries(
     let body_page = styled.pool.styles[styled.node_style_id(dom_find_body(dom)).to_u64()].page_name.clone()
     let (page_area_w, area_h) = page_area_dimensions(sheet, options, 0u32, body_page, false)
     let area_w = width ?? page_area_w
+    let measured = MeasuredBoxes.of(dom, options.measure_attr)
     let named_page_dims = if width.is_none() { build_named_page_dims(sheet, options) } else { [] }
     let scale = normalize_print_scale(options.scale)
     let out = layout_document_impl(
@@ -1092,14 +1094,24 @@ pub fn measure_html_with_registries(
         move named_page_dims,
         false,
         scale,
+        false,
+        0.0,
+        Map.new(),
+        false,
+        false,
+        options.measure_attr,
     )
-    for w in move out.warnings {
+    let layout_warnings = std.mem.take(mut out.warnings)
+    for w in move layout_warnings {
         warnings.push(move w)
     }
-    MeasureResult {
-        height: root_flow_height(out.root, out.style_pool, out.edge_pool, out.extras.view_of()) / 0.75
-        warnings: move warnings
+    let height = root_flow_height(out.root, out.style_pool, out.edge_pool, out.extras.view_of()) / 0.75
+    let measurements = if options.measure_attr.is_empty() {
+        []
+    } else {
+        measure_layout(move out, move measured, sheet, options, mut fonts)
     }
+    MeasureResult { height, measurements: move measurements, warnings: move warnings }
 }
 
 pub fn render_html_to_pdf_with_registry(

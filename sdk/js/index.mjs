@@ -1877,11 +1877,11 @@ export class BloodPdfEngine {
 
   /**
    * Lay an HTML document out as `render()` does and return the height of its content, without
-   * paginating or writing a PDF. Takes the options of `render()` (those that do not affect layout
+   * writing a PDF. `measureAttr` measures elements too, as in `renderDetailed()`. Takes the options of `render()` (those that do not affect layout
    * are ignored) plus `width`, the width available to the content.
    * @param {string} html
    * @param {Parameters<BloodPdfEngine['renderDetailed']>[1] & { width?: number | string }} [options]
-   * @returns {{ height: number, warnings: string[] }} `height` is in CSS px, before `scale`
+   * @returns {{ height: number, measurements: ReturnType<BloodPdfEngine['_readMeasurements']>, warnings: string[] }} `height` is in CSS px, before `scale`
    */
   measure(html, options = {}) {
     this._ensureActive();
@@ -1918,6 +1918,7 @@ export class BloodPdfEngine {
       (options.landscape ? 1 : 0) |
       ((normalizePdfStandard(options.pdfStandard) & 0xf) << 3) |
       (options.preferCssPageSize === false ? 128 : 0);
+    const measureAttr = typeof options.measureAttr === 'string' ? options.measureAttr.trim() : '';
 
     this._checkMemoryLimit(limitBytes);
 
@@ -1925,6 +1926,7 @@ export class BloodPdfEngine {
     let handle = 0n;
     let htmlSlice = { ptr: 0, len: 0, allocLen: 0 };
     let cssSlice = { ptr: 0, len: 0, allocLen: 0 };
+    let measureSlice = { ptr: 0, len: 0, allocLen: 0 };
     let result;
     try {
       handle = perCallFonts ? this._e.bloodpdf_create() : this._handle;
@@ -1941,6 +1943,13 @@ export class BloodPdfEngine {
       }
       htmlSlice = this._writeString(preparedHtml);
       cssSlice = this._writeString(css);
+      if (measureAttr) {
+        if (typeof this._e.bloodpdf_set_measure_attr !== 'function') {
+          throw new BloodPdfError('Loaded bloodpdf.wasm does not export bloodpdf_set_measure_attr');
+        }
+        measureSlice = this._writeString(measureAttr);
+        this._e.bloodpdf_set_measure_attr(handle, measureSlice.ptr, measureSlice.len);
+      }
       const height = Number(
         this._e.bloodpdf_measure(
           handle,
@@ -1964,7 +1973,11 @@ export class BloodPdfEngine {
           code: height,
         });
       }
-      result = { height, warnings: this._readWarnings(handle) };
+      result = {
+        height,
+        measurements: measureAttr ? this._readMeasurements(handle) : [],
+        warnings: this._readWarnings(handle),
+      };
     } catch (err) {
       if (err instanceof WebAssembly.RuntimeError) {
         handle = 0n;
@@ -1974,6 +1987,7 @@ export class BloodPdfEngine {
     } finally {
       if (handle !== 0n) {
         try {
+          this._freeSlice(measureSlice);
           this._freeSlice(cssSlice);
           this._freeSlice(htmlSlice);
           if (perCallFonts) {

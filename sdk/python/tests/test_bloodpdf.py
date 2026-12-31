@@ -534,6 +534,14 @@ class BloodPdfPythonTests(unittest.TestCase):
             self.assertAlmostEqual(
                 engine.measure(box, page_size=(360, 720), margin=30, css="div { width: 100% !important }").height, 400.0
             )
+            marked = box.replace("<div", '<div data-m="box"')
+            measured = engine.measure(marked, width=300, measure_attr="data-m")
+            self.assertEqual([(m.value, m.client_height) for m in measured.measurements], [("box", 200.0)])
+            self.assertEqual(
+                engine.measure(marked, measure_attr="data-m").measurements,
+                engine.render_detailed(marked, measure_attr="data-m").measurements,
+            )
+            self.assertEqual(engine.measure(marked).measurements, [])
             text = '<p style="font:14px Mono">' + "narrow words " * 30
             own = engine.measure(text, width=300).height
             mono = {"family": "Mono", "data": self._font_path("IBMPlexMono-Regular.ttf").read_bytes()}

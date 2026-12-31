@@ -282,7 +282,7 @@ public sealed class BloodPdfEngine : IDisposable
 
     /// <summary>
     /// Lays HTML out as <see cref="Render(string, RenderOptions?)"/> does and returns the height of its
-    /// content, without paginating or writing a PDF. Options that do not affect layout are ignored.
+    /// content, without writing a PDF. <see cref="RenderOptions.MeasureAttr"/> measures elements too. Options that do not affect layout are ignored.
     /// </summary>
     /// <param name="html">HTML to lay out. Forced page breaks do not add height, and footnotes, running
     /// elements and absolutely or fixed positioned boxes are not counted.</param>

@@ -161,7 +161,7 @@ export interface RenderOptions {
   footerTemplate?: string;
   /**
    * Name of an attribute, for example `'data-measure'`. Every element that has it is measured, and
-   * the result of `renderDetailed` has `measurements`. The PDF stays the same.
+   * the results of `renderDetailed` and `measure` have `measurements`. The PDF stays the same.
    */
   measureAttr?: string;
   /** Optional per-render Wasm linear-memory budget override in bytes. */
@@ -188,6 +188,8 @@ export interface MeasureResult {
    * resets them), not the page margins.
    */
   height: number;
+  /** The elements with the attribute named by `measureAttr`, in document order. Empty without `measureAttr`. */
+  measurements: ElementMeasurement[];
   warnings: string[];
 }
 
@@ -289,8 +291,8 @@ export class BloodPdfEngine {
   render(html: string, options?: RenderOptions): PdfBytes;
   renderDetailed(html: string, options?: RenderOptions): RenderDetailedResult;
   /**
-   * Lays `html` out as `render()` does and returns the height of its content, without paginating
-   * or writing a PDF. Forced page breaks do not add height, and footnotes, running elements and
+   * Lays `html` out as `render()` does and returns the height of its content, without writing a
+   * PDF. With `measureAttr` it also measures elements, as `renderDetailed()` does. Forced page breaks do not add height, and footnotes, running elements and
    * absolutely or fixed positioned boxes are not counted.
    */
   measure(html: string, options?: MeasureOptions): MeasureResult;

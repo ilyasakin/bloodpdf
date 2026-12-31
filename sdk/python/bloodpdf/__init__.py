@@ -150,6 +150,8 @@ class MeasureResult:
     height: float
     """Height of the content in CSS px, before the print ``scale``, with the margins of ``<body>``."""
     warnings: list[str]
+    measurements: list[ElementMeasurement] = field(default_factory=list)
+    """The elements with the attribute ``measure_attr``, in document order."""
 
 
 def parse_length_pt(value: float | int | str) -> float:
@@ -1137,13 +1139,14 @@ class Engine:
         pdf_standard: str | None = None,
         margin: float | int | str | Mapping[str, float | int | str] | Sequence[float | int | str] | None = None,
         fonts: Sequence[Mapping[str, Any]] | None = None,
+        measure_attr: str | None = None,
     ) -> MeasureResult:
         """Lay HTML out as :meth:`render` does and return the height of its content, without
-        paginating or writing a PDF.
+        writing a PDF.
 
         ``width`` is the width available to the content (default: the page content area). Forced page
         breaks do not add height, and footnotes, running elements and absolutely or fixed positioned
-        boxes are not counted.
+        boxes are not counted. ``measure_attr`` measures elements too, as in :meth:`render_detailed`.
         """
         if not isinstance(html, str):
             raise TypeError("html must be a str")
@@ -1161,6 +1164,7 @@ class Engine:
         )
         html_bytes = html.encode("utf-8")
         css_bytes = extra_css.encode("utf-8")
+        measure_bytes = (measure_attr or "").strip().encode("utf-8")
         per_call_fonts = bool(fonts)
 
         with self._lock:
@@ -1169,6 +1173,7 @@ class Engine:
                 raise BloodPdfError("Loaded bloodpdf.wasm does not export bloodpdf_measure")
             handle = 0
             html_ptr = html_len = css_ptr = css_len = 0
+            measure_ptr = measure_len = 0
             trapped = False
             try:
                 handle = int(self._funcs["bloodpdf_create"](self._store)) if per_call_fonts else self._handle
@@ -1189,6 +1194,13 @@ class Engine:
 
                 html_ptr, html_len = self._write_bytes(html_bytes)
                 css_ptr, css_len = self._write_bytes(css_bytes)
+                if measure_bytes:
+                    if "bloodpdf_set_measure_attr" not in self._funcs:
+                        raise BloodPdfError("Loaded bloodpdf.wasm does not export bloodpdf_set_measure_attr")
+                    measure_ptr, measure_len = self._write_bytes(measure_bytes)
+                    rc = int(self._funcs["bloodpdf_set_measure_attr"](self._store, handle, measure_ptr, measure_len))
+                    if rc < 0:
+                        raise BloodPdfError(f"bloodpdf_set_measure_attr failed ({rc})", code=rc)
                 height = float(
                     self._funcs["bloodpdf_measure"](
                         self._store,
@@ -1210,7 +1222,11 @@ class Engine:
                 )
                 if height < 0.0:
                     raise BloodPdfError(f"bloodpdf_measure failed ({height})", code=int(height))
-                return MeasureResult(height=height, warnings=self._read_warnings(handle))
+                return MeasureResult(
+                    height=height,
+                    warnings=self._read_warnings(handle),
+                    measurements=self._read_measurements(handle) if measure_bytes else [],
+                )
             except (wasmtime.Trap, wasmtime.WasmtimeError) as exc:
                 trapped = True
                 self._recover_from_trap()
@@ -1218,6 +1234,7 @@ class Engine:
             finally:
                 if not trapped:
                     try:
+                        self._free_slice(measure_ptr, measure_len)
                         self._free_slice(css_ptr, css_len)
                         self._free_slice(html_ptr, html_len)
                         if per_call_fonts and handle != 0:

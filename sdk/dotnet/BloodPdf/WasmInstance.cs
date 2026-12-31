@@ -283,14 +283,7 @@ internal sealed class WasmInstance
             }
         }
 
-        if (measureSlice.Len > 0)
-        {
-            if (_setMeasureAttr is null)
-                throw new BloodPdfException("Loaded bloodpdf.wasm does not export bloodpdf_set_measure_attr.");
-            var setMeasure = _setMeasureAttr(_handle, measureSlice.Ptr, measureSlice.Len);
-            if (setMeasure < 0)
-                throw new BloodPdfException($"bloodpdf_set_measure_attr failed ({setMeasure})", setMeasure);
-        }
+        SetMeasureAttr(measureSlice);
 
         var rc = Convert.ToInt32(_render.Invoke(
             _handle,
@@ -377,6 +370,8 @@ internal sealed class WasmInstance
             (options?.PreferCssPageSize == false ? 128 : 0);
         var htmlSlice = WriteUtf8(html);
         var cssSlice = WriteUtf8(options?.Css);
+        var measureSlice = WriteUtf8(options?.MeasureAttr?.Trim());
+        SetMeasureAttr(measureSlice);
         var height = Convert.ToDouble(_measure.Invoke(
             _handle,
             htmlSlice.Ptr,
@@ -396,9 +391,22 @@ internal sealed class WasmInstance
             throw new BloodPdfException($"bloodpdf_measure failed ({height})", (int)height);
 
         var warnings = ReadWarnings(_handle);
+        var measurements = measureSlice.Len > 0 ? ReadMeasurements(_handle) : Array.Empty<ElementMeasurement>();
+        FreeSlice(measureSlice);
         FreeSlice(cssSlice);
         FreeSlice(htmlSlice);
-        return new MeasureResult(height, warnings);
+        return new MeasureResult(height, measurements, warnings);
+    }
+
+    private void SetMeasureAttr((int Ptr, int Len) name)
+    {
+        if (name.Len == 0)
+            return;
+        if (_setMeasureAttr is null)
+            throw new BloodPdfException("Loaded bloodpdf.wasm does not export bloodpdf_set_measure_attr.");
+        var rc = _setMeasureAttr(_handle, name.Ptr, name.Len);
+        if (rc < 0)
+            throw new BloodPdfException($"bloodpdf_set_measure_attr failed ({rc})", rc);
     }
 
     // Linear memory only grows. Measure once after registrations, before

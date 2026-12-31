@@ -3869,6 +3869,21 @@ async function main() {
       assert.ok(engine.measure(pieces.paragraph, { css, width: 300, fonts: [mono] }).height > own);
       assert.equal(engine.measure(pieces.paragraph, { css, width: 300 }).height, own);
 
+      const marked = `<main data-m="main">${Object.entries(pieces).map(([k, v]) => `<div data-m="${k}">${v}</div>`).join('')}
+        <p data-m="cut" style="height:20px;overflow:hidden">${text.repeat(9)}</p><table data-m="rows">${row.repeat(200)}</table></main>`;
+      for (const options of layouts) {
+        const o = { css, ...options, measureAttr: 'data-m' };
+        const measured = engine.measure(marked, o);
+        assert.equal(measured.measurements.length, 11);
+        assert.deepEqual(measured.measurements, engine.renderDetailed(marked, o).measurements);
+        assert.ok(Math.abs(measured.measurements[0].height - measured.height) <= 14 * 2 + 1);
+        assert.equal(engine.measure(marked, { css, ...options }).height, measured.height);
+      }
+      assert.deepEqual(engine.measure('<p data-m="x">x</p>', { css }).measurements, []);
+      const [box] = engine.measure('<div data-m="x">x</div>', { css, width: '320px', measureAttr: 'data-M' }).measurements;
+      assert.equal(box.clientWidth, 320);
+      assert.equal(engine.renderDetailed('<p data-m="x">x</p>', { css }).measurements, undefined);
+
       const html = engine._writeString('<img src="logo" style="display:block;width:100%">');
       const raw = (w) => engine._e.bloodpdf_measure(engine._handle, html.ptr, html.len, 0, 0, w, 0, 0, -1, -1, -1, -1, 0, 1);
       assert.ok(raw(0) > 0 && raw(150) < raw(0));
