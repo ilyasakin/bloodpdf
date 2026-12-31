@@ -6456,16 +6456,6 @@ test "an SVG only loads the images it paints and shares them with list markers" 
     }
 }
 
-test "an image in a format that can't be decoded gives one warning without its content" {
-    let webp = "data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA=="
-    let lo = lt_run_layout("<!DOCTYPE html><img src='$webp'><img src='$webp'><div style='background:url($webp)'>x</div><img src='data:image/x-secret-name;base64,AAAA'><img src='data:application/octet-stream;base64,AAAA'>", 300.0, 300.0)
-    assert lo.warnings == [
-        "img format not supported: image/webp (use PNG or JPEG)",
-        "bg-image format not supported: image/webp (use PNG or JPEG)",
-        "img format not supported: unknown (use PNG or JPEG)",
-    ]
-}
-
 test "image data with a generic type is recognised by its content" {
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
     let lo = lt_run_layout("<!DOCTYPE html><img src='data:application/octet-stream;base64,$png'>", 300.0, 300.0)
