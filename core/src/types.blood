@@ -1780,6 +1780,10 @@ pub struct Stylesheet {
     pub font_faces: Vec<FontFaceRule>
     pub layer_order: Vec<str> = []
     pub property_defs: Vec<CssPropertyDef> = []
+    // Computed style of the root element (<html>), once styles are computed: the page
+    // context, and through it the page-margin boxes, inherit from it (CSS Paged Media 3).
+    // (a Vec of 0 or 1, so a Stylesheet stays small where it is copied)
+    pub page_root: Vec<ComputedStyle> = []
 }
 
 // calc-size(auto, ...) needs the intrinsic size from layout, plus the unit
@@ -3112,6 +3116,10 @@ pub struct DecodedImage {
     pub png_predictor: u8 = 0u8
     pub png_colors: u8 = 0u8
     pub palette: Vec<u8> = []
+    // A registered image as a render holds it: 1 + its index in the ImageCache's `named` list.
+    // Its `data` and `alpha` are then empty and the PDF writer writes the registered entry's
+    // streams, so a render never copies a registered picture. 0 for any other image.
+    pub named_ref: u32 = 0u32
 }
 
 pub struct NamedImageEntry {
@@ -3499,6 +3507,25 @@ pub fn TextRunPool.set_synthesis(mut pool: TextRunPool, run_idx: u32, synth_bold
     let rs = pool.get_run_style(r.run_style_idx)
     let new_flags = if synth_bold { rs.flags | COMPACT_RUN_FLAG_SYNTH_BOLD } else { rs.flags }
     let new_rs = pool.intern_run_style(rs.font_size, rs.color, rs.font_id, rs.spacing_idx, new_flags, oblique_tan.to_f32())
+    pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK].run_style_idx = new_rs
+}
+
+// Gives a run the text the PDF text layer shows for it (/ActualText): used when the glyphs
+// are not the source characters (synthesized small caps draw capitals for lowercase letters).
+pub fn TextRunPool.mark_actual_text(mut pool: TextRunPool, run_idx: u32, text: str) -> () {
+    let ri = run_idx.to_u64()
+    if ri >= pool.run_count || text.is_empty() {
+        return
+    }
+    let ns = pool.text_spans.len()
+    if ns > 0 && pool.text_spans[ns - 1].0 == run_idx {
+        pool.text_bytes.truncate(pool.text_spans[ns - 1].1.to_u64())
+        pool.text_spans.truncate(ns - 1)
+    }
+    pool.record_text_span(run_idx, text)
+    let r = pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK]
+    let rs = pool.get_run_style(r.run_style_idx)
+    let new_rs = pool.intern_run_style(rs.font_size, rs.color, rs.font_id, rs.spacing_idx, rs.flags | COMPACT_RUN_FLAG_ACTUAL_TEXT, rs.oblique_tan)
     pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK].run_style_idx = new_rs
 }
 

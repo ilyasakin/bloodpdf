@@ -254,6 +254,36 @@ function makePngChunk(type, data) {
 }
 
 /**
+ * Build an opaque RGB PNG (color type 2, 8-bit) of pseudo-random pixels: its IDAT barely
+ * compresses, so the file is about `width * height * 3` bytes (the engine keeps it as it is).
+ */
+function buildNoisyRgbPng(width, height) {
+  const ihdrData = new Uint8Array(13);
+  const ihdrView = new DataView(ihdrData.buffer);
+  ihdrView.setUint32(0, width, false);
+  ihdrView.setUint32(4, height, false);
+  ihdrData[8] = 8;
+  ihdrData[9] = 2;
+  const rowStride = 1 + width * 3;
+  const raw = new Uint8Array(rowStride * height);
+  let seed = 12345;
+  for (let i = 0; i < raw.length; i++) {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    raw[i] = i % rowStride === 0 ? 0 : seed >>> 24;
+  }
+  const z = deflateSync(raw, { level: 1 });
+  const half = z.length >> 1;
+  const chunks = [
+    new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+    makePngChunk('IHDR', ihdrData),
+    makePngChunk('IDAT', z.subarray(0, half)),
+    makePngChunk('IDAT', z.subarray(half)),
+    makePngChunk('IEND', new Uint8Array(0)),
+  ];
+  return Uint8Array.from(Buffer.concat(chunks));
+}
+
+/**
  * Build a valid RGBA PNG (color type 6, 8-bit) with semi-transparent pixels
  * to exercise PNG decoding and PDF `/SMask` alpha XObject emission.
  */
@@ -629,6 +659,10 @@ async function main() {
       const fakeExports = {
         ...engine._e,
         bloodpdf_render: () => {
+          throw new WebAssembly.RuntimeError('memory access out of bounds');
+        },
+        // The SDK renders through bloodpdf_render_input when the module has it (staged input).
+        bloodpdf_render_input: () => {
           throw new WebAssembly.RuntimeError('memory access out of bounds');
         },
       };
@@ -1460,6 +1494,95 @@ async function main() {
     const imgCount = (text.match(/\/Subtype \/Image/g) || []).length;
     assert.ok(imgCount >= 4, `expected >= 4 Image XObjects (2 RGB + 2 SMask), got ${imgCount}`);
     assert.ok(text.includes('/SMask '), 'Expected /SMask alpha mask for 32-bit BMP & transparent GIF');
+  });
+
+  await test('registerImage: a render does not copy the registered picture (body, header template, same PDF as a data URI)', async () => {
+    const big = buildNoisyRgbPng(1200, 1000);
+    assert.ok(big.length > 3 << 20);
+    const html = '<p>Logo</p><img src="bloodpdf://big" style="width:100%"><div style="height:80px;background-image:url(bloodpdf://big);background-size:cover"></div>';
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      engine.registerImage('big', big);
+      const opts = { headerTemplate: '<img src="bloodpdf://big" style="height:20px">' };
+      const first = engine.renderDetailed(html, opts);
+      const afterFirst = engine.memoryBytes;
+      const second = engine.renderDetailed(html, opts);
+      const { text } = assertValidPdf(first.pdf, 'registered noisy PNG');
+      assert.deepEqual(first.warnings, []);
+      // The body's uses share one XObject; the header template embeds its own.
+      assert.equal((text.match(/\/Subtype \/Image/g) || []).length, 2);
+      assert.ok(first.pdf.length > big.length * 2, 'the picture is written whole');
+      assert.equal(sha256(first.pdf), sha256(second.pdf), 'same registered image, same PDF each render');
+      assert.equal(engine.memoryBytes, afterFirst, 'a second render needs no more memory');
+
+      // The same page with the picture as a data: URI gives the same PDF.
+      const uri = `data:image/png;base64,${Buffer.from(big).toString('base64')}`;
+      const viaData = await createEngine(rawWasmBytes);
+      try {
+        const d = viaData.renderDetailed(html.replaceAll('bloodpdf://big', uri), { headerTemplate: opts.headerTemplate.replace('bloodpdf://big', uri) });
+        assert.equal(sha256(d.pdf), sha256(first.pdf), 'registered and data: URI pictures give the same PDF');
+      } finally {
+        viaData.dispose();
+      }
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  await test('registerImage: a large picture is given in parts and held once in linear memory; same PDF; trap recovery', async () => {
+    // Over the 4 MiB content cache, which keeps a copy of smaller registered files as its key.
+    const big = buildNoisyRgbPng(1500, 1100);
+    assert.ok(big.length > 4 << 20);
+    const html = '<p>Logo</p><img src="bloodpdf://big" style="width:100%">';
+    const parted = await createEngine(rawWasmBytes);
+    const oneSlice = await createEngine(rawWasmBytes);
+    try {
+      assert.equal(typeof parted._e.bloodpdf_image_begin, 'function');
+      // The one-slice path, as with a module without bloodpdf_image_begin.
+      oneSlice._e = { ...oneSlice._e, bloodpdf_image_begin: undefined };
+      const start = parted.memoryBytes;
+      assert.equal(parted.registerImage('big', big), 1);
+      assert.equal(oneSlice.registerImage('big', big), 1);
+      const afterRegister = parted.memoryBytes;
+      assert.ok(
+        afterRegister < oneSlice.memoryBytes,
+        `in parts ${afterRegister} should be below one slice ${oneSlice.memoryBytes} after registering`
+      );
+      assert.ok(afterRegister - start < big.length * 1.5, `registering took ${afterRegister - start} for ${big.length} bytes`);
+
+      const a = parted.renderDetailed(html);
+      const b = oneSlice.renderDetailed(html);
+      assertValidPdf(a.pdf, 'registered noisy PNG');
+      assert.deepEqual(a.warnings, []);
+      assert.equal(sha256(a.pdf), sha256(b.pdf), 'both registration paths give the same PDF');
+      const uri = `data:image/png;base64,${Buffer.from(big).toString('base64')}`;
+      const viaData = await createEngine(rawWasmBytes);
+      try {
+        assert.equal(sha256(viaData.renderDetailed(html.replace('bloodpdf://big', uri)).pdf), sha256(a.pdf));
+      } finally {
+        viaData.dispose();
+      }
+
+      // Registering again under the same name replaces the picture.
+      assert.equal(parted.registerImage('big', big), 1);
+      assert.equal(sha256(parted.renderDetailed(html).pdf), sha256(a.pdf));
+
+      // A trap re-instantiates the engine and registers the picture again, in parts.
+      const trap = () => {
+        throw new WebAssembly.RuntimeError('memory access out of bounds');
+      };
+      parted._e = { ...parted._e, bloodpdf_render: trap, bloodpdf_render_input: trap };
+      assert.throws(
+        () => parted.render(html),
+        (err) => err instanceof BloodPdfError && /recovered cleanly/i.test(err.message)
+      );
+      const recovered = parted.renderDetailed(html);
+      assert.deepEqual(recovered.warnings, []);
+      assert.equal(sha256(recovered.pdf), sha256(a.pdf), 'recovered engine must still have the registered image');
+    } finally {
+      parted.dispose();
+      oneSlice.dispose();
+    }
   });
 
   await test('GH #4: engine.registerImage(name, bytes), clearImages(), content-hash cache & custom imageDecoder', async () => {
@@ -3546,6 +3669,62 @@ async function main() {
       assert.ok(uaText.includes('/ViewerPreferences << /DisplayDocTitle true >>'), 'PDF/UA-1 missing DisplayDocTitle');
     } finally {
       engine.dispose();
+    }
+  });
+
+  await test('Staged input: the document is handed over before rendering and a large PDF is read in parts', async () => {
+    // An RGB PNG of noise (~3 MB): an IDAT passthrough image, so the PDF is over 1 MiB too
+    const w = 1000;
+    const h = 1000;
+    const stride = 1 + w * 3;
+    const raw = new Uint8Array(stride * h);
+    let s = 12345;
+    for (let i = 0; i < raw.length; i++) {
+      s = (Math.imul(s, 1103515245) + 12345) >>> 0;
+      raw[i] = i % stride === 0 ? 0 : s >>> 24;
+    }
+    const ihdr = new Uint8Array(13);
+    new DataView(ihdr.buffer).setUint32(0, w, false);
+    new DataView(ihdr.buffer).setUint32(4, h, false);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const parts = [
+      new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+      makePngChunk('IHDR', ihdr),
+      makePngChunk('IDAT', deflateSync(raw, { level: 1 })),
+      makePngChunk('IEND', new Uint8Array(0)),
+    ];
+    const png = Buffer.concat(parts.map((p) => Buffer.from(p)));
+    const html = `<img src="data:image/png;base64,${png.toString('base64')}" style="width:100%"><p>after</p>`;
+
+    const staged = await createEngine(rawWasmBytes);
+    const legacy = await createEngine(rawWasmBytes);
+    try {
+      assert.equal(typeof staged._e.bloodpdf_set_input, 'function');
+      assert.equal(typeof staged._e.bloodpdf_render_input, 'function');
+      assert.equal(typeof staged._e.bloodpdf_copy_output_range, 'function');
+      const a = staged.renderDetailed(html, { pageSize: 'A4' });
+      assertValidPdf(a.pdf, 'staged render');
+      assert.ok(a.pdf.length > 1 << 20, 'the PDF must be read through copy_output_range');
+      // Same PDF through the one-call exports (hosts or SDKs that do not use the new ones)
+      legacy._e = {
+        ...legacy._e,
+        bloodpdf_set_input: undefined,
+        bloodpdf_render_input: undefined,
+        bloodpdf_copy_output_range: undefined,
+      };
+      const b = legacy.renderDetailed(html, { pageSize: 'A4' });
+      assert.equal(sha256(a.pdf), sha256(b.pdf), 'staged and one-call renders must give the same PDF');
+      assert.ok(
+        staged.memoryBytes < legacy.memoryBytes,
+        `staged input must use less linear memory (${staged.memoryBytes} vs ${legacy.memoryBytes})`
+      );
+      // The staged document is released: the next render is the same
+      const c = staged.renderDetailed(html, { pageSize: 'A4' });
+      assert.equal(sha256(a.pdf), sha256(c.pdf));
+    } finally {
+      staged.dispose();
+      legacy.dispose();
     }
   });
 

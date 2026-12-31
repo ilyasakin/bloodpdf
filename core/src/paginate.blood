@@ -212,6 +212,10 @@ priv struct Paginator {
     abs_cb_orig_y: f64
     depth: u32
     parallel_flow: bool = false
+    // Content that overflows a box placed whole (text running out of a set-height box) past the
+    // page end: it goes on at the top of the next page, at its offset below the break, while the
+    // flow goes on after the box itself (Chrome fragments overflow; what follows overlaps it).
+    overflow_pending: Vec<OverflowPiece> = []
     root_dir: Direction
     canvas_bg: Color
     canvas_bg_style_id: u32 = STYLE_NONE
@@ -1285,6 +1289,9 @@ priv fn Paginator.advance_page_with_name(mut p: Paginator, page_name: str) -> ()
     }
     if !p.deferred_footnotes.is_empty() {
         p.drain_deferred_footnotes()
+    }
+    if !p.overflow_pending.is_empty() {
+        p.place_overflow_pending()
     }
 }
 
@@ -2637,6 +2644,20 @@ priv fn Paginator.place_atomic(mut p: Paginator, move box: LayoutBox, x_offset: 
     if box.rect.h + fn_growth > rem + FIT_SLACK && !p.page_is_empty {
         p.advance_page()
     }
+    // In-flow content overflowing the box past the page end continues on the next page.
+    let page_end_y = box.rect.y + p.remaining_h()
+    if !p.parallel_flow
+        && box.rect.h <= p.remaining_h() + 0.5
+        && overflow_fragmentable(box, p.style_pool)
+        && inflow_overflow_bottom(box, p.style_pool, 0u32) > page_end_y + 0.5
+    {
+        let pieces: Vec<LayoutBox> = []
+        detach_overflow_below(mut box, page_end_y, p.style_pool, mut pieces, 0u32)
+        for piece in move pieces {
+            let rel = piece.rect.y - page_end_y
+            p.overflow_pending.push(OverflowPiece { slot: .Some(move piece), x_offset, rel_y: rel })
+        }
+    }
     let page_idx = p.cur_page
     let dx = p.page_origin_x() + x_offset
     let target_y = p.page_origin_y() + p.cursor_y
@@ -2650,6 +2671,145 @@ priv fn Paginator.place_atomic(mut p: Paginator, move box: LayoutBox, x_offset: 
         p.page_is_empty = false
     }
     let _ = page_h
+}
+
+// The block-end of a box's in-flow content, overflow included: its border box, extended by the
+// in-flow children that overflow it when it does not clip them (a set-height box whose text runs
+// past its end, nested at any depth). Chrome fragments that overflow onto the next pages too.
+priv fn inflow_overflow_bottom(b: LayoutBox, style_pool: StylePool, depth: u32) -> f64 {
+    let bottom = b.rect.y + std.f64.max(0.0, b.rect.h)
+    if depth >= 16u32 || b.kind == BoxKind.TextLine || b.kind == BoxKind.Inline || is_table_box(b.kind) {
+        return bottom
+    }
+    let sid = b.style_id.to_u64()
+    if sid >= style_pool.styles.len() || style_pool.styles[sid].overflow != Overflow.Visible {
+        return bottom
+    }
+    for i in 0..b.children.len() {
+        let cpos = style_pool.styles[b.children[i].style_id.to_u64()].position
+        if cpos != Position.Absolute && cpos != Position.Fixed {
+            bottom = std.f64.max(bottom, inflow_overflow_bottom(b.children[i], style_pool, depth + 1u32))
+        }
+    }
+    bottom
+}
+
+// A box whose overflowing content fragments (Chrome): an in-flow, non-clipping block container.
+// Floats, inline-blocks, replaced boxes, tables and transformed boxes are monolithic.
+priv fn overflow_fragmentable(b: LayoutBox, style_pool: StylePool) -> bool {
+    let sid = b.style_id.to_u64()
+    if sid >= style_pool.styles.len() {
+        return false
+    }
+    let st = style_pool.styles[sid]
+    (b.kind == BoxKind.Block || b.kind == BoxKind.Anonymous || b.kind == BoxKind.Flex || b.kind == BoxKind.Grid)
+        && st.overflow == Overflow.Visible
+        && st.float == FloatKind.None
+        && st.position != Position.Absolute
+        && st.position != Position.Fixed
+        && !st.has_any_transform()
+        && !b.children.is_empty()
+}
+
+// Where the first line of a box ends (its first in-flow descendant line), or its own end.
+priv fn first_line_bottom(b: LayoutBox, style_pool: StylePool, depth: u32) -> f64 {
+    if b.kind == BoxKind.TextLine || depth >= 16u32 {
+        return b.rect.y + b.rect.h
+    }
+    for i in 0..b.children.len() {
+        let cpos = style_pool.styles[b.children[i].style_id.to_u64()].position
+        if cpos != Position.Absolute && cpos != Position.Fixed {
+            return first_line_bottom(b.children[i], style_pool, depth + 1u32)
+        }
+    }
+    b.rect.y + b.rect.h
+}
+
+// Moves the in-flow content of b that ends below end_y (layout coordinates) into out: lines and
+// boxes that start below it whole, a line that crosses it whole (Chrome moves the line), a box
+// whose first line does not fit before it whole, and the content of a fragmentable child that
+// crosses it.
+priv fn detach_overflow_below(mut b: LayoutBox, end_y: f64, style_pool: StylePool, mut out: Vec<LayoutBox>, depth: u32) -> () {
+    let kids = std.mem.take(mut b.children)
+    let keep: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(kids.len())
+    for c in move kids {
+        let cpos = style_pool.styles[c.style_id.to_u64()].position
+        let in_flow = cpos != Position.Absolute && cpos != Position.Fixed
+        let c_bottom = c.rect.y + std.f64.max(0.0, c.rect.h)
+        if !in_flow || inflow_overflow_bottom(c, style_pool, 0u32) <= end_y + 0.5 {
+            keep.push(move c)
+        } else if c.rect.y >= end_y - 0.05 {
+            out.push(move c)
+        } else if c_bottom <= end_y + 0.5 && depth < 16u32 && overflow_fragmentable(c, style_pool) {
+            // Its box ends on this page; only content overflowing it moves on.
+            let cc = move c
+            detach_overflow_below(mut cc, end_y, style_pool, mut out, depth + 1u32)
+            keep.push(move cc)
+        } else if c.kind == BoxKind.TextLine && c_bottom > end_y + 0.5 {
+            out.push(move c)
+        } else if first_line_bottom(c, style_pool, 0u32) > end_y + 0.5 {
+            // Not even its first line fits before the break: the box moves on whole.
+            out.push(move c)
+        } else if depth < 16u32 && overflow_fragmentable(c, style_pool) {
+            let cc = move c
+            detach_overflow_below(mut cc, end_y, style_pool, mut out, depth + 1u32)
+            keep.push(move cc)
+        } else {
+            keep.push(move c)
+        }
+    }
+    b.children = move keep
+}
+
+priv struct OverflowPiece {
+    slot: Option<LayoutBox>
+    x_offset: f64
+    // Offset of the piece's top below the page end it ran past
+    rel_y: f64
+}
+
+// Puts the held overflow pieces on the page just started: at their offsets from its top (a piece
+// that crossed the break starts the page), and holds what runs past this page's end again.
+priv fn Paginator.place_overflow_pending(mut p: Paginator) -> () {
+    let pend = std.mem.take(mut p.overflow_pending)
+    let min_rel = 0.0
+    for e in pend {
+        min_rel = std.f64.min(min_rel, e.rel_y)
+    }
+    let room = p.remaining_h()
+    let cut = 1.0e18
+    for e in pend {
+        let rel = e.rel_y - min_rel
+        if e.slot is .Some(b) {
+            if rel > 0.05 && rel + b.rect.h > room + 0.5 {
+                cut = std.f64.min(cut, rel)
+            }
+        }
+    }
+    let page_idx = p.cur_page
+    for e in move pend {
+        let rel = e.rel_y - min_rel
+        if std.mem.take(mut e.slot) is .Some(b) {
+            if rel >= cut - 0.05 {
+                p.overflow_pending.push(OverflowPiece { slot: .Some(move b), x_offset: e.x_offset, rel_y: rel - cut })
+            } else {
+                let dx = p.page_origin_x() + e.x_offset
+                let dy = p.page_origin_y() + p.cursor_y + rel - b.rect.y
+                shift_box_tree_pools(mut b, dx, dy, mut p.run_pool, mut p.extras)
+                record_subtree_metadata(mut p, b, page_idx)
+                p.pages[page_idx.to_u64()].boxes.push(move b)
+            }
+        }
+    }
+}
+
+// Starts pages for overflow still held when the flow has ended (Chrome adds pages for it).
+priv fn Paginator.drain_overflow_pending(mut p: Paginator) -> () {
+    let guard = 0u32
+    while !p.overflow_pending.is_empty() && guard < 10000u32 {
+        guard = guard + 1u32
+        p.advance_page()
+    }
 }
 
 priv fn wrap_box_slots(move boxes: Vec<LayoutBox>) -> Vec<Option<LayoutBox>> {
@@ -4449,6 +4609,39 @@ priv fn Paginator.place_multicol_slot(
     }
 }
 
+// The break-before value a column flow item starts with: its own, or a forced column break
+// on its first in-flow descendant, which propagates to it (CSS Fragmentation 3 §4.1).
+priv fn mc_break_before(b: LayoutBox, styles: [ComputedStyle], depth: u32) -> BreakValue {
+    let own = styles[b.style_id.to_u64()].break_before
+    if own == BreakValue.Column || b.kind == BoxKind.TextLine {
+        return own
+    }
+    if depth < 32u32 && b.kind == BoxKind.Block && !b.children.is_empty()
+        && b.children[0].kind != BoxKind.TextLine
+        && mc_break_before(b.children[0], styles, depth + 1u32) == BreakValue.Column
+    {
+        return BreakValue.Column
+    }
+    own
+}
+
+// The break-after value a column flow item ends with: its own, or a forced column break on
+// its last in-flow descendant.
+priv fn mc_break_after(b: LayoutBox, styles: [ComputedStyle], depth: u32) -> BreakValue {
+    let own = styles[b.style_id.to_u64()].break_after
+    if own == BreakValue.Column || b.kind == BoxKind.TextLine {
+        return own
+    }
+    let n = b.children.len()
+    if depth < 32u32 && b.kind == BoxKind.Block && n > 0u64
+        && b.children[n - 1u64].kind != BoxKind.TextLine
+        && mc_break_after(b.children[n - 1u64], styles, depth + 1u32) == BreakValue.Column
+    {
+        return BreakValue.Column
+    }
+    own
+}
+
 priv fn mc_pag_collapse_margins(a: f64, b: f64) -> f64 {
     if a >= 0.0 && b >= 0.0 { std.f64.max(a, b) }
     else if a <= 0.0 && b <= 0.0 { std.f64.min(a, b) }
@@ -4688,13 +4881,23 @@ priv fn mc_pag_greedy_fill(
         let st = style_pool.styles[b.style_id.to_u64()]
         let ih = b.rect.h
         let im = box_margin(b, edges)
-        if has_item && (st.break_before == BreakValue.Column || prev_ba == BreakValue.Column) {
+        let st_ba = mc_break_after(b, style_pool.styles.view_of(), 0u32)
+        let forced = has_item
+            && (mc_break_before(b, style_pool.styles.view_of(), 0u32) == BreakValue.Column || prev_ba == BreakValue.Column)
+        if forced {
             cols += 1u64
             col_h = 0.0
             has_item = false
             prev_mb = 0.0
         }
-        let gap_y = if has_item { mc_pag_collapse_margins(prev_mb, im.top) } else { 0.0 }
+        // The top margin after a forced break is kept (CSS Fragmentation 3 §5.2).
+        let gap_y = if has_item {
+            mc_pag_collapse_margins(prev_mb, im.top)
+        } else if forced {
+            std.f64.max(0.0, im.top)
+        } else {
+            0.0
+        }
         let avoid_extra = if !is_pend {
             mc_pag_avoid_keep_h(items, arr_i, end_i, st.break_after, im.bottom, style_pool, edges, target_h)
         } else {
@@ -4714,7 +4917,7 @@ priv fn mc_pag_greedy_fill(
                     col_h = rem_h
                     has_item = true
                     prev_mb = im.bottom
-                    prev_ba = st.break_after
+                    prev_ba = st_ba
                     continue
                 }
             }
@@ -4735,7 +4938,7 @@ priv fn mc_pag_greedy_fill(
         }
         has_item = true
         prev_mb = im.bottom
-        prev_ba = st.break_after
+        prev_ba = st_ba
     }
     if has_item && prev_mb > 0.0 && col_h + prev_mb > target_h + FIT_SLACK {
         let over = col_h + prev_mb - target_h
@@ -4930,16 +5133,14 @@ priv fn Paginator.place_multicol_container(
                 if pending_tail is .Some(pb) {
                     ih = pb.rect.h
                     im = box_margin(pb, p.edge_pool)
-                    let cst = p.style_pool.styles[pb.style_id.to_u64()]
-                    item_bb = cst.break_before
-                    item_ba = cst.break_after
+                    item_bb = mc_break_before(pb, p.style_pool.styles.view_of(), 0u32)
+                    item_ba = mc_break_after(pb, p.style_pool.styles.view_of(), 0u32)
                     item_splittable = mc_pag_can_split_box(pb, p.style_pool, p.edge_pool)
                 } else if item_slots[idx] is .Some(cb) {
                     ih = cb.rect.h
                     im = box_margin(cb, p.edge_pool)
-                    let cst = p.style_pool.styles[cb.style_id.to_u64()]
-                    item_bb = cst.break_before
-                    item_ba = cst.break_after
+                    item_bb = mc_break_before(cb, p.style_pool.styles.view_of(), 0u32)
+                    item_ba = mc_break_after(cb, p.style_pool.styles.view_of(), 0u32)
                     item_splittable = mc_pag_can_split_box(cb, p.style_pool, p.edge_pool)
                     avoid_extra = mc_pag_avoid_keep_h(
                         item_slots.view_of(), idx, run_end, item_ba, im.bottom, p.style_pool, p.edge_pool, target_h,
@@ -4959,13 +5160,14 @@ priv fn Paginator.place_multicol_container(
                 let forced_col = col_has_item && (item_bb == BreakValue.Column || col_prev_ba == BreakValue.Column)
                 if forced_col {
                     if col_idx + 1u64 < mc_cols {
-                        max_col_h = std.f64.max(max_col_h, col_y - col_top_y)
+                        // Margins adjoining a forced break are kept (CSS Fragmentation 3 §5.2).
+                        max_col_h = std.f64.max(max_col_h, col_y - col_top_y + std.f64.max(0.0, col_prev_mb))
                         col_idx += 1u64
                         col_y = col_top_y
                         col_has_item = false
                         col_prev_mb = 0.0
                         col_prev_ba = BreakValue.Auto
-                        gap_y = 0.0
+                        gap_y = std.f64.max(0.0, im.top)
                     } else {
                         break
                     }
@@ -7118,7 +7320,10 @@ priv fn Paginator.place_table(
         && tfoot_h <= p.page_content_h() * 0.25 + 0.01
         && table_groups_avoid_break(footers.view_of(), p.style_pool)
         && (repeat_thead_h + tfoot_h) <= p.page_content_h() * 0.5 + 0.01
-    let reserve_tfoot_h = if repeat_tfoot { tfoot_h } else { 0.0 }
+    // A repeated footer row ends each page's part of the table; with collapsed borders the
+    // outer half of its bottom border (the table's border-box edge) is below the row: room too.
+    let collapsed_bot = if table_bdr_collapse == BorderCollapse.Collapse { table_e.border.bottom } else { 0.0 }
+    let reserve_tfoot_h = if repeat_tfoot { tfoot_h + collapsed_bot } else { 0.0 }
     let avail_fresh_h = std.f64.max(1.0, p.page_content_h() - repeat_thead_h - reserve_tfoot_h)
 
     // Precompute body row heights for rowspan end-row computation (TBL-15)
@@ -11929,6 +12134,7 @@ priv fn paginate_into_builders_impl(
         }
     }
 
+    p.drain_overflow_pending()
     // Drain any remaining deferred footnotes onto continuation pages
     let fn_guard: u32 = 0u32
     while !p.deferred_footnotes.is_empty() && fn_guard < 1000u32 {
@@ -12383,6 +12589,14 @@ pub struct StreamingPaginatorSession {
     priv footers: Vec<LayoutBox>
     priv bottom_captions: Vec<LayoutBox>
     priv table_x_offset: f64
+    // Streamed rows (and footer groups laid out at the end of the file) are laid out in the
+    // table's own coordinates, while the table and its other parts were moved to the table's
+    // place in the body (body padding and border, table margins, centering): this is that move.
+    priv row_dx: f64 = 0.0
+    // The body's content box (x from its margin edge, width): the content after the table is
+    // laid out in it and placed at its left edge.
+    priv body_cx: f64 = 0.0
+    priv body_cw: f64 = 0.0
     priv spacing_v: f64
     priv thead_h: f64
     priv tfoot_h: f64
@@ -12485,7 +12699,10 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     }
     let root_can_collapse_top = root_e.padding.top == 0.0 && root_e.border.top == 0.0
     record_box_own_metadata(mut p, root_box, 0u32, p.page_origin_y() + root_mt)
-    let prev_end_y = box_content_rect(root_box, p.edge_pool, p.extras.view_of()).y
+    let root_content = box_content_rect(root_box, p.edge_pool, p.extras.view_of())
+    let prev_end_y = root_content.y
+    let body_cx = root_content.x - root_box.rect.x
+    let body_cw = root_content.w
     let top_children = std.mem.take(mut root_box.children)
     let child_count = top_children.len()
     let keep_cap = p.page_content_h() * 0.45
@@ -12554,6 +12771,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     let footers: Vec<LayoutBox> = []
     let bottom_captions: Vec<LayoutBox> = []
     let sec_idx: u64 = 0u64
+    let sec_x = 0.0
     let found_sec = false
     let tbody_brk_before = BreakValue.Auto
     let tbody_brk_after = BreakValue.Auto
@@ -12564,6 +12782,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
             footers.push(move ch)
         } else if ch.kind == BoxKind.TableBodyGroup && ch.flags == BOX_FLAG_LAZY_TABLE {
             sec_idx = ch.run_start.to_u64()
+            sec_x = ch.rect.x
             tbody_brk_before = p.style_pool.styles[ch.style_id.to_u64()].break_before
             tbody_brk_after = p.style_pool.styles[ch.style_id.to_u64()].break_after
             found_sec = true
@@ -12578,6 +12797,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     if !found_sec {
         return .None
     }
+    let row_dx = if p.lazy_ctx is .Some(lazy) { sec_x - lazy_table_row_x(lazy, sec_idx) } else { 0.0 }
     if is_forced_break(tbody_brk_before) {
         p.ensure_page_for_side(tbody_brk_before)
     }
@@ -12608,7 +12828,10 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         && tfoot_h <= p.page_content_h() * 0.25 + 0.01
         && table_groups_avoid_break(footers.view_of(), p.style_pool)
         && (repeat_thead_h + tfoot_h) <= p.page_content_h() * 0.5 + 0.01
-    let reserve_tfoot_h = if repeat_tfoot { tfoot_h } else { 0.0 }
+    // A repeated footer row ends each page's part of the table; with collapsed borders the
+    // outer half of its bottom border (the table's border-box edge) is below the row: room too.
+    let collapsed_bot = if table_bdr_collapse == BorderCollapse.Collapse { table_e.border.bottom } else { 0.0 }
+    let reserve_tfoot_h = if repeat_tfoot { tfoot_h + collapsed_bot } else { 0.0 }
     let table_run_mark = p.run_pool.mark()
     let table_extras_mark = p.extras.len()
 
@@ -12651,6 +12874,9 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         footers: move footers
         bottom_captions: move bottom_captions
         table_x_offset: root_x
+        row_dx
+        body_cx
+        body_cw
         spacing_v
         thead_h: repeat_thead_h
         tfoot_h
@@ -12789,7 +13015,7 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_opt_first(
             )
 
             let page_idx = sess.p.cur_page
-            let dx = sess.p.page_origin_x() + sess.table_x_offset
+            let dx = sess.p.page_origin_x() + sess.table_x_offset + sess.row_dx
             let target_y = sess.p.page_origin_y() + sess.p.cursor_y
             let dy = target_y - row.rect.y
             let plain_leaf_row = row.extra_id == BOX_EXTRA_NONE && row.run_len == 0u16
@@ -12937,7 +13163,7 @@ pub fn StreamingPaginatorSession.layout_eof_tail(
             sess.sec_idx,
             tbody_id,
             min_node_id,
-            content_w,
+            if sess.body_cw > 0.0 { sess.body_cw } else { content_w },
             content_h,
             mut sess.p.style_pool,
             mut sess.p.edge_pool,
@@ -12990,6 +13216,9 @@ pub fn StreamingPaginatorSession.close_table_and_body(
     mut images: Vec<DecodedImage>,
 ) -> () {
     for ef in move extra_footers {
+        if sess.row_dx != 0.0 {
+            shift_box_tree_pools(mut ef, sess.row_dx, 0.0, mut sess.p.run_pool, mut sess.p.extras)
+        }
         sess.tfoot_h = sess.tfoot_h + ef.rect.h
         sess.footers.push(move ef)
     }
@@ -13016,11 +13245,34 @@ pub fn StreamingPaginatorSession.close_table_and_body(
     }
     sess.p.lazy_ctx = .None
 
+    // The body's blocks after the table were laid out one by one: put the collapsed vertical
+    // margin between neighbours back (CSS 2.1 §8.3.1), starting from the table's bottom margin.
+    // A margin that does not fit at the bottom of a page is truncated at the break.
+    let prev_mb = box_margin(sess.table, sess.p.edge_pool).bottom
     for tb in move trailing_body {
-        sess.p.place_box(move tb, sess.root_x, sess.fixed_boxes.view_of(), mut fonts, images.view_of())
+        let m = box_margin(tb, sess.p.edge_pool)
+        let gap = if prev_mb >= 0.0 && m.top >= 0.0 {
+            std.f64.max(prev_mb, m.top)
+        } else if prev_mb <= 0.0 && m.top <= 0.0 {
+            std.f64.min(prev_mb, m.top)
+        } else {
+            prev_mb + m.top
+        }
+        if !sess.p.page_is_empty {
+            if gap > 0.0 && gap <= sess.p.remaining_h() {
+                sess.p.cursor_y = sess.p.cursor_y + gap
+            } else if gap > 0.0 {
+                sess.p.advance_page()
+            } else if gap < 0.0 {
+                sess.p.cursor_y = std.f64.max(0.0, sess.p.cursor_y + gap)
+            }
+        }
+        prev_mb = m.bottom
+        sess.p.place_box(move tb, sess.root_x + sess.body_cx, sess.fixed_boxes.view_of(), mut fonts, images.view_of())
         flush_ready_pages(mut sess.p, sess.fixed_boxes.view_of(), mut fonts, images.view_of(), sess.p.cur_page.to_u64())
     }
 
+    sess.p.drain_overflow_pending()
     let last_idx = sess.p.pages.len() - 1u64
     let last_was_flushed = last_idx < sess.p.stream_flushed_up_to
     if sess.p.pages.len() > 1u64 && !last_was_flushed && sess.p.pages[last_idx].boxes.is_empty() && !sess.p.pages[last_idx].is_blank {
@@ -13123,7 +13375,8 @@ pub fn StreamingPaginatorSession.finish_trailer(
     move std_cfg: PdfStandardConfig,
     meta: DocumentMeta,
     fonts: [PdfFontResource],
-    images: [DecodedImage],
+    mut images: Vec<DecodedImage>,
+    named: [NamedImageEntry],
 ) -> () {
     if std.mem.take(mut sess.p.sw) is .Some(sw) {
         sw.set_tags(move tags)
@@ -13144,7 +13397,7 @@ pub fn StreamingPaginatorSession.finish_trailer(
         }
         sess.p.deferred_annots = []
         sess.p.raw_links = []
-        sw.write_trailer_and_eof(meta, fonts, images, sess.p.outlines.view_of())
+        sw.write_trailer_and_eof_with_named(meta, fonts, mut images, sess.p.outlines.view_of(), named)
         sess.p.sw = .Some(move sw)
     }
 }

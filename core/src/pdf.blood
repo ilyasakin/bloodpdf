@@ -605,22 +605,6 @@ priv fn color_space_name(cs: ImageColorSpace) -> str {
     }
 }
 
-priv fn pdf_add_image_stream_object(
-    mut w: PdfWriter,
-    dict_inner: [u8],
-    data: [u8],
-    mode: u8,
-) -> u32 {
-    if mode == 2u8 {
-        return pdf_add_object(mut w, make_precompressed_stream_object(dict_inner, data, true))
-    }
-    if mode == 1u8 {
-        let z = zlib_compress_fast_with_scratch(data, mut w.deflate)
-        return pdf_add_object(mut w, make_precompressed_stream_object(dict_inner, z.view_of(), true))
-    }
-    pdf_add_object(mut w, make_precompressed_stream_object(dict_inner, data, false))
-}
-
 priv fn push_image_color_space(mut b: std.bytes.Bytes, cs: ImageColorSpace, cmyk_icc_id: u32) -> () {
     if cs == ImageColorSpace.DeviceCMYK && cmyk_icc_id != 0u32 {
         b.push_str("[/ICCBased ")
@@ -628,88 +612,6 @@ priv fn push_image_color_space(mut b: std.bytes.Bytes, cs: ImageColorSpace, cmyk
         b.push_str(" 0 R]")
     } else {
         b.push_str(color_space_name(cs))
-    }
-}
-
-priv fn emit_image_xobject(mut w: PdfWriter, img: DecodedImage, compress: bool, cmyk_icc_id: u32) -> u32 {
-    let bpc: u64 = if img.bits_per_component > 0 { img.bits_per_component.to_u64() } else { 8 }
-
-    match img.format {
-        ImageFormat.Jpeg => {
-            let b = std.bytes.Bytes.with_capacity(img.data.len() + 240)
-            b.push_str("<< /Type /XObject /Subtype /Image /Width ")
-            b.push_u64(img.width.to_u64())
-            b.push_str(" /Height ")
-            b.push_u64(img.height.to_u64())
-            b.push_str(" /ColorSpace ")
-            push_image_color_space(mut b, img.color_space, cmyk_icc_id)
-            b.push_str(" /BitsPerComponent ")
-            b.push_u64(bpc)
-            if img.invert_cmyk && img.color_space == ImageColorSpace.DeviceCMYK {
-                b.push_str(" /Decode [1 0 1 0 1 0 1 0]")
-            }
-            b.push_str(" /Filter /DCTDecode /Length ")
-            b.push_u64(img.data.len())
-            b.push_str(" >>\nstream\n")
-            b.push_bytes(img.data.view_of())
-            b.push_str("\nendstream")
-            pdf_add_object(mut w, std.bytes.Bytes.into_vec(move b))
-        }
-        ImageFormat.Png | ImageFormat.Svg => {
-            let smask_id: Option<u32> = if !img.alpha.is_empty() {
-                let sb = std.bytes.Bytes.new()
-                sb.push_str("/Type /XObject /Subtype /Image /Width ")
-                sb.push_u64(img.width.to_u64())
-                sb.push_str(" /Height ")
-                sb.push_u64(img.height.to_u64())
-                sb.push_str(" /ColorSpace /DeviceGray /BitsPerComponent 8")
-                let smode: u8 = if img.alpha_is_flate { 2u8 } else if compress { 1u8 } else { 0u8 }
-                .Some(pdf_add_image_stream_object(mut w, sb.view_of(), img.alpha.view_of(), smode))
-            } else {
-                .None
-            }
-
-            let db = std.bytes.Bytes.new()
-            db.push_str("/Type /XObject /Subtype /Image /Width ")
-            db.push_u64(img.width.to_u64())
-            db.push_str(" /Height ")
-            db.push_u64(img.height.to_u64())
-            db.push_str(" /ColorSpace ")
-            if !img.palette.is_empty() && img.palette.len() >= 3u64 {
-                let hival = (img.palette.len() / 3u64) - 1u64
-                db.push_str("[/Indexed /DeviceRGB ")
-                db.push_u64(hival)
-                db.push_str(" <")
-                for pi in 0..img.palette.len() {
-                    push_hex_u8(mut db, img.palette[pi])
-                }
-                db.push_str(">]")
-            } else {
-                push_image_color_space(mut db, img.color_space, cmyk_icc_id)
-            }
-            db.push_str(" /BitsPerComponent ")
-            db.push_u64(bpc)
-            if img.png_predictor == 15u8 && img.data_is_flate {
-                let pcols: u64 = if img.png_colors > 0u8 { img.png_colors.to_u64() } else { 3u64 }
-                db.push_str(" /DecodeParms << /Predictor 15 /Colors ")
-                db.push_u64(pcols)
-                db.push_str(" /BitsPerComponent ")
-                db.push_u64(bpc)
-                db.push_str(" /Columns ")
-                db.push_u64(img.width.to_u64())
-                db.push_str(" >>")
-            }
-            if img.invert_cmyk && img.color_space == ImageColorSpace.DeviceCMYK {
-                db.push_str(" /Decode [1 0 1 0 1 0 1 0]")
-            }
-            if smask_id is .Some(sid) {
-                db.push_str(" /SMask ")
-                db.push_u64(sid.to_u64())
-                db.push_str(" 0 R")
-            }
-            let dmode: u8 = if img.data_is_flate { 2u8 } else if compress { 1u8 } else { 0u8 }
-            pdf_add_image_stream_object(mut w, db.view_of(), img.data.view_of(), dmode)
-        }
     }
 }
 
@@ -5040,10 +4942,171 @@ pub fn StreamingPdfWriter.write_page_annots_array(
     sw.out.push_str("]\nendobj\n")
 }
 
+// A registered image's stub in `images` (DecodedImage.named_ref) is written from its entry in
+// `named`, the registered images it was looked up in: straight from there, never copied.
+
+// Writes one stream object straight into the output: `<id> 0 obj\n<< dict [/Filter /FlateDecode]
+// /Length n >>\nstream\n` + data + `\nendstream\nendobj\n`, the same bytes as
+// `pdf_add_object(make_precompressed_stream_object(..))` and a flush, without building the object
+// body first (a second copy of a large image).
+priv fn sw_write_stream_direct(
+    mut sw: StreamingPdfWriter,
+    id: u32,
+    dict_inner: [u8],
+    data: [u8],
+    is_flate: bool,
+) -> () {
+    let id_u = id.to_u64()
+    ensure_offset_slot(mut sw.offsets, id_u)
+    sw.offsets[id_u] = sw.flushed_bytes + sw.out.len()
+    sw.out.push_u64(id_u)
+    sw.out.push_str(" 0 obj\n<< ")
+    if !dict_inner.is_empty() {
+        sw.out.push_bytes(dict_inner)
+        sw.out.push_byte(32u8)
+    }
+    if is_flate {
+        sw.out.push_str("/Filter /FlateDecode /Length ")
+    } else {
+        sw.out.push_str("/Length ")
+    }
+    sw.out.push_u64(data.len())
+    sw.out.push_str(" >>\nstream\n")
+    sw.out.push_bytes(data)
+    sw.out.push_str("\nendstream\nendobj\n")
+}
+
+// One image stream (`mode`: 2 = already Flate, 1 = compress now, 0 = raw), written straight into
+// the output.
+priv fn sw_write_image_stream(mut sw: StreamingPdfWriter, id: u32, dict_inner: [u8], data: [u8], mode: u8) -> () {
+    if mode == 1u8 {
+        let z = zlib_compress_fast_with_scratch(data, mut sw.w.deflate)
+        sw_write_stream_direct(mut sw, id, dict_inner, z.view_of(), true)
+    } else {
+        sw_write_stream_direct(mut sw, id, dict_inner, data, mode == 2u8)
+    }
+}
+
+// An image XObject and its /SMask, written straight into the output. Same object numbers and
+// bytes as building each object body and flushing it (the SMask is numbered first).
+priv fn sw_emit_image_xobject(mut sw: StreamingPdfWriter, img: DecodedImage, cmyk_icc_id: u32) -> u32 {
+    sw_flush_objs(mut sw)
+    let bpc: u64 = if img.bits_per_component > 0 { img.bits_per_component.to_u64() } else { 8 }
+
+    match img.format {
+        ImageFormat.Jpeg => {
+            let b = std.bytes.Bytes.with_capacity(240u64)
+            b.push_str("/Type /XObject /Subtype /Image /Width ")
+            b.push_u64(img.width.to_u64())
+            b.push_str(" /Height ")
+            b.push_u64(img.height.to_u64())
+            b.push_str(" /ColorSpace ")
+            push_image_color_space(mut b, img.color_space, cmyk_icc_id)
+            b.push_str(" /BitsPerComponent ")
+            b.push_u64(bpc)
+            if img.invert_cmyk && img.color_space == ImageColorSpace.DeviceCMYK {
+                b.push_str(" /Decode [1 0 1 0 1 0 1 0]")
+            }
+            b.push_str(" /Filter /DCTDecode")
+            let id = pdf_alloc_id(mut sw.w)
+            sw_write_stream_direct(mut sw, id, b.view_of(), img.data.view_of(), false)
+            id
+        }
+        ImageFormat.Png | ImageFormat.Svg => {
+            let smask_id: Option<u32> = if !img.alpha.is_empty() {
+                let sb = std.bytes.Bytes.new()
+                sb.push_str("/Type /XObject /Subtype /Image /Width ")
+                sb.push_u64(img.width.to_u64())
+                sb.push_str(" /Height ")
+                sb.push_u64(img.height.to_u64())
+                sb.push_str(" /ColorSpace /DeviceGray /BitsPerComponent 8")
+                let smode: u8 = if img.alpha_is_flate { 2u8 } else if sw.compress { 1u8 } else { 0u8 }
+                let sid = pdf_alloc_id(mut sw.w)
+                sw_write_image_stream(mut sw, sid, sb.view_of(), img.alpha.view_of(), smode)
+                .Some(sid)
+            } else {
+                .None
+            }
+
+            let db = std.bytes.Bytes.new()
+            db.push_str("/Type /XObject /Subtype /Image /Width ")
+            db.push_u64(img.width.to_u64())
+            db.push_str(" /Height ")
+            db.push_u64(img.height.to_u64())
+            db.push_str(" /ColorSpace ")
+            if !img.palette.is_empty() && img.palette.len() >= 3u64 {
+                let hival = (img.palette.len() / 3u64) - 1u64
+                db.push_str("[/Indexed /DeviceRGB ")
+                db.push_u64(hival)
+                db.push_str(" <")
+                for pi in 0..img.palette.len() {
+                    push_hex_u8(mut db, img.palette[pi])
+                }
+                db.push_str(">]")
+            } else {
+                push_image_color_space(mut db, img.color_space, cmyk_icc_id)
+            }
+            db.push_str(" /BitsPerComponent ")
+            db.push_u64(bpc)
+            if img.png_predictor == 15u8 && img.data_is_flate {
+                let pcols: u64 = if img.png_colors > 0u8 { img.png_colors.to_u64() } else { 3u64 }
+                db.push_str(" /DecodeParms << /Predictor 15 /Colors ")
+                db.push_u64(pcols)
+                db.push_str(" /BitsPerComponent ")
+                db.push_u64(bpc)
+                db.push_str(" /Columns ")
+                db.push_u64(img.width.to_u64())
+                db.push_str(" >>")
+            }
+            if img.invert_cmyk && img.color_space == ImageColorSpace.DeviceCMYK {
+                db.push_str(" /Decode [1 0 1 0 1 0 1 0]")
+            }
+            if smask_id is .Some(sid) {
+                db.push_str(" /SMask ")
+                db.push_u64(sid.to_u64())
+                db.push_str(" 0 R")
+            }
+            let dmode: u8 = if img.data_is_flate { 2u8 } else if sw.compress { 1u8 } else { 0u8 }
+            let id = pdf_alloc_id(mut sw.w)
+            sw_write_image_stream(mut sw, id, db.view_of(), img.data.view_of(), dmode)
+            id
+        }
+    }
+}
+
+// Grows the output once to hold `add` more bytes, at that exact size. `Bytes` grows to the next
+// power of two, so appending a 9 MiB image to the output would take a 16 MiB buffer, the 8 MiB
+// one it replaced staying allocated in Wasm memory.
+priv fn sw_reserve_exact(mut sw: StreamingPdfWriter, add: u64) -> () {
+    if add < 262144u64 {
+        return
+    }
+    let grown = std.bytes.Bytes.with_capacity(sw.out.len() + add)
+    grown.push_bytes(sw.out.view_of())
+    sw.out = move grown
+}
+
+// Room the images take in the output: Flate and JPEG data is written as it is; raw pixels
+// compressed at write time take at most their size plus 5 bytes per 64 000-byte stored block.
+priv fn sw_images_out_bytes(images: [DecodedImage], named: [NamedImageEntry]) -> u64 {
+    let n: u64 = 0
+    for img in images {
+        let c = if registered_image_slot(named, img) is .Some(k) {
+            let src = named[k].image
+            src.data.len() + src.alpha.len() + src.palette.len() * 2u64
+        } else {
+            img.data.len() + img.alpha.len() + img.palette.len() * 2u64
+        }
+        n += c + c / 8192u64 + 1024u64
+    }
+    n
+}
+
 priv fn sw_emit_fonts_and_images(
     mut sw: StreamingPdfWriter,
     fonts: [PdfFontResource],
-    images: [DecodedImage],
+    mut images: Vec<DecodedImage>,
+    named: [NamedImageEntry],
 ) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
     let font_res_ids: Vec<u32> = Vec.with_capacity<u32>(fonts.len())
     let font_obj_ids: Vec<u32> = Vec.with_capacity<u32>(fonts.len())
@@ -5074,11 +5137,23 @@ priv fn sw_emit_fonts_and_images(
 
     let img_res_ids: Vec<u32> = Vec.with_capacity<u32>(images.len())
     let img_obj_ids: Vec<u32> = Vec.with_capacity<u32>(images.len())
-    for i in 0..images.len() {
-        let obj_id = emit_image_xobject(mut sw.w, images[i], sw.compress, cmyk_icc_id)
-        img_res_ids.push(images[i].id)
-        img_obj_ids.push(obj_id)
+    if !images.is_empty() {
         sw_flush_objs(mut sw)
+        // Plus room for what usually follows the images (object dictionaries, xref, trailer).
+        let after = 65536u64 + 48u64 * sw.w.next_id.to_u64()
+        sw_reserve_exact(mut sw, sw_images_out_bytes(images.view_of(), named) + after)
+    }
+    // Each image is written straight into the output and its data freed right after.
+    for img in mut images {
+        let obj_id = if registered_image_slot(named, img) is .Some(k) {
+            sw_emit_image_xobject(mut sw, named[k].image, cmyk_icc_id)
+        } else {
+            sw_emit_image_xobject(mut sw, img, cmyk_icc_id)
+        }
+        img_res_ids.push(img.id)
+        img_obj_ids.push(obj_id)
+        img.data = []
+        img.alpha = []
     }
     let xb = std.bytes.Bytes.with_capacity(img_res_ids.len() * 16u64 + 16u64)
     xb.push_str("<<")
@@ -5110,11 +5185,24 @@ pub fn StreamingPdfWriter.write_trailer_and_eof(
     mut sw: StreamingPdfWriter,
     meta: DocumentMeta,
     fonts: [PdfFontResource],
-    images: [DecodedImage],
+    mut images: Vec<DecodedImage>,
     outlines: [OutlineEntry],
 ) -> () {
+    let no_named: Vec<NamedImageEntry> = []
+    sw.write_trailer_and_eof_with_named(meta, fonts, mut images, outlines, no_named.view_of())
+}
+
+// Same, with the registered images (`ImageCache.named`) that `images` may hold stubs of.
+pub fn StreamingPdfWriter.write_trailer_and_eof_with_named(
+    mut sw: StreamingPdfWriter,
+    meta: DocumentMeta,
+    fonts: [PdfFontResource],
+    mut images: Vec<DecodedImage>,
+    outlines: [OutlineEntry],
+    named: [NamedImageEntry],
+) -> () {
     if !sw.resources_emitted {
-        let _ = sw_emit_fonts_and_images(mut sw, fonts, images)
+        let _ = sw_emit_fonts_and_images(mut sw, fonts, mut images, named)
     }
 
     let eff_meta = meta.clone()
@@ -5236,6 +5324,7 @@ pub fn write_pdf_compressed(
     move outlines: Vec<OutlineEntry>,
     compress: bool,
 ) -> Vec<u8> fails { PdfError } {
+    let no_named: Vec<NamedImageEntry> = []
     write_pdf_with_tags(
         TagTree { nodes: [], lang: "" },
         PdfStandardConfig.default(),
@@ -5245,6 +5334,7 @@ pub fn write_pdf_compressed(
         move images,
         move outlines,
         compress,
+        no_named.view_of(),
     )?
 }
 
@@ -5257,6 +5347,7 @@ priv fn write_pdf_with_tags(
     move images: Vec<DecodedImage>,
     move outlines: Vec<OutlineEntry>,
     compress: bool,
+    named: [NamedImageEntry],
 ) -> Vec<u8> fails { PdfError } {
     if pages.is_empty() {
         fail PdfError { message: "Cannot write PDF with zero pages" }
@@ -5269,7 +5360,8 @@ priv fn write_pdf_with_tags(
     let (font_res_ids, font_obj_ids, img_res_ids, img_obj_ids) = sw_emit_fonts_and_images(
         mut sw,
         fonts.view_of(),
-        images.view_of(),
+        mut images,
+        named,
     )
     images = []
 
@@ -5368,6 +5460,6 @@ priv fn write_pdf_with_tags(
 
     let empty_f: Vec<PdfFontResource> = []
     let empty_i: Vec<DecodedImage> = []
-    sw.write_trailer_and_eof(meta, empty_f.view_of(), empty_i.view_of(), outlines.view_of())
+    sw.write_trailer_and_eof(meta, empty_f.view_of(), mut empty_i, outlines.view_of())
     sw.into_bytes()
 }

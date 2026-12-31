@@ -1030,6 +1030,27 @@ test "engine print shrink-to-fit counts one line of nowrap text that overflows i
     }
 }
 
+test "content after a long streamed table uses the shrunk page width" {
+    // The 500pt block shrinks the 400pt page to 80.1%: the document is laid
+    // out 499.5pt wide. The block after the 200-row table must be as wide.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<style>@page { size: 400pt 300pt; margin: 0 } body { margin: 0; font: 10pt monospace }</style>")
+    sb.push_str("<body><div style=\"width: 500pt; height: 6pt; background: #00f\"></div><table>")
+    for i in 0..200u64 {
+        sb.push_str("<tr><td>R")
+        sb.push_u64(i)
+        sb.push_str("</td></tr>")
+    }
+    sb.push_str("</table><div style=\"height: 6pt; background: #123456\"></div></body>")
+    let html = sb.to_str()?
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "0.801 0 0 0.801 0")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), " 499.5 6 re")
+    assert !engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), " 400.5 6 re")
+}
+
 test "engine overflow-wrap break-word wraps 200-char unbroken URL onto multiple lines inside 320px box" {
     let html = """
     <!doctype html>
@@ -1186,6 +1207,73 @@ test "engine render_html_to_pdf_with_registries resolves registered images and c
     assert engine_test_bytes_equal(r1.pdf_bytes.view_of(), r2.pdf_bytes.view_of())
     assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/Subtype /Image")
     assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/Width 2 /Height 1")
+}
+
+// A 2x2 RGBA PNG (colour and /SMask streams)
+priv fn engine_test_rgba_png() -> Vec<u8> {
+    let empty: Vec<u8> = []
+    let raw: Vec<u8> = [0, 200, 16, 46, 255, 15, 23, 42, 128, 0, 15, 23, 42, 64, 200, 16, 46, 255]
+    img_test_make_png(2, 2, 8, 6, empty.view_of(), empty.view_of(), raw.view_of())
+}
+
+// `pic` as an <img> twice and as a background
+priv fn engine_test_registered_page(pic: str) -> str {
+    "<html><body><img src=\"$pic\" width=\"20\" height=\"20\"><div style=\"width:30px;height:30px;background-image:url($pic)\"></div><img src=\"$pic\" width=\"10\" height=\"10\"></body></html>"
+}
+
+test "engine registered png is written from the registry each render, same pdf as a data uri" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    assert imgs.register_named("pic", engine_test_rgba_png()) == 1
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let r1 = render_html_to_pdf_with_registries(engine_test_registered_page("bloodpdf://pic"), opts.clone(), mut fonts, mut imgs)
+    let r2 = render_html_to_pdf_with_registries(engine_test_registered_page("bloodpdf://pic"), opts.clone(), mut fonts, mut imgs)
+    assert r1.warnings.is_empty()
+    assert engine_test_bytes_equal(r1.pdf_bytes.view_of(), r2.pdf_bytes.view_of())
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/SMask ")
+    // The writer wrote the registered streams whole and left them in place for the next render
+    let dn = imgs.named[0].image.data.len()
+    let an = imgs.named[0].image.alpha.len()
+    assert dn > 0u64 && an > 0u64
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/FlateDecode /Length $dn >>")
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/FlateDecode /Length $an >>")
+    // Same PDF as the picture given as a data: URI
+    let png = engine_test_rgba_png()
+    let b64 = img_test_encode_base64(png.view_of())
+    let fonts2 = FontRegistry.new()
+    let imgs2 = ImageCache.new()
+    let via_data = render_html_to_pdf_with_registries(engine_test_registered_page("data:image/png;base64,$b64"), opts, mut fonts2, mut imgs2)
+    assert engine_test_bytes_equal(r1.pdf_bytes.view_of(), via_data.pdf_bytes.view_of())
+}
+
+// A registered image before and after a table long enough to stream (written with the trailer).
+priv fn engine_test_streamed_table_html(pic: str) -> str {
+    let parts: Vec<str> = ["<html><body><img src=\"$pic\" width=\"20\" height=\"20\"><table>"]
+    for i in 0u64..300u64 {
+        parts.push("<tr><td>row $i</td></tr>")
+    }
+    parts.push("</table><div style=\"width:30px;height:30px;background-image:url($pic)\"></div></body></html>")
+    std.text.join(parts, "")
+}
+
+test "engine registered png beside a streamed table is written from the registry, same pdf as a data uri" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    assert imgs.register_named("pic", engine_test_rgba_png()) == 1
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let reg = render_html_to_pdf_with_registries(engine_test_streamed_table_html("bloodpdf://pic"), opts.clone(), mut fonts, mut imgs)
+    assert reg.warnings.is_empty()
+    assert reg.page_count > 1u32
+    let dn = imgs.named[0].image.data.len()
+    assert engine_test_bytes_contains_ascii(reg.pdf_bytes.view_of(), "/FlateDecode /Length $dn >>")
+    let png = engine_test_rgba_png()
+    let b64 = img_test_encode_base64(png.view_of())
+    let fonts2 = FontRegistry.new()
+    let imgs2 = ImageCache.new()
+    let via_data = render_html_to_pdf_with_registries(engine_test_streamed_table_html("data:image/png;base64,$b64"), opts, mut fonts2, mut imgs2)
+    assert engine_test_bytes_equal(reg.pdf_bytes.view_of(), via_data.pdf_bytes.view_of())
 }
 
 test "engine gh5 missing glyph warnings deduplicated across wasm non-streaming and cli streaming paths" {
@@ -2368,4 +2456,235 @@ test "a table without rows does not clip its caption away" {
     let bordered = "<table style='border:1px solid; padding:5px'><caption>Caption</caption></table>"
     let clipped = "<table style='border:1px solid; padding:5px; overflow:hidden'><caption>Caption</caption></table>"
     assert render_html_to_pdf(clipped, opts).pdf_bytes == render_html_to_pdf(bordered, opts).pdf_bytes
+}
+
+test "engine margin boxes inherit the root element's font and color" {
+    // The page context inherits from <html> (CSS Paged Media 3), so a margin box that sets no
+    // font or color uses the root's, as in Chrome, not a fixed serif in black.
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    let ok = try {
+        let _ = fonts.register_ttf_owned(FontInput { family: "RootFace", weight: 400, style: FontStyle.Normal,
+            data: font_test_build_custom_ttf("RootFace", "RootFace-Regular", 1000, false, 400, false, false, 8) })?
+        true
+    } catch { PdfError { .. } => false }
+    assert ok
+    let html = "<html style=\"font-family: RootFace; color: #ff0000; font-size: 15px\"><head><style>@page { margin: 20mm; @bottom-center { content: \"AV\"; } }</style></head><body style=\"font-family: Helvetica; color: #000000\"><p>AV</p></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf_with_registries(html, opts, mut fonts, mut imgs)
+    assert res.page_count == 1u32
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "RootFace-Regular")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "1 0 0 rg")
+}
+
+// The x of the line start of every `(text) Tj` in an uncompressed PDF, following BT, Tm and Td.
+priv fn engine_test_text_xs(pdf: [u8], text: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let nums: Vec<f64> = []
+    let lx: f64 = 0.0
+    let i: u64 = 0u64
+    let n = pdf.len()
+    let last_str_match = false
+    while i < n {
+        let c = pdf[i]
+        if c == ' ' || c == '\n' || c == '\r' {
+            i += 1u64
+            continue
+        }
+        if c == '(' {
+            let j = i + 1u64
+            while j < n && pdf[j] != ')' {
+                j += 1u64
+            }
+            last_str_match = j - i - 1u64 == text.len() && std.text.from_utf8_lossy(pdf[(i + 1u64)..j]) == text
+            i = j + 1u64
+            continue
+        }
+        let j = i
+        while j < n && pdf[j] != ' ' && pdf[j] != '\n' && pdf[j] != '\r' && pdf[j] != '(' {
+            j += 1u64
+        }
+        let tok = std.text.from_utf8_lossy(pdf[i..j])
+        if tok == "BT" {
+            lx = 0.0
+            nums.truncate(0u64)
+        } else if tok == "Tm" && nums.len() >= 6u64 {
+            lx = nums[nums.len() - 2u64]
+        } else if tok == "Td" && nums.len() >= 2u64 {
+            lx = lx + nums[nums.len() - 2u64]
+        } else if tok == "Tj" && last_str_match {
+            out.push(lx)
+        }
+        let v: Option<f64> = try { .Some(std.num.parse_f64(tok)?) } catch { std.Malformed { .. } => .None }
+        if v is .Some(f) {
+            nums.push(f)
+        } else {
+            nums.truncate(0u64)
+        }
+        last_str_match = last_str_match && tok != "Tj" && tok.is_empty()
+        i = j
+    }
+    out
+}
+
+test "a streamed table's rows sit under its header in the body's content box" {
+    // A <tbody> of 128+ rows streams. Its rows are laid out in the table's own coordinates and
+    // were placed at the body's margin edge, while the header was moved to the table's place:
+    // with body padding, table margins or a centred table the rows sat left of their header.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let css_list = [
+        "body{padding:20px}",
+        "table{width:60%;margin:0 auto}",
+        "table{width:auto;margin:10px 40px}",
+        "body{max-width:400px;margin:0 auto;padding:0 10px;box-sizing:border-box}",
+    ]
+    for css in css_list {
+        let s = "<html><head><style>th{text-align:left}td,th{padding:0}$css</style></head><body><table><thead><tr><th>HEADA</th><th>V</th></tr></thead><tbody>"
+        for i in 1..301u64 {
+            s.push("<tr><td>ROW${i}A</td><td>V</td></tr>")
+        }
+        s.push("</tbody></table></body></html>")
+        let res = render_html_to_pdf(s, opts)
+        assert res.page_count >= 3u32
+        let pdf = res.pdf_bytes.view_of()
+        let head = engine_test_text_xs(pdf, "HEADA")
+        assert head.len() == res.page_count.to_u64()
+        for name in ["ROW1A", "ROW200A", "ROW300A"] {
+            let xs = engine_test_text_xs(pdf, name)
+            assert xs.len() == 1u64
+            assert std.f64.abs(xs[0] - head[0]) < 0.01
+        }
+    }
+}
+
+// A streamed long table is styled 128 rows at a time: the last row of each batch used to match
+// tr:last-child (Tailwind's `last:border-0` dropped a row border every 128 rows). Only the
+// table's real last row is red here.
+test "engine streamed table rows match tr:last-child only at the table's end" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<html><head><style>tr:last-child td{color:#ff0000}tr:first-of-type td{color:#00ff00}</style></head><body><table><tbody>")
+    for i in 1..301u64 {
+        sb.push_str("<tr><td>R")
+        sb.push_u64(i)
+        sb.push_str("</td></tr>\n")
+    }
+    sb.push_str("</tbody></table></body></html>")
+    let html = sb.to_str()?
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count >= 3u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "1 0 0 rg") == 1u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "0 1 0 rg") == 1u32
+}
+
+// The line start (x, y) of every `(text) Tj` in an uncompressed PDF, following BT, Tm and Td.
+priv fn engine_test_text_pos(pdf: [u8], text: str) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let nums: Vec<f64> = []
+    let lx: f64 = 0.0
+    let ly: f64 = 0.0
+    let i: u64 = 0u64
+    let n = pdf.len()
+    let last_str_match = false
+    while i < n {
+        let c = pdf[i]
+        if c == ' ' || c == '\n' || c == '\r' {
+            i += 1u64
+            continue
+        }
+        if c == '(' {
+            let j = i + 1u64
+            while j < n && pdf[j] != ')' {
+                j += 1u64
+            }
+            last_str_match = j - i - 1u64 == text.len() && std.text.from_utf8_lossy(pdf[(i + 1u64)..j]) == text
+            i = j + 1u64
+            continue
+        }
+        let j = i
+        while j < n && pdf[j] != ' ' && pdf[j] != '\n' && pdf[j] != '\r' && pdf[j] != '(' {
+            j += 1u64
+        }
+        let tok = std.text.from_utf8_lossy(pdf[i..j])
+        if tok == "BT" {
+            lx = 0.0
+            ly = 0.0
+            nums.truncate(0u64)
+        } else if tok == "Tm" && nums.len() >= 6u64 {
+            lx = nums[nums.len() - 2u64]
+            ly = nums[nums.len() - 1u64]
+        } else if tok == "Td" && nums.len() >= 2u64 {
+            lx = lx + nums[nums.len() - 2u64]
+            ly = ly + nums[nums.len() - 1u64]
+        } else if tok == "Tj" && last_str_match {
+            out.push((lx, ly))
+        }
+        let v: Option<f64> = try { .Some(std.num.parse_f64(tok)?) } catch { std.Malformed { .. } => .None }
+        if v is .Some(f) {
+            nums.push(f)
+        } else {
+            nums.truncate(0u64)
+        }
+        last_str_match = last_str_match && tok.is_empty()
+        i = j
+    }
+    out
+}
+
+test "content after a streamed table keeps its margins and the body's content box" {
+    // The body's children after a streamed table are laid out one by one at the end of the
+    // file. They were placed at the body's margin edge with no left margin of their own (a
+    // `margin-left: auto` totals block sat at the left) and with no vertical margins between
+    // them. The same document rendered whole (the table in a <div>, which does not stream) is
+    // the reference.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let css = "body{margin:0 30px}h2{margin:30px 0 10px}p{margin:20px 0}.tot{margin-left:auto;width:150px}.ind{margin-left:60px}"
+    let after = "<h2>NOTESX</h2><p>PARAX</p><div class=\"tot\">TOTALX</div><p class=\"ind\">INDENTX</p>"
+    let rows = std.bytes.Bytes.new()
+    for i in 1..301u64 {
+        rows.push_str("<tr><td>R")
+        rows.push_u64(i)
+        rows.push_str("</td><td>V</td></tr>")
+    }
+    let table = "<table><tbody>${rows.into_str_lossy()}</tbody></table>"
+    let streamed = render_html_to_pdf("<html><head><style>$css</style></head><body>$table$after</body></html>", opts)
+    let whole = render_html_to_pdf("<html><head><style>$css</style></head><body><div>$table</div>$after</body></html>", opts)
+    assert streamed.page_count == whole.page_count
+    for name in ["NOTESX", "PARAX", "TOTALX", "INDENTX"] {
+        let a = engine_test_text_pos(streamed.pdf_bytes.view_of(), name)
+        let b = engine_test_text_pos(whole.pdf_bytes.view_of(), name)
+        assert a.len() == 1u64
+        assert b.len() == 1u64
+        assert std.f64.abs(a[0].0 - b[0].0) < 0.01
+        assert std.f64.abs(a[0].1 - b[0].1) < 0.01
+    }
+}
+
+test "engine paints the html background of a page with body but no html tag" {
+    // The document node stands in for the missing <html>, so `html { background }` fills the
+    // page canvas as in Chrome.
+    let html = "<!doctype html><style>html { background: #00ff00 } body { margin: 0 }</style><body><p>x</p></body>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes, "0 1 0 rg")
+}
+
+test "engine synthesized small caps keep the source letters in the text layer" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    let _ = try {
+        fonts.register_ttf_owned(FontInput { family: "SynthSc", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf() })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let opts = RenderOptions.default()
+    opts.compress = false
+    // "v" is drawn as a small "V" but copies as "v"; the capital "A" needs no /ActualText
+    let sc = render_html_to_pdf_with_registries("<p style=\"font-family: 'SynthSc'; font-variant: small-caps\">Av A</p>", opts.clone(), mut fonts, mut imgs)
+    let b = sc.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(b, "/ActualText <FEFF0076>")
+    assert engine_test_count_ascii(b, "/ActualText") == 1u32
 }
