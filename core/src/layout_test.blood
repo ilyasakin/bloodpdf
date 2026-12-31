@@ -6959,6 +6959,16 @@ test "a long <img src> data URI read in place still warns about its format" {
     assert lo.warnings == ["img format not supported: image/webp (use PNG or JPEG)"]
 }
 
+test "a long CSS background data URI kept out of the CSS still warns about its format" {
+    // At least 4 KiB, so the URI is moved out of the CSS text (`bloodpdf-data:N`).
+    let pad = ""
+    for _ in 0..1100 { pad.push("AAAA") }
+    let webp = "data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA$pad"
+    assert webp.len() >= 4096u64
+    let lo = lt_run_layout("<!DOCTYPE html><style>.a{background:url('$webp')}</style><div class='a'>x</div><div style='background-image:url($webp)'>y</div><ul style='list-style-image:url($webp)'><li>z</li></ul>", 300.0, 300.0)
+    assert lo.warnings == ["bg-image format not supported: image/webp (use PNG or JPEG)"]
+}
+
 test "image data with a generic type is recognised by its content" {
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
     let lo = lt_run_layout("<!DOCTYPE html><img src='data:application/octet-stream;base64,$png'>", 300.0, 300.0)

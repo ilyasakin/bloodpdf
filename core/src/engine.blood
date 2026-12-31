@@ -101,9 +101,35 @@ priv fn register_doc_fonts(
     }
 }
 
+// @page margin box backgrounds are drawn after the document's layout, when its DOM is gone: copy
+// the long data: URIs they use (`bloodpdf-data:N`, see `DomTree.data_urls`) out of it first.
+// Entry N is `data_urls[N]` when a margin box uses it, else empty.
+priv fn margin_data_urls(sheet: Stylesheet, data_urls: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if data_urls.is_empty() {
+        return out
+    }
+    for rule in sheet.page_rules {
+        for mb in rule.margin_boxes {
+            for layer in mb.backgrounds {
+                if dom_data_url_index(layer.image.url) is .Some(n) {
+                    if n < data_urls.len() {
+                        if out.is_empty() {
+                            out = Vec.with_capacity<str>(data_urls.len())
+                            for _ in 0..data_urls.len() { out.push("") }
+                        }
+                        if out[n].is_empty() { out[n] = data_urls[n].clone() }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 // Margin boxes paint after pagination. Reserve stable image IDs next to the
 // body images now, so repeated pages can refer to the same PDF image object.
-priv fn prepare_margin_images(mut sheet: Stylesheet, mut images: Vec<DecodedImage>, mut cache: ImageCache, mut warnings: Vec<str>) {
+priv fn prepare_margin_images(mut sheet: Stylesheet, mut images: Vec<DecodedImage>, mut cache: ImageCache, mut warnings: Vec<str>, data_urls: [str]) {
     let ids = Map.new<str, u32>()
     let next = highest_image_id(images.view_of()) + 1u32
     for pi in 0..sheet.page_rules.len() {
@@ -116,7 +142,14 @@ priv fn prepare_margin_images(mut sheet: Stylesheet, mut images: Vec<DecodedImag
                     layers[i].image_id = .Some(id)
                     continue
                 }
-                let payload = try { cache.resolve_src(next, url)? } catch {
+                // A long data: URI taken out of the CSS (`bloodpdf-data:N`) is in `data_urls`
+                let data_idx = dom_data_url_index(url)
+                let src: view str = if data_idx is .Some(n) {
+                    if n < data_urls.len() { data_urls[n] } else { "" }
+                } else {
+                    url
+                }
+                let payload: Option<DataUriPayload> = try { cache.resolve_src(next, src)? } catch {
                     PdfError { message } => {
                         warnings.push("margin image decode failed: $message")
                         .None
@@ -271,6 +304,7 @@ priv fn render_dom_impl(
     }
     let std_cfg = build_standard_config(mut options, mut warnings)
     let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(dom.styles.view_of(), options)
+    let margin_urls = margin_data_urls(sheet, dom.data_urls.view_of())
     dom.styles = []
     options.extra_css = ""
     register_doc_fonts(mut options, mut sheet, mut fonts, register_option_fonts, mut warnings)
@@ -357,7 +391,7 @@ priv fn render_dom_impl(
         target_pages.clone(),
     )
     merge_layout_warnings(mut warnings, move layout_out.warnings)
-    prepare_margin_images(mut sheet, mut layout_out.images, mut ext_images, mut warnings)
+    prepare_margin_images(mut sheet, mut layout_out.images, mut ext_images, mut warnings, margin_urls.view_of())
     let templates = PageTemplates.prepare(
         options, meta.title, measure_first_page(sheet, options), mut fonts, mut ext_images, mut warnings,
     )
@@ -402,7 +436,7 @@ priv fn render_dom_impl(
                 move paged.anchor_pages,
             )
             merge_layout_warnings(mut warnings, move layout_out.warnings)
-            prepare_margin_images(mut sheet, mut layout_out.images, mut ext_images, mut warnings)
+            prepare_margin_images(mut sheet, mut layout_out.images, mut ext_images, mut warnings, margin_urls.view_of())
             templates = PageTemplates.prepare(
                 options, meta.title, measure_first_page(sheet, options), mut fonts, mut ext_images, mut warnings,
             )
@@ -554,6 +588,7 @@ priv fn sr_process_batch(
     let more_rows_parent = if more_rows > 0u32 { container_id } else { DOM_NONE }
     if !r.active {
         let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(r.parser.styles(), r.options)
+        let margin_urls = margin_data_urls(sheet, r.parser.data_urls())
         let dom = r.parser.preview_dom()
         register_doc_fonts(mut r.options, mut sheet, mut fonts, r.register_option_fonts, mut r.warnings)
         fonts.set_forbid_notdef(!r.options.pdf_standard.is_none())
@@ -641,7 +676,7 @@ priv fn sr_process_batch(
                 r.content_h = blink_ceil_px_pt(area_h / print_scale)
             }
         }
-        prepare_margin_images(mut sheet, mut layout_out.images, mut ext_images, mut r.warnings)
+        prepare_margin_images(mut sheet, mut layout_out.images, mut ext_images, mut r.warnings, margin_urls.view_of())
         r.templates = PageTemplates.prepare(
             r.options, r.meta.title, measure_first_page(sheet, r.options), mut fonts, mut ext_images, mut r.warnings,
         )

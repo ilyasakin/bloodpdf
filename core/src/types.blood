@@ -373,6 +373,25 @@ pub struct DomTree {
     pub root_font_size: f64 = 16.0
     // The root element when this is an SVG document, whose font size `rem` counts from.
     pub svg_root: u32 = DOM_NONE
+    // Long image data: URIs taken out of CSS (<style> and style attributes), which reads
+    // `url(bloodpdf-data:N)` for `data_urls[N]` instead.
+    pub data_urls: Vec<str> = []
+}
+
+// N for a `bloodpdf-data:N` URL (see `DomTree.data_urls`).
+pub fn dom_data_url_index(url: str) -> Option<u64> {
+    if !url.starts_with("bloodpdf-data:") || url.len() <= 14u64 || url.len() > 24u64 {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 14u64..url.len() {
+        let c = url.byte(i)
+        if c < 48 || c > 57 {
+            return .None
+        }
+        n = n * 10u64 + (c - 48).to_u64()
+    }
+    .Some(n)
 }
 
 pub fn DomTree.node_tag(tree: DomTree, node_id: u32) -> str {

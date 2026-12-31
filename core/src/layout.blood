@@ -1861,6 +1861,9 @@ priv fn layout_next_image_id(state: LayoutState) -> u32 {
 }
 
 priv fn resolve_layout_image(mut state: LayoutState, src: str, background: bool) -> Option<DataUriPayload> {
+    if dom_data_url_index(src) is .Some(n) {
+        return resolve_dom_data_url(mut state, n, background)
+    }
     let next_id = layout_next_image_id(state)
     try {
         let payload = state.ext_images.resolve_src(next_id, src)?
@@ -1878,6 +1881,48 @@ priv fn resolve_layout_image(mut state: LayoutState, src: str, background: bool)
             .None
         }
     }
+}
+
+// `resolve_layout_image` of `DomTree.data_urls[n]` (a long data: URI taken out of the CSS), read
+// in place.
+priv fn resolve_dom_data_url(mut state: LayoutState, n: u64, background: bool) -> Option<DataUriPayload> {
+    if n >= state.dom.data_urls.len() {
+        return .None
+    }
+    let next_id = layout_next_image_id(state)
+    let ext = std.mem.replace(mut state.ext_images, ImageCache.new())
+    let failure: Option<str> = .None
+    let payload: Option<DataUriPayload> = try {
+        let src: view str = state.dom.data_urls[n]
+        ext.resolve_src(next_id, src)?
+    } catch {
+        PdfError { message } => {
+            failure = .Some(message)
+            .None
+        }
+    }
+    state.ext_images = move ext
+    let kind = if background { "bg-image" } else { "img" }
+    if move failure is .Some(message) {
+        vpush_str(mut state.warnings, "$kind decode failed: $message")
+        return .None
+    }
+    if payload is .Some(data) {
+        warn_unsupported_image(data, kind, mut state.warnings)
+    }
+    payload
+}
+
+// Image cache key of a CSS image URL: a `bloodpdf-data:N` reference is keyed by its URI, so an
+// <img> and a background with the same data: URI share one image.
+priv fn layout_image_key(state: LayoutState, url: str) -> str {
+    if dom_data_url_index(url) is .Some(n) {
+        if n < state.dom.data_urls.len() {
+            let u: view str = state.dom.data_urls[n]
+            return image_cache_key(u)
+        }
+    }
+    image_cache_key(url)
 }
 
 priv fn image_cache_key_in_dom(dom: DomTree, s: u64, e: u64) -> str {
@@ -1939,14 +1984,15 @@ priv fn background_tile_size(
 priv fn decode_background_tile(
     mut state: LayoutState, mut fonts: FontRegistry, url: str, size: BackgroundSize, area_w: f64, area_h: f64,
 ) -> Option<BackgroundTile> {
-    let id = state.image_cache.lookup(image_cache_key(url))
+    let key = layout_image_key(state, url)
+    let id = state.image_cache.lookup(key)
     if id.is_none() {
         let decoded = resolve_layout_image(mut state, url, true)
         let .Some(payload) = move decoded else { return .None }
         match move payload {
             DataUriPayload.Image { image } => {
                 id = .Some(image.id)
-                state.image_cache.insert(image_cache_key(url), image.id)
+                state.image_cache.insert(move key, image.id)
                 vpush_image(mut state.images, move image)
             }
             DataUriPayload.Svg { source } => {
@@ -14437,7 +14483,7 @@ priv fn decode_list_marker_image_at(
 ) -> Option<(Vec<DrawCommand>, f64, f64)> {
     // Every <li> of a list asks for the same picture: draw the one already embedded. A fresh
     // decode would get a new image id that is never written to the PDF.
-    let key = image_cache_key(url)
+    let key = layout_image_key(state, url)
     if state.image_cache.lookup(key) is .Some(cached_id) {
         for img in state.images.view_of() {
             if img.id == cached_id {

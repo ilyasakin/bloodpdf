@@ -4836,7 +4836,8 @@ priv fn css_extract_url(src_val: str, data_only: bool) -> str {
         }
         let inner = css_strip_quotes(css_slice(src_val, u_start, j).trim())
         let inner_lower = std.text.ascii_lower_str(inner)
-        if inner_lower.starts_with("data:") {
+        // `bloodpdf-data:N`: a long image data: URI the HTML parser moved to `DomTree.data_urls`
+        if inner_lower.starts_with("data:") || (!data_only && inner.starts_with("bloodpdf-data:")) {
             if data_only
                 && (inner_lower.starts_with("data:font/woff2")
                     || inner_lower.starts_with("data:application/font-woff2")
