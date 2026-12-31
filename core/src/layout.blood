@@ -1817,15 +1817,54 @@ pub fn merge_layout_warnings(mut out: Vec<str>, move warnings: Vec<str>) {
     }
 }
 
-priv fn resolve_layout_image(mut state: LayoutState, src: str, background: bool) -> Option<DataUriPayload> {
+// Key of `LayoutState.image_cache`: a long URL (a data: URI can be megabytes) is keyed by its
+// length and two 64-bit FNV-1a hashes instead of a full copy kept for the whole layout.
+priv fn image_cache_key(url: str) -> str {
+    let n = url.len()
+    if n <= 256u64 {
+        let o = std.bytes.Bytes.with_capacity(n)
+        o.push_str(url)
+        return o.into_str_lossy()
+    }
+    let (h1, h2) = image_url_hashes(url)
+    "\u{1}img:$n:$h1:$h2"
+}
+
+@overflow(wrap)
+priv fn image_url_hashes(url: str) -> (u64, u64) {
+    let h1: u64 = 14695981039346656037u64
+    let h2: u64 = 0x9E3779B97F4A7C15u64
+    for i in 0..url.len() {
+        let b = url.byte(i).to_u64()
+        h1 = (h1 ^ b) * 1099511628211u64
+        h2 = (h2 ^ b) * 0x100000001B3u64 + 0x632BE59BD9B4E019u64
+    }
+    (h1, h2)
+}
+
+priv fn layout_str_is_blank(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != 32u8 && (b < 9u8 || b > 13u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn layout_next_image_id(state: LayoutState) -> u32 {
     let max_id: u32 = state.images.len().to_u32()
     for im in state.images {
         if im.id > max_id { max_id = im.id }
     }
-    let next_id = std.num.max(max_id + 1u32, state.min_img_id)
+    std.num.max(max_id + 1u32, state.min_img_id)
+}
+
+priv fn resolve_layout_image(mut state: LayoutState, src: str, background: bool) -> Option<DataUriPayload> {
+    let next_id = layout_next_image_id(state)
     try {
         let payload = state.ext_images.resolve_src(next_id, src)?
-        if payload.is_none() && !src.trim().is_empty() {
+        if payload.is_none() && !layout_str_is_blank(src) {
             if background { state.unresolved.background = true } else { state.unresolved.img = true }
         }
         if payload is .Some(data) {
@@ -1839,6 +1878,40 @@ priv fn resolve_layout_image(mut state: LayoutState, src: str, background: bool)
             .None
         }
     }
+}
+
+priv fn image_cache_key_in_dom(dom: DomTree, s: u64, e: u64) -> str {
+    let url: view str = dom.text_buf[s..e]
+    image_cache_key(url)
+}
+
+// `resolve_layout_image` (for an <img>) of a URL in the DOM's text buffer, without copying it.
+priv fn resolve_layout_image_in_dom(mut state: LayoutState, s: u64, e: u64) -> Option<DataUriPayload> {
+    let next_id = layout_next_image_id(state)
+    let ext = std.mem.replace(mut state.ext_images, ImageCache.new())
+    let failure: Option<str> = .None
+    let payload: Option<DataUriPayload> = try {
+        let src: view str = state.dom.text_buf[s..e]
+        ext.resolve_src(next_id, src)?
+    } catch {
+        PdfError { message } => {
+            failure = .Some(message)
+            .None
+        }
+    }
+    state.ext_images = move ext
+    if move failure is .Some(message) {
+        vpush_str(mut state.warnings, "img decode failed: $message")
+        return .None
+    }
+    if payload.is_none() {
+        let src: view str = state.dom.text_buf[s..e]
+        if !layout_str_is_blank(src) { state.unresolved.img = true }
+    }
+    if payload is .Some(data) {
+        warn_unsupported_image(data, "img", mut state.warnings)
+    }
+    payload
 }
 
 priv fn background_tile_size(
@@ -1866,14 +1939,14 @@ priv fn background_tile_size(
 priv fn decode_background_tile(
     mut state: LayoutState, mut fonts: FontRegistry, url: str, size: BackgroundSize, area_w: f64, area_h: f64,
 ) -> Option<BackgroundTile> {
-    let id = state.image_cache.lookup(url)
+    let id = state.image_cache.lookup(image_cache_key(url))
     if id.is_none() {
         let decoded = resolve_layout_image(mut state, url, true)
         let .Some(payload) = move decoded else { return .None }
         match move payload {
             DataUriPayload.Image { image } => {
                 id = .Some(image.id)
-                state.image_cache.insert(url.clone(), image.id)
+                state.image_cache.insert(image_cache_key(url), image.id)
                 vpush_image(mut state.images, move image)
             }
             DataUriPayload.Svg { source } => {
@@ -3588,7 +3661,9 @@ priv fn measure_node_intrinsic_impl(
     // Replaced <img> (GH #62: transfer natural aspect ratio through height / max-height / min-height;
     // GH #88: broken/unresolved <img> collapses for alt="", uses alt text width, or 16px when alt is absent)
     if tag == "img" {
-        let src = state.dom.node_get_attr(node_id, "src") ?? ""
+        // Read src in place: it can be a data: URI of many megabytes.
+        let (src_s, src_e) = state.dom.node_attr_range(node_id, "src")
+        let src: view str = state.dom.text_buf[src_s..src_e]
         let attr_w = parse_attr_length_pt(state.dom, node_id, "width")
         let attr_h = parse_attr_length_pt(state.dom, node_id, "height")
         if peek_img_natural_size_pt(state, src) is .Some((nat_w, nat_h, svg_ar_opt)) {
@@ -4100,7 +4175,7 @@ priv fn find_image_idx_by_id(images: [DecodedImage], id: u32) -> u64 {
 
 priv fn peek_img_natural_size_pt(state: LayoutState, src: str) -> Option<(f64, f64, Option<f64>)> {
     if !src.is_empty() {
-        if state.image_cache.lookup(src) is .Some(cached_id) {
+        if state.image_cache.lookup(image_cache_key(src)) is .Some(cached_id) {
             let idx = find_image_idx_by_id(state.images.view_of(), cached_id)
             if idx < state.images.len() {
                 let img = state.images[idx]
@@ -4285,22 +4360,41 @@ priv enum LayoutImageSource {
 // resources. Keep vector sources separate since their viewport can vary.
 priv fn resolve_image_source(mut state: LayoutState, src: str) -> Option<LayoutImageSource> {
     if src.is_empty() { return .None }
-    let id = if state.image_cache.lookup(src) is .Some(cached) {
-        cached
-    } else {
-        let decoded = resolve_layout_image(mut state, src, false)
-        let .Some(payload) = move decoded else { return .None }
-        match move payload {
-            DataUriPayload.Image { image } => {
-                let assigned_id = image.id
-                state.image_cache.insert(src.clone(), assigned_id)
-                vpush_image(mut state.images, move image)
-                assigned_id
-            }
-            DataUriPayload.Svg { source } => return .Some(LayoutImageSource.Svg { source })
-            _ => return .None
-        }
+    let key = image_cache_key(src)
+    if state.image_cache.lookup(key) is .Some(cached) {
+        return raster_image_source(state, cached)
     }
+    let decoded = resolve_layout_image(mut state, src, false)
+    add_layout_image_source(mut state, move key, move decoded)
+}
+
+// `resolve_image_source` for a URL stored in the DOM's text buffer (an <img src>), read in place:
+// it can be a data: URI of many megabytes.
+priv fn resolve_dom_image_source(mut state: LayoutState, s: u64, e: u64) -> Option<LayoutImageSource> {
+    if e <= s { return .None }
+    let key = image_cache_key_in_dom(state.dom, s, e)
+    if state.image_cache.lookup(key) is .Some(cached) {
+        return raster_image_source(state, cached)
+    }
+    let decoded = resolve_layout_image_in_dom(mut state, s, e)
+    add_layout_image_source(mut state, move key, move decoded)
+}
+
+priv fn add_layout_image_source(mut state: LayoutState, move key: str, move decoded: Option<DataUriPayload>) -> Option<LayoutImageSource> {
+    let .Some(payload) = move decoded else { return .None }
+    match move payload {
+        DataUriPayload.Image { image } => {
+            let assigned_id = image.id
+            state.image_cache.insert(move key, assigned_id)
+            vpush_image(mut state.images, move image)
+            raster_image_source(state, assigned_id)
+        }
+        DataUriPayload.Svg { source } => .Some(LayoutImageSource.Svg { source })
+        _ => .None
+    }
+}
+
+priv fn raster_image_source(state: LayoutState, id: u32) -> Option<LayoutImageSource> {
     let i = find_image_idx_by_id(state.images.view_of(), id)
     if i >= state.images.len() { return .None }
     let img = state.images[i]
@@ -4521,7 +4615,9 @@ priv fn layout_img_element(
     let border = resolve_border(s)
     let margin = resolve_margin(s, avail_w)
 
-    let src = state.dom.node_get_attr(node_id, "src") ?? ""
+    // Read src in place: it can be a data: URI of many megabytes.
+    let (src_s, src_e) = state.dom.node_attr_range(node_id, "src")
+    let resolved_src = resolve_dom_image_source(mut state, src_s, src_e)
     let img_id_opt: Option<u32> = .None
     let img_color_filtered = false
     let svg_dom_opt: Option<(DomTree, u32, Option<StyledTree>)> = .None
@@ -4530,7 +4626,7 @@ priv fn layout_img_element(
     let nat_h = 0.0
     let img_loaded = false
 
-    if resolve_image_source(mut state, src) is .Some(resolved) {
+    if move resolved_src is .Some(resolved) {
         match resolved {
             LayoutImageSource.Raster { raster } => {
                 nat_w = raster.width * 0.75
@@ -14341,7 +14437,8 @@ priv fn decode_list_marker_image_at(
 ) -> Option<(Vec<DrawCommand>, f64, f64)> {
     // Every <li> of a list asks for the same picture: draw the one already embedded. A fresh
     // decode would get a new image id that is never written to the PDF.
-    if state.image_cache.lookup(url) is .Some(cached_id) {
+    let key = image_cache_key(url)
+    if state.image_cache.lookup(key) is .Some(cached_id) {
         for img in state.images.view_of() {
             if img.id == cached_id {
                 let iw = img.width.to_f64() * 0.75
@@ -14372,8 +14469,8 @@ priv fn decode_list_marker_image_at(
             let img_id = image.id
             let iw = image.width.to_f64() * 0.75
             let ih = image.height.to_f64() * 0.75
-            if state.image_cache.lookup(url) is .Some(cached) { img_id = cached } else {
-                state.image_cache.insert(url.clone(), img_id)
+            if state.image_cache.lookup(key) is .Some(cached) { img_id = cached } else {
+                state.image_cache.insert(move key, img_id)
                 vpush_image(mut state.images, move image)
             }
             let mx = if use_origin { 0.0 } else if is_rtl { cr_w + 5.25 } else { -(iw + 5.25) }

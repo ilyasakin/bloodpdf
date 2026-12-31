@@ -123,6 +123,20 @@ priv fn img_percent_decode_bytes_lenient(s: str) -> Vec<u8> {
     out.into_vec()
 }
 
+// Bounds of `s` without leading/trailing ASCII whitespace. Slicing with them gives a view:
+// `str.trim()` returns a copy, a full extra copy of a multi-megabyte data: URI.
+priv fn img_trim_bounds(s: str) -> (u64, u64) {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && (s.byte(a) == 32 || (s.byte(a) >= 9 && s.byte(a) <= 13)) {
+        a += 1
+    }
+    while b > a && (s.byte(b - 1) == 32 || (s.byte(b - 1) >= 9 && s.byte(b - 1) <= 13)) {
+        b -= 1
+    }
+    (a, b)
+}
+
 // ============================================================================
 // Data-URI Parser
 // ============================================================================
@@ -145,7 +159,8 @@ pub fn decode_data_uri_fast(id: u32, uri: str) -> DataUriPayload fails { PdfErro
 }
 
 priv fn decode_data_uri_impl(id: u32, uri: str, allow_passthrough: bool) -> DataUriPayload fails { PdfError } {
-    let trimmed = uri.trim()
+    let (ta, tb) = img_trim_bounds(uri)
+    let trimmed: view str = uri[ta..tb]
     if trimmed.len() < 5 {
         fail PdfError { message: "invalid data URI: too short" }
     }
@@ -166,7 +181,7 @@ priv fn decode_data_uri_impl(id: u32, uri: str, allow_passthrough: bool) -> Data
     }
 
     let meta_raw = std.text.ascii_lower_str(trimmed[5..comma_idx].clone())
-    let payload_str = trimmed[comma_idx + 1..trimmed.len()]
+    let payload_str: view str = trimmed[comma_idx + 1..trimmed.len()]
 
     let is_base64 = false
     let mime = "text/plain"
@@ -1632,7 +1647,11 @@ pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u
 // The registered image `src` names, as a stub that refers to the registered streams (no copy):
 // the PDF writer is given `named` and writes them from there.
 pub fn ImageCache.lookup_named(c: ImageCache, src: str, id: u32) -> Option<DecodedImage> {
-    let t = src.trim()
+    if c.named.is_empty() {
+        return .None
+    }
+    let (ta, tb) = img_trim_bounds(src)
+    let t: view str = src[ta..tb]
     let has_pfx = t.starts_with("bloodpdf://")
     let key: view str = if has_pfx { t[11..t.len()] } else { t[0..t.len()] }
     for i in 0..c.named.len() {
@@ -1649,7 +1668,11 @@ pub fn ImageCache.lookup_named(c: ImageCache, src: str, id: u32) -> Option<Decod
 }
 
 pub fn ImageCache.lookup_named_svg(c: ImageCache, src: str) -> Option<str> {
-    let t = src.trim()
+    if c.named_svgs.is_empty() {
+        return .None
+    }
+    let (ta, tb) = img_trim_bounds(src)
+    let t: view str = src[ta..tb]
     let has_pfx = t.starts_with("bloodpdf://")
     let key: view str = if has_pfx { t[11..t.len()] } else { t[0..t.len()] }
     for i in 0..c.named_svgs.len() {
@@ -1721,7 +1744,8 @@ pub fn ImageCache.resolve_src(mut c: ImageCache, assigned_id: u32, src: str) -> 
     if c.lookup_named_svg(src) is .Some(svg_src) {
         return .Some(DataUriPayload.Svg { source: move svg_src })
     }
-    let trimmed = src.trim()
+    let (ta, tb) = img_trim_bounds(src)
+    let trimmed: view str = src[ta..tb]
     if !is_data_uri_prefix(trimmed) { return .None }
 
     let uri_h = img_fnv1a_str(trimmed)
@@ -1735,8 +1759,11 @@ pub fn ImageCache.resolve_src(mut c: ImageCache, assigned_id: u32, src: str) -> 
         DataUriPayload.Image { image } => {
             let img = image
             img_preencode_for_cache(mut img)
-            if uri_len <= c.max_bytes {
-                img_cache_store(mut c, uri_h, uri_len, ImageCacheKey.DataUri { uri: trimmed.clone() }, img)
+            // Copy the URI for the key only when the cache keeps the entry: a large image is
+            // not cached, and its data: URI can be megabytes.
+            let cost = uri_len + img.data.len() + img.alpha.len() + img.palette.len()
+            if c.max_entries > 0 && cost <= c.max_bytes {
+                img_cache_store(mut c, uri_h, uri_len, ImageCacheKey.DataUri { uri: trimmed.to_owned() }, img)
             }
             .Some(DataUriPayload.Image { image: img })
         }
@@ -1753,7 +1780,8 @@ pub fn ImageCache.peek_src_size(c: ImageCache, src: str) -> Option<DataUriPayloa
     if c.lookup_named_svg(src) is .Some(svg_src) {
         return .Some(DataUriPayload.Svg { source: move svg_src })
     }
-    let trimmed = src.trim()
+    let (ta, tb) = img_trim_bounds(src)
+    let trimmed: view str = src[ta..tb]
     if !is_data_uri_prefix(trimmed) { return .None }
 
     let uri_h = img_fnv1a_str(trimmed)
