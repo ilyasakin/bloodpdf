@@ -3417,9 +3417,8 @@ priv fn measure_inside_marker_intrinsic(state: LayoutState, fonts: FontRegistry,
     }
     if !ms.has_content && (ltype == ListStyleType.Disc || ltype == ListStyleType.Circle || ltype == ListStyleType.Square) {
         let m_font = fonts.resolve(ms.font_family, ms.font_weight, ms.font_style)
-        let asc_px = std.f64.floor(fonts.ascent_pt(m_font, ms.font_size) * (96.0 / 72.0) + 0.5)
-        let d = std.f64.max(1.0, std.f64.floor(asc_px / 3.0 + 0.5)) * 0.75
-        let tw = d + std.f64.max(3.5, ms.font_size * 0.45) + 1.0
+        let (_, d, gap) = inside_bullet_marker_dims(fonts.ascent_pt(m_font, ms.font_size), ms.font_size)
+        let tw = d + gap
         return IntrinsicWidths { min_w: tw, max_w: tw }
     }
     let marker_str = if ms.has_content {
@@ -14520,6 +14519,18 @@ priv fn shift_inside_list_marker(mut state: LayoutState, mut child_box: LayoutBo
     }
 }
 
+// An inside disc / circle / square marker: (the font's ascent in whole px, the bullet's size,
+// the gap after it). Blink ListMarker: the marker box is the bullet + 2px wide with inline
+// margins of -1px (start) and 1em (end), and the bullet sits 1px into it: so the bullet starts at
+// the content edge and the text after it starts 1px + 1em after the bullet. The layout
+// (push_inside_list_marker_atoms) and the intrinsic widths (measure_inside_marker_intrinsic)
+// both use it.
+priv fn inside_bullet_marker_dims(ascent: f64, font_size: f64) -> (f64, f64, f64) {
+    let asc_px = std.f64.floor(ascent * (96.0 / 72.0) + 0.5)
+    let d = f64_max(1.0, std.f64.floor(asc_px / 3.0 + 0.5)) * 0.75
+    (asc_px, d, 0.75 + font_size)
+}
+
 priv fn push_inside_list_marker_atoms(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -14577,14 +14588,8 @@ priv fn push_inside_list_marker_atoms(
     }
 
     if !has_custom_content && (eff_ltype == ListStyleType.Disc || eff_ltype == ListStyleType.Circle || eff_ltype == ListStyleType.Square) {
-        let asc_px = std.f64.floor(ascent * (96.0 / 72.0) + 0.5)
-        let d_px = f64_max(1.0, std.f64.floor(asc_px / 3.0 + 0.5))
-        let d = d_px * 0.75
+        let (asc_px, d, gap) = inside_bullet_marker_dims(ascent, ms_fs)
         let r = d * 0.5
-        // Blink ListMarker: an inside symbol marker box is the bullet + 2px wide with inline margins of
-        // -1px (start) and 1em (end), and the bullet sits 1px into it: so the bullet starts at the
-        // content edge and the text after it starts 1px + 1em after the bullet.
-        let gap = 0.75 + ms_fs
         let m_style = ComputedStyle.default()
         m_style.display = Display.InlineBlock
         m_style.color = ms_col
