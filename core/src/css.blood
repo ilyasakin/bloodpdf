@@ -12228,16 +12228,30 @@ priv fn css_collect_svg_inherited(
             vals.push(d[colon + 1..d.len()].clone())
         }
     }
+    let parent_count = names.len()
+    let parent_vals = vals.clone()
     for i in 0..matched.len() {
         let tier = matched[i].priority_tier
         if tier < 2 || tier > 5 || !packed_str_has(CSS_SVG_HTML_INHERITED, matched[i].property) {
             continue
         }
-        let val = css_resolve_var_chain_depth(matched[i].value, tree, node_id, mut node_props, 0).trim()
-        let vl = std.text.ascii_lower_str(val)
-        // `inherit` / `unset` keep the inherited value (these properties inherit).
-        if val.is_empty() || val.contains(";") || vl == "inherit" || vl == "unset" {
+        let resolved = css_resolve_var_chain_depth(matched[i].value, tree, node_id, mut node_props, 0).trim()
+        if resolved.contains(";") {
             continue
+        }
+        let vl = std.text.ascii_lower_str(resolved)
+        // `inherit` / `unset` / `revert`, and a var() that does not resolve (invalid at computed
+        // value time), take the parent's value again (these properties inherit): they override an
+        // earlier declaration on this element. "" means the parent has none.
+        let val = if resolved.is_empty() || vl == "inherit" || vl == "unset" || vl == "revert" || vl == "revert-layer" {
+            let pk = for k in 0..parent_count {
+                if names[k] == matched[i].property { break k }
+            } else {
+                parent_count
+            }
+            if pk < parent_count { parent_vals[pk].clone() } else { "" }
+        } else {
+            resolved
         }
         let at = for k in 0..names.len() {
             if names[k] == matched[i].property { break k }
@@ -12246,13 +12260,16 @@ priv fn css_collect_svg_inherited(
         }
         if at < names.len() {
             vals[at] = val
-        } else {
+        } else if !val.is_empty() {
             names.push(matched[i].property.clone())
             vals.push(val)
         }
     }
     let out: str = ""
     for k in 0..names.len() {
+        if vals[k].is_empty() {
+            continue
+        }
         let n = names[k].clone()
         let v = vals[k].clone()
         out.push("$n:$v;")
