@@ -533,7 +533,7 @@ priv fn img_pow_01(x: f64, exp: f64) -> f64 {
         er *= 0.5
         rem += 1
     }
-    std.f64.clamp(er, 0.0, 1.0)
+    f64_clamp(er, 0.0, 1.0)
 }
 
 priv fn img_build_gama_to_srgb_lut(gama_val: u32) -> Vec<u8> {
@@ -547,7 +547,7 @@ priv fn img_build_gama_to_srgb_lut(gama_val: u32) -> Vec<u8> {
         } else {
             1.055 * img_pow_01(lin, 1.0 / 2.4) - 0.055
         }
-        let q = std.f64.round(std.f64.clamp(srgb, 0.0, 1.0) * 255.0).to_i32()
+        let q = std.f64.round(f64_clamp(srgb, 0.0, 1.0) * 255.0).to_i32()
         lut[i] = if q < 0 { 0u8 } else if q > 255 { 255u8 } else { q.to_u8() }
     }
     lut
@@ -1891,7 +1891,7 @@ priv fn jpeg_idct_8x8(coeff: [i32; 64], cos_tab: [f64; 64]) -> [f64; 64] {
             for v in 0u64..8u64 {
                 sum += tmp[v * 8u64 + x] * cos_tab[v * 8u64 + y]
             }
-            out[y * 8u64 + x] = std.f64.clamp(sum + 128.0, 0.0, 255.0)
+            out[y * 8u64 + x] = f64_clamp(sum + 128.0, 0.0, 255.0)
         }
     }
     out
@@ -2232,22 +2232,22 @@ priv fn img_build_color_filter_mats(filters: [FilterOp]) -> Vec<f64> {
     let mats: Vec<f64> = []
     for i in 0..filters.len() {
         match filters[i] {
-            FilterOp.Grayscale { amount } => img_push_sat_mat(mut mats, 1.0 - std.f64.clamp(amount, 0.0, 1.0))
-            FilterOp.Saturate { amount } => img_push_sat_mat(mut mats, std.f64.max(0.0, amount))
+            FilterOp.Grayscale { amount } => img_push_sat_mat(mut mats, 1.0 - f64_clamp(amount, 0.0, 1.0))
+            FilterOp.Saturate { amount } => img_push_sat_mat(mut mats, f64_max(0.0, amount))
             FilterOp.Sepia { amount } => {
-                let s = 1.0 - std.f64.clamp(amount, 0.0, 1.0)
+                let s = 1.0 - f64_clamp(amount, 0.0, 1.0)
                 img_push_filter_mat(mut mats,
                     0.393 + 0.607 * s, 0.769 - 0.769 * s, 0.189 - 0.189 * s, 0.0,
                     0.349 - 0.349 * s, 0.686 + 0.314 * s, 0.168 - 0.168 * s, 0.0,
                     0.272 - 0.272 * s, 0.534 - 0.534 * s, 0.131 + 0.869 * s, 0.0)
             }
             FilterOp.Invert { amount } => {
-                let a = std.f64.clamp(amount, 0.0, 1.0)
+                let a = f64_clamp(amount, 0.0, 1.0)
                 img_push_diag_mat(mut mats, 1.0 - 2.0 * a, a)
             }
-            FilterOp.Brightness { amount } => img_push_diag_mat(mut mats, std.f64.max(0.0, amount), 0.0)
+            FilterOp.Brightness { amount } => img_push_diag_mat(mut mats, f64_max(0.0, amount), 0.0)
             FilterOp.Contrast { amount } => {
-                let a = std.f64.max(0.0, amount)
+                let a = f64_max(0.0, amount)
                 img_push_diag_mat(mut mats, a, 0.5 - 0.5 * a)
             }
             FilterOp.HueRotate { deg } => {
@@ -2348,9 +2348,9 @@ pub fn apply_css_color_filters_to_decoded_image(
         let bf = rgb[off + 2u64].to_f64() / 255.0
         for mi in 0u64..nmats {
             let m = mi * 12u64
-            let nr = std.f64.clamp(mats[m] * rf + mats[m + 1u64] * gf + mats[m + 2u64] * bf + mats[m + 3u64], 0.0, 1.0)
-            let ng = std.f64.clamp(mats[m + 4u64] * rf + mats[m + 5u64] * gf + mats[m + 6u64] * bf + mats[m + 7u64], 0.0, 1.0)
-            let nb = std.f64.clamp(mats[m + 8u64] * rf + mats[m + 9u64] * gf + mats[m + 10u64] * bf + mats[m + 11u64], 0.0, 1.0)
+            let nr = f64_clamp(mats[m] * rf + mats[m + 1u64] * gf + mats[m + 2u64] * bf + mats[m + 3u64], 0.0, 1.0)
+            let ng = f64_clamp(mats[m + 4u64] * rf + mats[m + 5u64] * gf + mats[m + 6u64] * bf + mats[m + 7u64], 0.0, 1.0)
+            let nb = f64_clamp(mats[m + 8u64] * rf + mats[m + 9u64] * gf + mats[m + 10u64] * bf + mats[m + 11u64], 0.0, 1.0)
             rf = nr; gf = ng; bf = nb
         }
         rgb[off] = jpeg_clamp_u8(rf * 255.0)

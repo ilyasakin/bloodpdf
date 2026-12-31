@@ -2410,26 +2410,26 @@ pub fn build_text_decoration_commands_geom(
     let asc_fixed = std.f64.floor((metrics.ascent.to_f64() * 65536.0) / upem) / 65536.0
     let asc_px = std.f64.floor(fs_px * asc_fixed + 0.5)
     let h_px = if style.text_decoration_thickness > 0.0 {
-        std.f64.max(1.0, style.text_decoration_thickness * (96.0 / 72.0))
+        f64_max(1.0, style.text_decoration_thickness * (96.0 / 72.0))
     } else if style.text_decoration_thickness_pct > 0.0 {
-        std.f64.max(1.0, (style.text_decoration_thickness_pct / 100.0) * fs_px)
+        f64_max(1.0, (style.text_decoration_thickness_pct / 100.0) * fs_px)
     } else if style.text_decoration_thickness_from_font && metrics.underline_thickness > 0 {
-        std.f64.max(1.0, (metrics.underline_thickness.to_f64() / upem) * fs_px)
+        f64_max(1.0, (metrics.underline_thickness.to_f64() / upem) * fs_px)
     } else {
-        std.f64.max(1.0, std.f64.floor(fs_px / 12.0 + 0.5))
+        f64_max(1.0, std.f64.floor(fs_px / 12.0 + 0.5))
     }
     let thickness = if style.text_decoration_thickness > 0.0 {
-        std.f64.max(0.75, style.text_decoration_thickness)
+        f64_max(0.75, style.text_decoration_thickness)
     } else if style.text_decoration_thickness_pct > 0.0 {
-        std.f64.max(0.75, (style.text_decoration_thickness_pct / 100.0) * font_size)
+        f64_max(0.75, (style.text_decoration_thickness_pct / 100.0) * font_size)
     } else if style.text_decoration_thickness_from_font && metrics.underline_thickness > 0 {
-        std.f64.max(0.75, (metrics.underline_thickness.to_f64() / upem) * font_size)
+        f64_max(0.75, (metrics.underline_thickness.to_f64() / upem) * font_size)
     } else {
         h_px * 0.75
     }
     let dec_style = style.text_decoration_style
     let h_px_eff = if dec_style == TextDecorationStyle.Dashed || dec_style == TextDecorationStyle.Dotted {
-        std.f64.max(1.0, std.f64.floor(h_px + 0.5))
+        f64_max(1.0, std.f64.floor(h_px + 0.5))
     } else {
         h_px
     }
@@ -2456,23 +2456,23 @@ pub fn build_text_decoration_commands_geom(
                 upem * 0.095
             }
             let base_top = if h_px >= 2.0 {
-                std.f64.max(1.0, std.f64.floor(fs_px * (up_units / upem) + 0.5))
+                f64_max(1.0, std.f64.floor(fs_px * (up_units / upem) + 0.5))
             } else {
-                std.f64.max(1.0, std.f64.floor(fs_px * (up_units / upem) - (h_px - 1.0) * 0.5))
+                f64_max(1.0, std.f64.floor(fs_px * (up_units / upem) - (h_px - 1.0) * 0.5))
             }
-            if h_px > std.f64.max(1.0, std.f64.floor(fs_px / 12.0 + 0.5)) + 0.5 {
+            if h_px > f64_max(1.0, std.f64.floor(fs_px / 12.0 + 0.5)) + 0.5 {
                 // Blink ComputeUnderlineOffsetAuto uses gap = max(1, ceil(thickness / 2))
-                std.f64.max(1.0, std.f64.ceil(h_px * 0.5))
+                f64_max(1.0, std.f64.ceil(h_px * 0.5))
             } else {
                 base_top
             }
         }
-        let uy = y + (u_top_px + h_px_eff * 0.5) * 0.75 + (if dec_style == TextDecorationStyle.Wavy { std.f64.max(thickness * 1.72, 1.72) } else { 0.0 })
+        let uy = y + (u_top_px + h_px_eff * 0.5) * 0.75 + (if dec_style == TextDecorationStyle.Wavy { f64_max(thickness * 1.72, 1.72) } else { 0.0 })
         if !skip_ranges.is_empty() && dec_style == TextDecorationStyle.Solid {
             let cur_x = x1
             for si in 0..skip_ranges.len() {
-                let s0 = std.f64.max(x1, skip_ranges[si].0)
-                let s1 = std.f64.min(x2, skip_ranges[si].1)
+                let s0 = f64_max(x1, skip_ranges[si].0)
+                let s1 = f64_min(x2, skip_ranges[si].1)
                 if s1 <= s0 { continue }
                 if s0 > cur_x + 0.05 {
                     text_push_decoration_cmd(mut cmds, cur_x, uy, s0, dec_color, thickness, dec_style)
@@ -2488,12 +2488,12 @@ pub fn build_text_decoration_commands_geom(
     }
     if style.text_line_through {
         let lt_top_px = -std.f64.floor(asc_px * 0.38 + 0.5)
-        let ly = y + (lt_top_px + h_px_eff * 0.5) * 0.75 + (if dec_style == TextDecorationStyle.Double { std.f64.max(thickness, 0.75) } else { 0.0 })
+        let ly = y + (lt_top_px + h_px_eff * 0.5) * 0.75 + (if dec_style == TextDecorationStyle.Double { f64_max(thickness, 0.75) } else { 0.0 })
         text_push_decoration_cmd(mut cmds, x1, ly, x2, dec_color, thickness, dec_style)
     }
     if style.text_overline {
         let ol_top_px = -(asc_px + h_px_eff)
-        let oy = y + (ol_top_px + h_px_eff * 0.5) * 0.75 - (if dec_style == TextDecorationStyle.Double { std.f64.max(thickness, 0.75) } else { 0.0 })
+        let oy = y + (ol_top_px + h_px_eff * 0.5) * 0.75 - (if dec_style == TextDecorationStyle.Double { f64_max(thickness, 0.75) } else { 0.0 })
         text_push_decoration_cmd(mut cmds, x1, oy, x2, dec_color, thickness, dec_style)
     }
     cmds

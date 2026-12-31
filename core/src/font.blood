@@ -373,10 +373,12 @@ priv fn font_tag(a: u8, b: u8, c: u8, d: u8) -> u32 {
     (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
 }
 
+@inline(never)
 priv fn font_u16_be(b: [u8], off: u64) -> u16 {
     (b[off].to_u16() << 8) | b[off + 1].to_u16()
 }
 
+@inline(never)
 priv fn font_i16_be(b: [u8], off: u64) -> i16 {
     let u = font_u16_be(b, off)
     if u >= 0x8000u16 {
@@ -386,6 +388,7 @@ priv fn font_i16_be(b: [u8], off: u64) -> i16 {
     }
 }
 
+@inline(never)
 priv fn font_u32_be(b: [u8], off: u64) -> u32 {
     (b[off].to_u32() << 24)
         | (b[off + 1].to_u32() << 16)
@@ -2370,8 +2373,9 @@ priv fn ttf_pair_adjust_1000(ttf: ParsedTrueType, left_gid: u16, right_gid: u16,
 
 // For separately positioned glyphs keep the unrounded hmtx ratio
 // through shaping and correct the integer PDF /W entries in the TJ array.
+// Chrome rounds the font size down to 1/64 px before it takes the advances.
 priv fn font_subpixel_em(effective_size: f64) -> f64 {
-    effective_size
+    std.f64.floor(effective_size * (64.0 / 0.75) + 1.0e-9) * (0.75 / 64.0)
 }
 
 priv fn font_set_ascii_advances(mut entry: RegisteredTtf, size: f64, subpixel: bool) -> () {
@@ -3280,7 +3284,8 @@ priv fn font_register_ttf_internal(mut reg: FontRegistry, move input: FontInput,
     let fam_lower = font_clean_family_name(fam_orig)
     let is_mono = (parsed.metrics.flags & 1u32) != 0 || font_is_mono_name(fam_lower)
     let is_serif = !is_mono && font_is_serif_name(fam_lower)
-    let weight = if input.weight == 0 || (fam_was_empty && input.weight == 400) {
+    let use_parsed_weight = input.weight == 0 || (fam_was_empty && input.weight == 400 && input.weight_max == 0u16)
+    let weight = if use_parsed_weight {
         parsed.weight_class
     } else {
         input.weight
@@ -3994,7 +3999,7 @@ pub fn FontRegistry.normal_line_height_pt(reg: FontRegistry, font_id: u32, font_
         if total_pt > 0.0 { total_pt } else { font_size * 1.2 }
     } else {
         let raw = ((m.ascent.to_f64() - m.descent.to_f64() + m.line_gap.to_f64()) / 1000.0) * font_size
-        std.f64.max(raw, font_size * 1.2)
+        f64_max(raw, font_size * 1.2)
     }
 }
 
@@ -4017,11 +4022,11 @@ pub fn FontRegistry.underline_thickness_pt(reg: FontRegistry, font_id: u32, font
         if idx < reg.ttfs.len() {
             let ut = reg.ttfs[idx].ttf.underline_thickness
             if ut > 0 {
-                return std.f64.max(0.5, (ut.to_f64() / 1000.0) * font_size)
+                return f64_max(0.5, (ut.to_f64() / 1000.0) * font_size)
             }
         }
     }
-    std.f64.max(0.5, font_size * 0.065)
+    f64_max(0.5, font_size * 0.065)
 }
 
 pub fn FontRegistry.ex_pt(reg: FontRegistry, font_id: u32, font_size: f64) -> f64 {
@@ -5490,8 +5495,8 @@ pub fn FontRegistry.subset_glyph_unicode(reg: FontRegistry, font_id: u32, gid: u
 }
 
 priv fn band_seg_update(x0: f64, y0: f64, x1: f64, y1: f64, btop: f64, bbot: f64, mut hit: bool, mut min_x: f64, mut max_x: f64) -> () {
-    let lo_y = std.f64.min(y0, y1)
-    let hi_y = std.f64.max(y0, y1)
+    let lo_y = f64_min(y0, y1)
+    let hi_y = f64_max(y0, y1)
     if hi_y < btop || lo_y > bbot { return }
     if y0 >= btop && y0 <= bbot {
         if !hit || x0 < min_x { min_x = x0 }

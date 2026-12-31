@@ -82,6 +82,20 @@ public sealed class BloodPdfEngineTests
         return pdfBytes;
     }
 
+    [Theory]
+    [InlineData("display:grid")]
+    [InlineData("display:table")]
+    [InlineData("float:left")]
+    [InlineData("position:absolute")]
+    public void RendersLayoutsNestedToTheDepthLimit(string style)
+    {
+        const int depth = 120;
+        var html = string.Concat(Enumerable.Repeat($"<div style=\"{style}\">t ", depth))
+            + string.Concat(Enumerable.Repeat("</div>", depth));
+        using var engine = new BloodPdfEngine();
+        AssertValidPdf17(engine.Render(html));
+    }
+
     [Fact]
     public void EngineLoadsEmbeddedZeroImportWasm()
     {

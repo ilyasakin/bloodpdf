@@ -106,6 +106,7 @@ pub struct ResolvedPageStyle {
 // Low-Level String & Lexer Helpers (prefixed css_ to avoid namespace clashes)
 // ============================================================================
 
+@inline(never)
 priv fn css_slice(s: str, a: u64, b: u64) -> str {
     if a >= b || a >= s.len() {
         return ""
@@ -554,7 +555,7 @@ priv fn css_eval_color_calc(s: str) -> Option<(f64, bool)> {
 priv fn css_parse_alpha_f64(s: str) -> Option<f64> {
     let .Some((v, is_pct)) = css_eval_color_calc(s) else { return .None }
     let a = if is_pct { v / 100.0 } else { v }
-    .Some(std.f64.clamp(a, 0.0, 1.0))
+    .Some(f64_clamp(a, 0.0, 1.0))
 }
 
 priv fn css_parse_alpha(s: str) -> Option<u8> {
@@ -747,8 +748,8 @@ priv fn css_xyz_d50_to_lab(x50: f64, y50: f64, z50: f64) -> (f64, f64, f64) {
 
 priv fn css_hsl_to_srgb_f64(h_deg: f64, s_in: f64, l_in: f64) -> (f64, f64, f64) {
     let h = std.f64.rem_euclid(h_deg, 360.0) / 360.0
-    let s = std.f64.clamp(s_in, 0.0, 1.0)
-    let l = std.f64.clamp(l_in, 0.0, 1.0)
+    let s = f64_clamp(s_in, 0.0, 1.0)
+    let l = f64_clamp(l_in, 0.0, 1.0)
     if s == 0.0 { return (l, l, l) }
     let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s }
     let p = 2.0 * l - q
@@ -756,8 +757,8 @@ priv fn css_hsl_to_srgb_f64(h_deg: f64, s_in: f64, l_in: f64) -> (f64, f64, f64)
 }
 
 priv fn css_srgb_f64_to_hsl(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
-    let mx = std.f64.max(r, std.f64.max(g, b))
-    let mn = std.f64.min(r, std.f64.min(g, b))
+    let mx = f64_max(r, f64_max(g, b))
+    let mn = f64_min(r, f64_min(g, b))
     let d = mx - mn
     let l = (mx + mn) * 0.5
     if d <= 1.0e-10 { return (0.0, 0.0, l) }
@@ -773,8 +774,8 @@ priv fn css_srgb_f64_to_hsl(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
 }
 
 priv fn css_hwb_to_srgb_f64(h_deg: f64, w_in: f64, b_in: f64) -> (f64, f64, f64) {
-    let w = std.f64.clamp(w_in, 0.0, 1.0)
-    let b = std.f64.clamp(b_in, 0.0, 1.0)
+    let w = f64_clamp(w_in, 0.0, 1.0)
+    let b = f64_clamp(b_in, 0.0, 1.0)
     if w + b >= 1.0 {
         let g = w / (w + b)
         return (g, g, g)
@@ -786,8 +787,8 @@ priv fn css_hwb_to_srgb_f64(h_deg: f64, w_in: f64, b_in: f64) -> (f64, f64, f64)
 
 priv fn css_srgb_f64_to_hwb(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
     let (h, _, _) = css_srgb_f64_to_hsl(r, g, b)
-    let w = std.f64.min(r, std.f64.min(g, b))
-    let bl = 1.0 - std.f64.max(r, std.f64.max(g, b))
+    let w = f64_min(r, f64_min(g, b))
+    let bl = 1.0 - f64_max(r, f64_max(g, b))
     (h, w, bl)
 }
 
@@ -915,13 +916,13 @@ priv fn css_parse_lab_like_lin(kind: u8, s0: str, s1: str, s2: str, alpha: f64) 
     let is_polar = (kind & 1u8) != 0u8
     let is_ok = kind < 2u8
     let l = if is_ok {
-        std.f64.clamp(if lp { lv / 100.0 } else { lv }, 0.0, 1.0)
+        f64_clamp(if lp { lv / 100.0 } else { lv }, 0.0, 1.0)
     } else {
-        std.f64.clamp(lv, 0.0, 100.0)
+        f64_clamp(lv, 0.0, 100.0)
     }
     let (a, b) = if is_polar {
         let .Some(h_deg) = css_parse_angle_deg(s2) else { return .None }
-        let c = std.f64.max(0.0, if p1 { if is_ok { v1 * 0.4 / 100.0 } else { v1 * 1.5 } } else { v1 })
+        let c = f64_max(0.0, if p1 { if is_ok { v1 * 0.4 / 100.0 } else { v1 * 1.5 } } else { v1 })
         let hr = h_deg * std.f64.PI / 180.0
         (c * std.f64.cos(hr), c * std.f64.sin(hr))
     } else {
@@ -1119,8 +1120,8 @@ priv fn css_mix_two_lin_colors_space(ca: CssLinColor, cb: CssLinColor, w1: f64, 
         if cs_id == 0 {
             return .Some(CssLinColor { lr: r1 * pw1 + r2 * pw2, lg: g1 * pw1 + g2 * pw2, lb: b1 * pw1 + b2 * pw2, a: out_alpha, is_srgb: true })
         }
-        let cr1 = std.f64.clamp(r1, 0.0, 1.0); let cg1 = std.f64.clamp(g1, 0.0, 1.0); let cb1 = std.f64.clamp(b1, 0.0, 1.0)
-        let cr2 = std.f64.clamp(r2, 0.0, 1.0); let cg2 = std.f64.clamp(g2, 0.0, 1.0); let cb2 = std.f64.clamp(b2, 0.0, 1.0)
+        let cr1 = f64_clamp(r1, 0.0, 1.0); let cg1 = f64_clamp(g1, 0.0, 1.0); let cb1 = f64_clamp(b1, 0.0, 1.0)
+        let cr2 = f64_clamp(r2, 0.0, 1.0); let cg2 = f64_clamp(g2, 0.0, 1.0); let cb2 = f64_clamp(b2, 0.0, 1.0)
         let (sr, sg, sb) = if cs_id == 2 {
             let (h1, s1, l1) = css_srgb_f64_to_hsl(cr1, cg1, cb1)
             let (h2, s2, l2) = css_srgb_f64_to_hsl(cr2, cg2, cb2)
@@ -2058,12 +2059,12 @@ priv fn css_unit_to_pt_cq(val: f64, unit_lower: str, em_pt: f64, rem_pt: f64, vw
         12 => rlh_pt
         13 | 24 | 26 | 30 | 32 | 36 | 38 | 42 => vw_pt / 100.0
         14 | 25 | 27 | 31 | 33 | 37 | 39 | 43 => vh_pt / 100.0
-        15 | 28 | 34 | 40 => std.f64.min(vw_pt, vh_pt) / 100.0
-        16 | 29 | 35 | 41 => std.f64.max(vw_pt, vh_pt) / 100.0
+        15 | 28 | 34 | 40 => f64_min(vw_pt, vh_pt) / 100.0
+        16 | 29 | 35 | 41 => f64_max(vw_pt, vh_pt) / 100.0
         18 | 20 => eff_cqw / 100.0
         19 | 21 => eff_cqh / 100.0
-        22 => std.f64.min(eff_cqw, eff_cqh) / 100.0
-        23 => std.f64.max(eff_cqw, eff_cqh) / 100.0
+        22 => f64_min(eff_cqw, eff_cqh) / 100.0
+        23 => f64_max(eff_cqw, eff_cqh) / 100.0
         44 => if cap_pt > 0.0 { cap_pt } else { em_pt * 0.7 }
         45 => rem_pt * 0.7
         46 => em_pt
@@ -2475,7 +2476,7 @@ priv fn css_calc_size(calc: CalcSize, size: Option<f64>, percent_base: f64) -> O
     }
     let .Some(v) = css_calc_parse_expr(mut p) else { return .None }
     if p.pos != p.src.len() || v.is_number { return .None }
-    .Some(std.f64.max(0.0, v.pt))
+    .Some(f64_max(0.0, v.pt))
 }
 
 priv fn parse_calc_expr_cq(raw: str, em_pt: f64, rem_pt: f64, vw_pt: f64, vh_pt: f64, ch_pt: f64, lh_pt: f64, rlh_pt: f64, cqw_pt: f64, cqh_pt: f64, ex_pt: f64 = 0.0, cap_pt: f64 = 0.0) -> Option<Length> {
@@ -2639,6 +2640,11 @@ priv struct CssNodePropStore {
     lens: Vec<u32>
     kv: Vec<str>
     prop_defs: Vec<CssPropertyDef>
+    // While a pseudo-element is styled, the store holds its custom properties in place of its
+    // element's: those of the element, that it inherits from
+    element_kv: Option<Vec<str>> = .None
+    // Or, if it sets none, the element's, without the registered ones that don't inherit
+    only_inherited: bool = false
 }
 
 priv fn CssNodePropStore.new() -> CssNodePropStore {
@@ -2646,8 +2652,13 @@ priv fn CssNodePropStore.new() -> CssNodePropStore {
 }
 
 priv fn CssNodePropStore.lookup_def(st: CssNodePropStore, name: str) -> Option<CssPropertyDef> {
+    // Registered names often share a long prefix, so most are told apart by their last byte.
+    let n = name.len()
+    if n == 0 { return .None }
+    let last = name.byte(n - 1)
     for i in 0..st.prop_defs.len() {
-        if st.prop_defs[i].name == name { return .Some(st.prop_defs[i].clone()) }
+        let d = st.prop_defs[i]
+        if d.name.len() == n && d.name.byte(n - 1) == last && d.name == name { return .Some(d.clone()) }
     }
     .None
 }
@@ -2796,7 +2807,7 @@ priv fn css_lookup_var_in_chain(nodes: [DomNode], node_id: u32, node_props: CssN
     }
     if node_props.lookup_def(name) is .Some(def) {
         if !def.inherits {
-            if node_props.get_own(node_id, name) is .Some(s) {
+            if !node_props.only_inherited && node_props.get_own(node_id, name) is .Some(s) {
                 if s != "__css_invalid_var__" {
                     return .Some(s)
                 }
@@ -2985,7 +2996,14 @@ priv fn css_resolve_var_core(
                 let resolved_opt: Option<str> = if found_opt is .Some(found) {
                     let next_vis = visited.clone()
                     next_vis.push(var_name.clone())
-                    css_resolve_var_core(found, flat_kv, nodes, node_id, node_props, next_vis, mut inner_cycle, mut budget, depth + 1)
+                    let res = css_resolve_var_core(found, flat_kv, nodes, node_id, node_props, next_vis, mut inner_cycle, mut budget, depth + 1)
+                    // The value can turn out to be a keyword, from a fallback.
+                    if node_id != DOM_NONE && css_has_var_call(found) && res is .Some(val) {
+                        let v = css_custom_prop_keyword_value(nodes, node_id, node_props, var_name, val)
+                        if v == "__css_invalid_var__" { .None } else { .Some(v) }
+                    } else {
+                        res
+                    }
                 } else {
                     .None
                 }
@@ -3774,7 +3792,7 @@ priv fn css_supports_decl(prop: str, raw_val: str) -> bool {
         return packed_str_has(";normal;tabular-nums;inherit;initial;unset;", v)
     }
     let known = css_decl_prop_id(p) >= 0 || packed_str_has(CSS_BDR_PROPS, p)
-        || packed_str_has(";inline-size;block-size;min-inline-size;max-inline-size;min-block-size;max-block-size;background-clip;-webkit-background-clip;box-decoration-break;-webkit-box-decoration-break;text-underline-offset;anchor-name;all;", p)
+        || packed_str_has(";inline-size;block-size;min-inline-size;max-inline-size;min-block-size;max-block-size;background-clip;-webkit-background-clip;box-decoration-break;-webkit-box-decoration-break;text-underline-offset;anchor-name;text-wrap;text-wrap-mode;all;", p)
     if !known { return false }
     if css_has_var_call(val) || v == "inherit" || v == "initial" || v == "unset" || v == "revert" || v == "revert-layer" {
         return true
@@ -4733,7 +4751,10 @@ priv fn css_parse_font_face(body: str) -> Option<FontFaceRule> {
         } else if d.property == "font-weight" {
             let toks = css_split_ws_tokens(d.value)
             if toks.len() == 1u64 {
-                if css_parse_font_face_weight_tok(toks[0]) is .Some(w) {
+                if std.text.ascii_lower_str(toks[0].trim()) == "auto" {
+                    weight = 400u16
+                    weight_max = 400u16
+                } else if css_parse_font_face_weight_tok(toks[0]) is .Some(w) {
                     weight = w
                     weight_max = w
                 }
@@ -8486,7 +8507,7 @@ priv fn css_parse_filters(raw: str, current: Color, ctx: CssEvalCtx) -> Option<V
             0 | 1 | 2 | 3 | 4 | 5 | 6 => {
                 let .Some(v) = css_parse_filter_num_or_pct(inner, 1.0) else { return .None }
                 if v < 0.0 { return .None }
-                let vc = std.f64.clamp(v, 0.0, 1.0)
+                let vc = f64_clamp(v, 0.0, 1.0)
                 css_push_filter(mut ops, match fid {
                     0 => FilterOp.Opacity { amount: vc }
                     1 => FilterOp.Grayscale { amount: vc }
@@ -8526,7 +8547,7 @@ priv fn css_parse_filters(raw: str, current: Color, ctx: CssEvalCtx) -> Option<V
                     }
                 }
                 if lens.len() < 2 || lens.len() > 3 { return .None }
-                let blur = if lens.len() >= 3 { std.f64.max(0.0, lens[2]) } else { 0.0 }
+                let blur = if lens.len() >= 3 { f64_max(0.0, lens[2]) } else { 0.0 }
                 if drop_shadow_cnt < CSS_MAX_DROP_SHADOW_OPS {
                     drop_shadow_cnt += 1u32
                     css_push_filter(mut ops, FilterOp.DropShadow {
@@ -10341,11 +10362,11 @@ priv fn css_apply_border_image(mut style: ComputedStyle, val: str, v_lower: str,
             let tl = tok.trim()
             if tl.ends_with("%") {
                 if css_parse_f64(css_slice(tl, 0, tl.len() - 1)) is .Some(p) {
-                    slice_val = std.f64.clamp(p, 0.0, 100.0)
+                    slice_val = f64_clamp(p, 0.0, 100.0)
                     slice_pct = true
                 }
             } else if css_parse_f64(tl) is .Some(n) {
-                slice_val = std.f64.max(0.0, n)
+                slice_val = f64_max(0.0, n)
                 slice_pct = false
             }
             break
@@ -10443,11 +10464,15 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
         return false
     }
     if prop == "text-wrap" || prop == "text-wrap-mode" {
-        let want_wrap: Option<bool> = match packed_str_idx(";wrap;balance;pretty;stable;initial;nowrap;inherit;unset;", v_lower) {
-            0 | 1 | 2 | 3 | 4 => .Some(true)
-            5 => .Some(false)
-            6 | 7 => .Some(parent.white_space != WhiteSpace.Nowrap && parent.white_space != WhiteSpace.Pre)
-            _ => .None
+        let want_wrap: Option<bool> = if prop == "text-wrap" && v_lower == "auto" {
+            .Some(true)
+        } else {
+            match packed_str_idx(";wrap;balance;pretty;stable;initial;nowrap;inherit;unset;", v_lower) {
+                0 | 1 | 2 | 3 | 4 => .Some(true)
+                5 => .Some(false)
+                6 | 7 => .Some(parent.white_space != WhiteSpace.Nowrap && parent.white_space != WhiteSpace.Pre)
+                _ => .None
+            }
         }
         if want_wrap is .Some(do_wrap) {
             style.white_space = if do_wrap {
@@ -10606,11 +10631,11 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
         8 => {
             if v_lower.ends_with("%") {
                 if css_parse_f64(css_slice(v_lower, 0, v_lower.len() - 1)) is .Some(o) {
-                    style.opacity = std.f64.clamp(o / 100.0, 0.0, 1.0)
+                    style.opacity = f64_clamp(o / 100.0, 0.0, 1.0)
                     true
                 } else { false }
             } else if css_parse_f64(v_lower) is .Some(o) {
-                style.opacity = std.f64.clamp(o, 0.0, 1.0)
+                style.opacity = f64_clamp(o, 0.0, 1.0)
                 true
             } else { false }
         }
@@ -10706,7 +10731,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
                 true
             } else if css_parse_f64(v_lower) is .Some(fw_n) {
                 if fw_n >= 1.0 && fw_n <= 1000.0 {
-                    style.font_weight = std.f64.clamp(fw_n, 100.0, 900.0).to_u16()
+                    style.font_weight = f64_clamp(fw_n, 100.0, 900.0).to_u16()
                     true
                 } else { false }
             } else { false }
@@ -11594,7 +11619,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
                         clean.push(BoxShadow {
                             offset_x: sh.offset_x
                             offset_y: sh.offset_y
-                            blur: std.f64.max(0.0, sh.blur)
+                            blur: f64_max(0.0, sh.blur)
                             spread: 0.0
                             color: sh.color
                             inset: false
@@ -12335,8 +12360,9 @@ priv fn css_own_font_weight(style: ComputedStyle, parent: ComputedStyle, matched
 // `revert` act as `inherit` (custom properties inherit unless registered with inherits: false, then
 // they act as `initial`). Tailwind v4 writes `--tw-gradient-via-stops: initial` and reads it as
 // `var(--tw-gradient-via-stops, <fallback>)`.
-priv fn css_custom_prop_keyword_value(tree: DomTree, node_id: u32, node_props: CssNodePropStore, name: str, value: str, inherit_from_self: bool = false) -> str {
+priv fn css_custom_prop_keyword_value(nodes: [DomNode], node_id: u32, node_props: CssNodePropStore, name: str, value: str) -> str {
     let v = value.trim()
+    if v.len() < 5 || v.len() > 7 { return value.clone() }
     let is_initial = std.text.eq_ignore_ascii_case(v, "initial")
     let is_inherit = std.text.eq_ignore_ascii_case(v, "inherit")
     let is_unset = std.text.eq_ignore_ascii_case(v, "unset") || std.text.eq_ignore_ascii_case(v, "revert")
@@ -12351,10 +12377,13 @@ priv fn css_custom_prop_keyword_value(tree: DomTree, node_id: u32, node_props: C
         }
         return "__css_invalid_var__"
     }
-    let par = if inherit_from_self {
-        node_id
-    } else if node_id.to_u64() < tree.nodes.len() {
-        tree.nodes[node_id.to_u64()].parent
+    if node_props.element_kv is .Some(kv) {
+        if css_kv_get(kv.view_of(), name) is .Some(s) { return s }
+    }
+    let par = if node_props.element_kv.is_some() && non_inherited {
+        DOM_NONE
+    } else if node_id.to_u64() < nodes.len() {
+        nodes[node_id.to_u64()].parent
     } else {
         DOM_NONE
     }
@@ -12364,7 +12393,7 @@ priv fn css_custom_prop_keyword_value(tree: DomTree, node_id: u32, node_props: C
         }
         return "__css_invalid_var__"
     }
-    css_lookup_var_in_chain(tree.nodes, par, node_props, name) ?? "__css_invalid_var__"
+    css_lookup_var_in_chain(nodes, par, node_props, name) ?? "__css_invalid_var__"
 }
 
 priv fn css_apply_matched_list(
@@ -12383,7 +12412,6 @@ priv fn css_apply_matched_list(
     mut svg_decls: Vec<(str, str)>,
     collect_svg: bool,
     ch_faces: FontChFaces,
-    inherit_from_self: bool = false,
 ) -> bool {
     if matched.is_empty() {
         return false
@@ -12429,7 +12457,7 @@ priv fn css_apply_matched_list(
     let raw_kv: Vec<str> = []
     for i in 0..matched.len() {
         if matched[i].property.starts_with("--") {
-            css_kv_set(mut raw_kv, matched[i].property.clone(), css_custom_prop_keyword_value(tree, node_id, node_props, matched[i].property, matched[i].value, inherit_from_self))
+            css_kv_set(mut raw_kv, matched[i].property.clone(), css_custom_prop_keyword_value(tree.nodes, node_id, node_props, matched[i].property, matched[i].value))
         }
     }
     let defined_custom_props = !raw_kv.is_empty()
@@ -12446,8 +12474,15 @@ priv fn css_apply_matched_list(
             let budget = css_var_budget_new()
             let res_opt = css_resolve_var_core(raw_kv[ki + 1], empty_kv, tree.nodes, node_id, node_props, vis, mut cyc, mut budget, 0)
             let valid_res: Option<str> = match res_opt {
-                .Some(rv) => {
-                    if node_props.lookup_def(k) is .Some(pdef) {
+                .Some(raw) => {
+                    let rv = if css_has_var_call(raw_kv[ki + 1]) {
+                        css_custom_prop_keyword_value(tree.nodes, node_id, node_props, k, raw)
+                    } else {
+                        raw
+                    }
+                    if rv == "__css_invalid_var__" {
+                        .Some(rv)
+                    } else if node_props.lookup_def(k) is .Some(pdef) {
                         if css_validate_property_syntax(pdef.syntax, rv, vw_pt, vh_pt) {
                             .Some(rv)
                         } else {
@@ -12477,9 +12512,13 @@ priv fn css_apply_matched_list(
     if collect_svg && tree.nodes[node_id.to_u64()].is_svg {
         for i in 0..matched.len() {
             let p = matched[i].property
-            if packed_str_has(CSS_SVG_CASCADE_PROPS, p) {
+            if p == "all" || p == "mask-mode" || packed_str_has(CSS_SVG_CASCADE_PROPS, p) {
                 let resolved_val = if css_has_var_call(matched[i].value) {
-                    css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props) ?? "unset"
+                    let resolved = css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props) ?? "unset"
+                    // For masks: if the value can't be read, it still takes back what was set before. An expression
+                    // can be a valid value that isn't supported, but not for paint.
+                    if !resolved.contains("(") || packed_str_has(";fill;stroke;color;", p) { svg_decls.push(("var()", p.clone())) }
+                    resolved
                 } else {
                     matched[i].value.clone()
                 }
@@ -12722,7 +12761,9 @@ priv fn css_apply_pseudo_matched_list(
     let dummy_svg: Vec<(str, str)> = []
     let own_cp = for m in matched { if m.property.starts_with("--") { break true } } else { false }
     if !own_cp {
-        let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg, false, ch_faces, true)
+        node_props.only_inherited = true
+        let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg, false, ch_faces)
+        node_props.only_inherited = false
         return
     }
     let saved = node_props.get_all(node_id)
@@ -12744,8 +12785,9 @@ priv fn css_apply_pseudo_matched_list(
         }
         k += 2u64
     }
-    let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg, false, ch_faces, true)
-    node_props.set(node_id, saved.view_of())
+    node_props.element_kv = .Some(move saved)
+    let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg, false, ch_faces)
+    if std.mem.take(mut node_props.element_kv) is .Some(kv) { node_props.set(node_id, kv.view_of()) }
 }
 
 // HTML "rules for parsing dimension values" ("100", "100px", "50%", "100pt"): a length in px
@@ -12793,6 +12835,7 @@ priv fn css_push_pres_decl(mut matched: Vec<CssMatchedDecl>, prop: str, val: str
     })
 }
 
+@inline(never)
 priv fn css_push_pres(mut matched: Vec<CssMatchedDecl>, prop: str, val: str, mut di: u32) {
     css_push_pres_decl(mut matched, prop, val, di)
     di += 1
@@ -13733,7 +13776,9 @@ priv fn css_compute_single_element(
         pfc.line_height_is_mult = false
         pfc.line_height_is_normal = false
         if !matched_footnote_call.is_empty() {
-            css_apply_pseudo_matched_list(mut pfc, parent_style, mut matched_footnote_call, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, ch_faces)
+            // The call takes the place of the footnote, so it inherits from the footnote's parent.
+            let call_parent = if tree.nodes[node_id.to_u64()].parent == DOM_NONE { node_id } else { tree.nodes[node_id.to_u64()].parent }
+            css_apply_pseudo_matched_list(mut pfc, parent_style, mut matched_footnote_call, tree, call_parent, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, ch_faces)
         }
         let fc_sid = pool.intern(move pfc)
         footnote_call_styles.insert(node_id, fc_sid)
@@ -14730,21 +14775,21 @@ priv fn resolve_page_cascade(
     if lc.margin_right is .Some(m) { res.margin_right = m.resolve(res.width) }
     if lc.margin_bottom is .Some(m) { res.margin_bottom = m.resolve(res.height) }
     if lc.margin_left is .Some(m) { res.margin_left = m.resolve(res.width) }
-    if lc.padding_top is .Some(pt) { res.padding_top = std.f64.max(0.0, pt.resolve(res.width)) }
-    if lc.padding_right is .Some(pr) { res.padding_right = std.f64.max(0.0, pr.resolve(res.width)) }
-    if lc.padding_bottom is .Some(pb) { res.padding_bottom = std.f64.max(0.0, pb.resolve(res.width)) }
-    if lc.padding_left is .Some(pl) { res.padding_left = std.f64.max(0.0, pl.resolve(res.width)) }
-    if lc.box_width is .Some(bw) { res.box_width = .Some(std.f64.max(0.0, bw.resolve(res.width))) }
-    if lc.box_height is .Some(bh) { res.box_height = .Some(std.f64.max(0.0, bh.resolve(res.height))) }
+    if lc.padding_top is .Some(pt) { res.padding_top = f64_max(0.0, pt.resolve(res.width)) }
+    if lc.padding_right is .Some(pr) { res.padding_right = f64_max(0.0, pr.resolve(res.width)) }
+    if lc.padding_bottom is .Some(pb) { res.padding_bottom = f64_max(0.0, pb.resolve(res.width)) }
+    if lc.padding_left is .Some(pl) { res.padding_left = f64_max(0.0, pl.resolve(res.width)) }
+    if lc.box_width is .Some(bw) { res.box_width = .Some(f64_max(0.0, bw.resolve(res.width))) }
+    if lc.box_height is .Some(bh) { res.box_height = .Some(f64_max(0.0, bh.resolve(res.height))) }
     css_finish_margin_boxes(mut res, stylesheet.page_root.view_of())
     // PAG-17: Blink ResolvePageBoxGeometry (pagination_utils.cc:150-191)
-    let bdr_l = if res.border_left.style == BorderStyle.None || res.border_left.style == BorderStyle.Hidden { 0.0 } else { std.f64.max(0.0, res.border_left.width) }
-    let bdr_r = if res.border_right.style == BorderStyle.None || res.border_right.style == BorderStyle.Hidden { 0.0 } else { std.f64.max(0.0, res.border_right.width) }
-    let bdr_t = if res.border_top.style == BorderStyle.None || res.border_top.style == BorderStyle.Hidden { 0.0 } else { std.f64.max(0.0, res.border_top.width) }
-    let bdr_b = if res.border_bottom.style == BorderStyle.None || res.border_bottom.style == BorderStyle.Hidden { 0.0 } else { std.f64.max(0.0, res.border_bottom.width) }
+    let bdr_l = if res.border_left.style == BorderStyle.None || res.border_left.style == BorderStyle.Hidden { 0.0 } else { f64_max(0.0, res.border_left.width) }
+    let bdr_r = if res.border_right.style == BorderStyle.None || res.border_right.style == BorderStyle.Hidden { 0.0 } else { f64_max(0.0, res.border_right.width) }
+    let bdr_t = if res.border_top.style == BorderStyle.None || res.border_top.style == BorderStyle.Hidden { 0.0 } else { f64_max(0.0, res.border_top.width) }
+    let bdr_b = if res.border_bottom.style == BorderStyle.None || res.border_bottom.style == BorderStyle.Hidden { 0.0 } else { f64_max(0.0, res.border_bottom.width) }
     if res.box_width is .Some(bw_spec) {
         let h_chrome = bdr_l + bdr_r + res.padding_left + res.padding_right
-        let bbox_w = if res.box_sizing == BoxSizing.BorderBox { std.f64.max(bw_spec, h_chrome) } else { bw_spec + h_chrome }
+        let bbox_w = if res.box_sizing == BoxSizing.BorderBox { f64_max(bw_spec, h_chrome) } else { bw_spec + h_chrome }
         let ml = if res.margin_left_auto { 0.0 } else { res.margin_left }
         let mr = if res.margin_right_auto { 0.0 } else { res.margin_right }
         let extra_x = res.width - (bbox_w + ml + mr)
@@ -14764,7 +14809,7 @@ priv fn resolve_page_cascade(
     }
     if res.box_height is .Some(bh_spec) {
         let v_chrome = bdr_t + bdr_b + res.padding_top + res.padding_bottom
-        let bbox_h = if res.box_sizing == BoxSizing.BorderBox { std.f64.max(bh_spec, v_chrome) } else { bh_spec + v_chrome }
+        let bbox_h = if res.box_sizing == BoxSizing.BorderBox { f64_max(bh_spec, v_chrome) } else { bh_spec + v_chrome }
         let mt = if res.margin_top_auto { 0.0 } else { res.margin_top }
         let mb = if res.margin_bottom_auto { 0.0 } else { res.margin_bottom }
         let extra_y = res.height - (bbox_h + mt + mb)

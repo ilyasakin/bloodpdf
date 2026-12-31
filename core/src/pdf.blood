@@ -79,7 +79,7 @@ priv fn f64_to_milli(v: f64) -> i64 {
         return 0i64
     }
     let sf = if v < 0.0 { v * 1000.0 - 0.5 } else { v * 1000.0 + 0.5 }
-    std.f64.max(-MAX_POS_MILLI, std.f64.min(sf, MAX_POS_MILLI)).to_i64()
+    f64_max(-MAX_POS_MILLI, f64_min(sf, MAX_POS_MILLI)).to_i64()
 }
 
 priv fn push_num_milli(mut b: std.bytes.Bytes, m: i64) -> () {
@@ -327,6 +327,7 @@ priv fn push_bbox_i64(mut b: std.bytes.Bytes, x0: i64, y0: i64, x1: i64, y1: i64
     b.push_i64(y1)
 }
 
+@inline(never)
 priv fn push_xy_op(mut s: std.bytes.Bytes, x: f64, y: f64, op: str) -> () {
     push_num(mut s, x)
     s.push_byte(32u8)
@@ -334,6 +335,7 @@ priv fn push_xy_op(mut s: std.bytes.Bytes, x: f64, y: f64, op: str) -> () {
     s.push_str(op)
 }
 
+@inline(never)
 priv fn push_rect_op(mut s: std.bytes.Bytes, x: f64, y: f64, w: f64, h: f64, op: str) -> () {
     push_num(mut s, x)
     s.push_byte(32u8)
@@ -876,7 +878,7 @@ priv fn tracker_new_deferred() -> PageResourceTracker {
 }
 
 priv fn clamp_alpha_milli(a: f64) -> u16 {
-    let clamped = std.f64.clamp(a, 0.0, 1.0)
+    let clamped = f64_clamp(a, 0.0, 1.0)
     let m = (clamped * 1000.0 + 0.5).to_u64()
     if m > 1000 { 1000u16 } else { m.to_u16() }
 }
@@ -993,7 +995,7 @@ priv fn sample_stops_left(stops: [GradientStop], t: f64) -> Color {
 
 // Normalizes stops into [0, 1] and expands repeating gradients across [0, max_t] (renormalized to [0, 1])
 priv fn expand_gradient_stops_range(stops: [GradientStop], repeating: bool, line_length: f64, max_t_in: f64) -> Vec<GradientStop> {
-    let max_t = std.f64.max(1.0, max_t_in)
+    let max_t = f64_max(1.0, max_t_in)
     let n = stops.len()
     let raw: Vec<GradientStop> = Vec.with_capacity<GradientStop>(n)
     for i in 0..n { raw.push(stops[i]) }
@@ -1087,7 +1089,7 @@ priv fn expand_gradient_stops_range(stops: [GradientStop], repeating: bool, line
             out.push(GradientStop { offset: 1.0, color: cur.color })
         } else {
             let adj_off = if cur.offset <= prev_off + 0.0001 {
-                std.f64.min(prev_off + 0.0002, 0.9997)
+                f64_min(prev_off + 0.0002, 0.9997)
             } else {
                 cur.offset
             }
@@ -1149,7 +1151,7 @@ priv fn emit_gradient_function(mut w: PdfWriter, stops: [GradientStop], is_alpha
     while b_idx + 1 < n {
         if b_idx > 1 { st.push_byte(32u8) }
         // Keep the narrow transition inserted for hard stops distinct in the PDF.
-        push_num_prec(mut st, std.f64.clamp(stops[b_idx].offset, 0.0, 1.0), 1000000.0, 1000000u64, 100000u64, false)
+        push_num_prec(mut st, f64_clamp(stops[b_idx].offset, 0.0, 1.0), 1000000.0, 1000000u64, 100000u64, false)
         b_idx += 1
     }
     st.push_str("] /Encode [")
@@ -1311,8 +1313,8 @@ priv fn emit_linear_gradient_shading(
             if t < min_t { min_t = t }
             if t > max_t { max_t = t }
         }
-        let k_min = std.f64.max(-32.0, std.f64.floor(min_t))
-        let k_max = std.f64.min(32.0, std.f64.ceil(max_t))
+        let k_min = f64_max(-32.0, std.f64.floor(min_t))
+        let k_max = f64_min(32.0, std.f64.ceil(max_t))
         let n_reps_f = k_max - k_min
         if n_reps_f > 1.0 && n_reps_f <= 64.0 && (k_min < 0.0 || k_max > 1.0) {
             let base_stops = expand_gradient_stops(grad.stops.view_of(), false, line_length)
@@ -1393,6 +1395,22 @@ priv fn push_cm(mut s: std.bytes.Bytes, m: Matrix2D) {
     s.push_str(" cm\n")
 }
 
+// How many times a repeating radial gradient has to grow to cover the painted area.
+priv fn radial_repeat_reach(grad: RadialGradient, m: Matrix2D, r0: f64, rect: Rect, pad: f64) -> f64 {
+    let .Some(inv) = svg_matrix_inverse(m) else { return 1.0 }
+    let step = grad.rx - r0 - std.f64.hypot(grad.cx - grad.fx, grad.cy - grad.fy)
+    if step <= 0.0001 { return 1.0 }
+    let reach = 1.0
+    for (x, y) in [
+        (rect.x - pad, rect.y - pad), (rect.x + rect.w + pad, rect.y - pad),
+        (rect.x - pad, rect.y + rect.h + pad), (rect.x + rect.w + pad, rect.y + rect.h + pad),
+    ] {
+        let p = Matrix2D.apply(inv, Point { x, y })
+        reach = f64_max(reach, (std.f64.hypot(p.x - grad.fx, p.y - grad.fy) - r0) / step)
+    }
+    f64_min(reach, 64.0)
+}
+
 priv fn emit_radial_gradient_shading(
     mut w: PdfWriter,
     mut tr: PageResourceTracker,
@@ -1413,11 +1431,15 @@ priv fn emit_radial_gradient_shading(
         if grad.rx <= 0.0001 {
             return .None
         }
-        let stops = expand_gradient_stops(grad.stops.view_of(), grad.repeating, grad.rx)
-        if stops.len() < 2 { return .None }
         let safe_r0 = if grad.r0 > 0.0 { grad.r0 } else { 0.0 }
+        let reach = if grad.repeating { radial_repeat_reach(grad, m, safe_r0, rect, pad) } else { 1.0 }
+        let stops = expand_gradient_stops_range(grad.stops.view_of(), grad.repeating, grad.rx, reach)
+        if stops.len() < 2 { return .None }
         let fn_obj_id = emit_gradient_function(mut w, stops.view_of(), false)
-        let coords: [f64; 6] = [grad.fx, grad.fy, safe_r0, grad.cx, grad.cy, grad.rx]
+        let coords: [f64; 6] = [
+            grad.fx, grad.fy, safe_r0,
+            grad.fx + (grad.cx - grad.fx) * reach, grad.fy + (grad.cy - grad.fy) * reach, safe_r0 + (grad.rx - safe_r0) * reach,
+        ]
         let sh_obj_id = emit_shading_dict_obj(mut w, 3u8, false, coords, fn_obj_id)
         let sh_idx = tr.shading_obj_ids.len().to_u32()
         tr.shading_obj_ids.push(sh_obj_id)
@@ -1447,16 +1469,16 @@ priv fn emit_radial_gradient_shading(
         }
     } else {
         // CSS Images 3 §3.2.1 exact radial-gradient ending shape sizing
-        let dx_near = std.f64.min(std.f64.abs(cx_rel), std.f64.abs(rect.w - cx_rel))
-        let dx_far = std.f64.max(std.f64.abs(cx_rel), std.f64.abs(rect.w - cx_rel))
-        let dy_near = std.f64.min(std.f64.abs(cy_rel), std.f64.abs(rect.h - cy_rel))
-        let dy_far = std.f64.max(std.f64.abs(cy_rel), std.f64.abs(rect.h - cy_rel))
+        let dx_near = f64_min(std.f64.abs(cx_rel), std.f64.abs(rect.w - cx_rel))
+        let dx_far = f64_max(std.f64.abs(cx_rel), std.f64.abs(rect.w - cx_rel))
+        let dy_near = f64_min(std.f64.abs(cy_rel), std.f64.abs(rect.h - cy_rel))
+        let dy_far = f64_max(std.f64.abs(cy_rel), std.f64.abs(rect.h - cy_rel))
         let sqrt2 = 1.4142135623730951
         match grad.shape {
             RadialShape.Circle => {
                 let r = match grad.extent {
-                    RadialExtent.ClosestSide => std.f64.min(dx_near, dy_near)
-                    RadialExtent.FarthestSide => std.f64.max(dx_far, dy_far)
+                    RadialExtent.ClosestSide => f64_min(dx_near, dy_near)
+                    RadialExtent.FarthestSide => f64_max(dx_far, dy_far)
                     RadialExtent.ClosestCorner => std.f64.hypot(dx_near, dy_near)
                     RadialExtent.FarthestCorner | RadialExtent.Explicit => std.f64.hypot(dx_far, dy_far)
                 }
@@ -1475,16 +1497,16 @@ priv fn emit_radial_gradient_shading(
         fx_td = cx_td
         fy_td = cy_td
     }
-    let r0 = if grad.is_pct { grad.r0 * std.f64.max(rect.w, rect.h) } else { grad.r0 }
+    let r0 = if grad.is_pct { grad.r0 * f64_max(rect.w, rect.h) } else { grad.r0 }
 
     if rx <= 0.0001 || ry <= 0.0001 {
         return .None
     }
 
     let max_t = if grad.repeating {
-        let dx_f = std.f64.max(std.f64.abs(cx_rel), std.f64.abs(rect.w - cx_rel))
-        let dy_f = std.f64.max(std.f64.abs(cy_rel), std.f64.abs(rect.h - cy_rel))
-        std.f64.max(1.0, std.f64.hypot(dx_f / rx, dy_f / ry))
+        let dx_f = f64_max(std.f64.abs(cx_rel), std.f64.abs(rect.w - cx_rel))
+        let dy_f = f64_max(std.f64.abs(cy_rel), std.f64.abs(rect.h - cy_rel))
+        f64_max(1.0, std.f64.hypot(dx_f / rx, dy_f / ry))
     } else {
         1.0
     }
@@ -1521,8 +1543,8 @@ priv fn push_be_u16(mut buf: Vec<u8>, v: u16) -> () {
 }
 
 priv fn encode_coord16(v: f64, vmin: f64, vmax: f64) -> u16 {
-    let span = std.f64.max(1.0e-6, vmax - vmin)
-    let norm = std.f64.clamp((v - vmin) / span, 0.0, 1.0)
+    let span = f64_max(1.0e-6, vmax - vmin)
+    let norm = f64_clamp((v - vmin) / span, 0.0, 1.0)
     std.f64.floor(norm * 65535.0 + 0.5).to_u16()
 }
 
@@ -1641,8 +1663,8 @@ priv fn emit_conic_gradient_shading(
     let cy_rel = if grad.cy_is_pct { grad.cy * rect.h } else { grad.cy }
     let cx_pdf = rect.x + cx_rel
     let cy_pdf = page_h - (rect.y + cy_rel)
-    let dx_max = std.f64.max(std.f64.abs(cx_rel), std.f64.abs(rect.w - cx_rel))
-    let dy_max = std.f64.max(std.f64.abs(cy_rel), std.f64.abs(rect.h - cy_rel))
+    let dx_max = f64_max(std.f64.abs(cx_rel), std.f64.abs(rect.w - cx_rel))
+    let dy_max = f64_max(std.f64.abs(cy_rel), std.f64.abs(rect.h - cy_rel))
     let radius = std.f64.hypot(dx_max, dy_max) + 2.0
     if radius <= 0.1 { return .None }
 
@@ -1734,7 +1756,7 @@ priv fn push_elliptical_arc_cubics(
     let segs: u64 = if max_segs <= 1u64 {
         1u64
     } else {
-        let rmax = std.f64.max(rx, ry)
+        let rmax = f64_max(rx, ry)
         let raw_segs: u64 = if rmax <= 4.0 { 4u64 } else { 8u64 }
         if raw_segs > max_segs { max_segs } else { raw_segs }
     }
@@ -1811,13 +1833,13 @@ priv fn offset_rect(rect: Rect, delta: f64) -> Rect {
     Rect {
         x: rect.x - delta
         y: rect.y - delta
-        w: std.f64.max(0.0, rect.w + delta * 2.0)
-        h: std.f64.max(0.0, rect.h + delta * 2.0)
+        w: f64_max(0.0, rect.w + delta * 2.0)
+        h: f64_max(0.0, rect.h + delta * 2.0)
     }
 }
 
 priv fn adj_radius(v: f64, delta: f64) -> f64 {
-    if v <= 0.0 { 0.0 } else { std.f64.max(0.0, v + delta) }
+    if v <= 0.0 { 0.0 } else { f64_max(0.0, v + delta) }
 }
 
 priv fn offset_resolved_radii(r: CornerRadii, delta: f64) -> CornerRadii {
@@ -1858,10 +1880,10 @@ priv fn push_bevel_stroke_rect(
         let ox1 = rect.x + rect.w + hw
         let oy1 = page_h - (rect.y - hw)
         let oy0 = page_h - (rect.y + rect.h + hw)
-        let ix0 = std.f64.min(ox0 + width, (ox0 + ox1) * 0.5)
-        let ix1 = std.f64.max(ox1 - width, (ox0 + ox1) * 0.5)
-        let iy1 = std.f64.max(oy1 - width, (oy0 + oy1) * 0.5)
-        let iy0 = std.f64.min(oy0 + width, (oy0 + oy1) * 0.5)
+        let ix0 = f64_min(ox0 + width, (ox0 + ox1) * 0.5)
+        let ix1 = f64_max(ox1 - width, (ox0 + ox1) * 0.5)
+        let iy1 = f64_max(oy1 - width, (oy0 + oy1) * 0.5)
+        let iy0 = f64_min(oy0 + width, (oy0 + oy1) * 0.5)
         // Top (`re f`, tl_color)
         push_rgb_rg(mut s, tl_color)
         push_rect_op(mut s, ox0, iy1, ox1 - ox0, oy1 - iy1, " re f\n")
@@ -1880,7 +1902,7 @@ priv fn push_bevel_stroke_rect(
     let x1 = rect.x + rect.w + hw + pad
     let y0 = page_h - (rect.y + rect.h + hw) - pad
     let y1 = page_h - (rect.y - hw) + pad
-    let d = std.f64.min(x1 - x0, y1 - y0) * 0.5
+    let d = f64_min(x1 - x0, y1 - y0) * 0.5
     let pbl_x = x0 + d
     let pbl_y = y0 + d
     let ptr_x = x1 - d
@@ -1984,7 +2006,7 @@ priv fn f64_to_10k(v: f64) -> i64 {
         return 0i64
     }
     let sf = if v < 0.0 { v * 10000.0 - 0.5 } else { v * 10000.0 + 0.5 }
-    std.f64.max(-MAX_POS_10K, std.f64.min(sf, MAX_POS_10K)).to_i64()
+    f64_max(-MAX_POS_10K, f64_min(sf, MAX_POS_10K)).to_i64()
 }
 
 priv fn push_num_10k(mut b: std.bytes.Bytes, m: i64) -> () {
@@ -2087,7 +2109,7 @@ priv fn emit_fill_rect_solid(
 }
 
 priv fn corner_ellip_sd(dx: f64, dy: f64, rx: f64, ry: f64) -> f64 {
-    (std.f64.hypot(dx / rx, dy / ry) - 1.0) * std.f64.min(rx, ry)
+    (std.f64.hypot(dx / rx, dy / ry) - 1.0) * f64_min(rx, ry)
 }
 
 priv fn rrect_sdf_cov(
@@ -2118,9 +2140,9 @@ priv fn rrect_sdf_cov(
     } else if rbl_x > 0.01 && rbl_y > 0.01 && cx < x0 + rbl_x && cy > y1 - rbl_y {
         corner_ellip_sd(x0 + rbl_x - cx, cy - (y1 - rbl_y), rbl_x, rbl_y)
     } else {
-        std.f64.max(std.f64.max(x0 - cx, cx - x1), std.f64.max(y0 - cy, cy - y1))
+        f64_max(f64_max(x0 - cx, cx - x1), f64_max(y0 - cy, cy - y1))
     }
-    std.f64.clamp(0.5 - sd, 0.0, 1.0)
+    f64_clamp(0.5 - sd, 0.0, 1.0)
 }
 
 priv fn clamp_scaled_radii(
@@ -2134,19 +2156,19 @@ priv fn clamp_scaled_radii(
     if rr.is_zero() || w <= 0.0 || h <= 0.0 {
         return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     }
-    let tl_x = std.f64.max(0.0, rr.tl)
-    let tr_x = std.f64.max(0.0, rr.tr)
-    let br_x = std.f64.max(0.0, rr.br)
-    let bl_x = std.f64.max(0.0, rr.bl)
-    let tl_y = std.f64.max(0.0, rr.tl_y.to_f64())
-    let tr_y = std.f64.max(0.0, rr.tr_y.to_f64())
-    let br_y = std.f64.max(0.0, rr.br_y.to_f64())
-    let bl_y = std.f64.max(0.0, rr.bl_y.to_f64())
+    let tl_x = f64_max(0.0, rr.tl)
+    let tr_x = f64_max(0.0, rr.tr)
+    let br_x = f64_max(0.0, rr.br)
+    let bl_x = f64_max(0.0, rr.bl)
+    let tl_y = f64_max(0.0, rr.tl_y.to_f64())
+    let tr_y = f64_max(0.0, rr.tr_y.to_f64())
+    let br_y = f64_max(0.0, rr.br_y.to_f64())
+    let bl_y = f64_max(0.0, rr.bl_y.to_f64())
     let sc = 1.0
-    if tl_x + tr_x > w { sc = std.f64.min(sc, w / (tl_x + tr_x)) }
-    if bl_x + br_x > w { sc = std.f64.min(sc, w / (bl_x + br_x)) }
-    if tl_y + bl_y > h { sc = std.f64.min(sc, h / (tl_y + bl_y)) }
-    if tr_y + br_y > h { sc = std.f64.min(sc, h / (tr_y + br_y)) }
+    if tl_x + tr_x > w { sc = f64_min(sc, w / (tl_x + tr_x)) }
+    if bl_x + br_x > w { sc = f64_min(sc, w / (bl_x + br_x)) }
+    if tl_y + bl_y > h { sc = f64_min(sc, h / (tl_y + bl_y)) }
+    if tr_y + br_y > h { sc = f64_min(sc, h / (tr_y + br_y)) }
     (tl_x * sc * sx, tl_y * sc * sy, tr_x * sc * sx, tr_y * sc * sy, br_x * sc * sx, br_y * sc * sy, bl_x * sc * sx, bl_y * sc * sy)
 }
 
@@ -2268,7 +2290,7 @@ priv fn separable_blur_2d(src: [f64], w: u64, h: u64, sigma_x: f64, sigma_y: f64
         for y in 0..h { line_in[y] = horiz[y * w + x] }
         blur_1d_line(line_in.view_of(), mut line_out, mut line_tmp, h, sigma_y, ky.view_of(), ry)
         for y in 0..h {
-            let v = std.f64.floor(std.f64.clamp(line_out[y] * 255.0 + 0.5, 0.0, 255.0)).to_u8()
+            let v = std.f64.floor(f64_clamp(line_out[y] * 255.0 + 0.5, 0.0, 255.0)).to_u8()
             out[y * w + x] = v
         }
     }
@@ -2399,10 +2421,10 @@ priv fn compute_blur_grid(
     if bw <= 0.0 || bh <= 0.0 {
         return (bx0, by0, 0.0, 0.0, 0u64, 0u64, 0.0, 0.0)
     }
-    let max_dim = std.f64.max(bw, bh)
+    let max_dim = f64_max(bw, bh)
     let target_scale = 1.0 / 0.24
     let cap_px = if bw * bh <= 60000.0 { 1200.0 } else { 512.0 }
-    let scale = std.f64.clamp(std.f64.min(target_scale, cap_px / std.f64.max(1.0, max_dim)), 0.5, target_scale)
+    let scale = f64_clamp(f64_min(target_scale, cap_px / f64_max(1.0, max_dim)), 0.5, target_scale)
     let mw = std.num.max(2u64, std.f64.floor(bw * scale + 0.5).to_u64())
     let mh = std.num.max(2u64, std.f64.floor(bh * scale + 0.5).to_u64())
     (bx0, by0, bw, bh, mw, mh, mw.to_f64() / bw, mh.to_f64() / bh)
@@ -2429,10 +2451,10 @@ priv fn emit_fill_blurred_impl(
         emit_fill_rect_solid(mut w, mut tr, mut s, mut st, primary_rect, radii, color, page_h)
         return
     }
-    let gx0 = if is_inset { std.f64.min(primary_rect.x, outer_rect.x) } else { primary_rect.x }
-    let gy0 = if is_inset { std.f64.min(primary_rect.y, outer_rect.y) } else { primary_rect.y }
-    let gx1 = if is_inset { std.f64.max(primary_rect.x + primary_rect.w, outer_rect.x + outer_rect.w) } else { primary_rect.x + primary_rect.w }
-    let gy1 = if is_inset { std.f64.max(primary_rect.y + primary_rect.h, outer_rect.y + outer_rect.h) } else { primary_rect.y + primary_rect.h }
+    let gx0 = if is_inset { f64_min(primary_rect.x, outer_rect.x) } else { primary_rect.x }
+    let gy0 = if is_inset { f64_min(primary_rect.y, outer_rect.y) } else { primary_rect.y }
+    let gx1 = if is_inset { f64_max(primary_rect.x + primary_rect.w, outer_rect.x + outer_rect.w) } else { primary_rect.x + primary_rect.w }
+    let gy1 = if is_inset { f64_max(primary_rect.y + primary_rect.h, outer_rect.y + outer_rect.h) } else { primary_rect.y + primary_rect.h }
     let (bx0, by0, bw, bh, mw, mh, sx, sy) = compute_blur_grid(tr.ctm, gx0, gy0, gx1, gy1, sigma)
     if mw == 0u64 { return }
 
@@ -2521,7 +2543,7 @@ priv fn emit_stroke_rect(
             } else {
                 // Blink BoxBorderPainter: integer CSS-px outer/inner stripe width = floor((bw_px + 1) / 3)
                 let bw_px = std.f64.floor(width * (96.0 / 72.0) + 0.5)
-                let stripe = std.f64.max(1.0, std.f64.floor((bw_px + 1.0) / 3.0)) * 0.75
+                let stripe = f64_max(1.0, std.f64.floor((bw_px + 1.0) / 3.0)) * 0.75
                 let delta = (width - stripe) * 0.5
                 let outer_r = offset_rect(rect, delta)
                 let inner_r = offset_rect(rect, -delta)
@@ -2551,7 +2573,7 @@ priv fn emit_stroke_rect(
                 let oy_bot = page_h - (rect.y + rect.h + hw)
                 let ow = ox1 - ox0
                 let oh = oy_top - oy_bot
-                let bw = std.f64.min(width, std.f64.min(ow * 0.5, oh * 0.5))
+                let bw = f64_min(width, f64_min(ow * 0.5, oh * 0.5))
                 let bh = bw * 0.5
                 // Top: outer c1, inner c2
                 push_filled_rect_rgb(mut s, c1, ox0, oy_top - bh, ow, bh)
@@ -2590,7 +2612,7 @@ priv fn emit_stroke_rect(
                 let oy_top = page_h - (rect.y - hw)
                 let oy_bot = page_h - (rect.y + rect.h + hw)
                 let ow = ox1 - ox0
-                let bw = std.f64.min(width, std.f64.min(ow * 0.5, (oy_top - oy_bot) * 0.5))
+                let bw = f64_min(width, f64_min(ow * 0.5, (oy_top - oy_bot) * 0.5))
                 push_filled_rect_rgb(mut s, c1, ox0, oy_top - bw, ow, bw)
                 push_filled_rect_rgb(mut s, c2, ox0, oy_bot, ow, bw)
                 // Right bevel (c2)
@@ -2612,8 +2634,8 @@ priv fn emit_stroke_rect(
                 let y_bot = page_h - (rect.y + rect.h)
                 let h_len = rect.w
                 let v_len = rect.h
-                let h_n = std.f64.max(1.0, std.f64.floor(h_len / (width * 2.0) + 0.5))
-                let v_n = std.f64.max(1.0, std.f64.floor(v_len / (width * 2.0) + 0.5))
+                let h_n = f64_max(1.0, std.f64.floor(h_len / (width * 2.0) + 0.5))
+                let v_n = f64_max(1.0, std.f64.floor(v_len / (width * 2.0) + 0.5))
                 let hn_u = h_n.to_u64()
                 let vn_u = v_n.to_u64()
                 s.push_str("1 J [] 0 d\n")
@@ -2660,8 +2682,8 @@ priv fn emit_stroke_rect(
                     h_gap = width
                     v_gap = width
                 } else if width >= 2.25 {
-                    let hn = std.f64.max(2.0, std.f64.floor((ow + width) / (width * 3.0) + 0.5))
-                    let vn = std.f64.max(2.0, std.f64.floor((oh + width) / (width * 3.0) + 0.5))
+                    let hn = f64_max(2.0, std.f64.floor((ow + width) / (width * 3.0) + 0.5))
+                    let vn = f64_max(2.0, std.f64.floor((oh + width) / (width * 3.0) + 0.5))
                     let hu = ow / (hn * 2.0 + (hn - 1.0))
                     let vu = oh / (vn * 2.0 + (vn - 1.0))
                     h_dash = hu * 2.0
@@ -2671,11 +2693,11 @@ priv fn emit_stroke_rect(
                 } else {
                     if ow > w_eff * 6.0 {
                         let hn = std.f64.floor((ow + w_eff * 2.0) / (w_eff * 5.0) + 0.5)
-                        if hn >= 2.0 { h_gap = std.f64.max(w_eff, (ow - hn * h_dash) / (hn - 1.0)) }
+                        if hn >= 2.0 { h_gap = f64_max(w_eff, (ow - hn * h_dash) / (hn - 1.0)) }
                     }
                     if oh > w_eff * 6.0 {
                         let vn = std.f64.floor((oh + w_eff * 2.0) / (w_eff * 5.0) + 0.5)
-                        if vn >= 2.0 { v_gap = std.f64.max(w_eff, (oh - vn * v_dash) / (vn - 1.0)) }
+                        if vn >= 2.0 { v_gap = f64_max(w_eff, (oh - vn * v_dash) / (vn - 1.0)) }
                     }
                 }
                 if width < 2.25 {
@@ -2726,28 +2748,28 @@ priv fn emit_stroke_rect(
                 let tr_y = if resolved.tr_y < 0.0f32 { resolved.tr } else { resolved.tr_y.to_f64() }
                 let br_y = if resolved.br_y < 0.0f32 { resolved.br } else { resolved.br_y.to_f64() }
                 let bl_y = if resolved.bl_y < 0.0f32 { resolved.bl } else { resolved.bl_y.to_f64() }
-                let perim = std.f64.max(0.0, rect.w - resolved.tl - resolved.tr)
-                    + std.f64.max(0.0, rect.w - resolved.bl - resolved.br)
-                    + std.f64.max(0.0, rect.h - tl_y - bl_y)
-                    + std.f64.max(0.0, rect.h - tr_y - br_y)
+                let perim = f64_max(0.0, rect.w - resolved.tl - resolved.tr)
+                    + f64_max(0.0, rect.w - resolved.bl - resolved.br)
+                    + f64_max(0.0, rect.h - tl_y - bl_y)
+                    + f64_max(0.0, rect.h - tr_y - br_y)
                     + q_arc * std.f64.sqrt(2.0 * (resolved.tl * resolved.tl + tl_y * tl_y))
                     + q_arc * std.f64.sqrt(2.0 * (resolved.tr * resolved.tr + tr_y * tr_y))
                     + q_arc * std.f64.sqrt(2.0 * (resolved.br * resolved.br + br_y * br_y))
                     + q_arc * std.f64.sqrt(2.0 * (resolved.bl * resolved.bl + bl_y * bl_y))
                 if style == BorderStyle.Dashed {
                     let (d_len, g_len): (f64, f64) = if width >= 2.25 {
-                        let n = std.f64.max(4.0, std.f64.floor(perim / (width * 3.0) + 0.5))
+                        let n = f64_max(4.0, std.f64.floor(perim / (width * 3.0) + 0.5))
                         let u = perim / (n * 3.0)
                         (u * 2.0, u)
                     } else {
-                        let n = std.f64.max(4.0, std.f64.floor(perim / (width * 5.0)))
+                        let n = f64_max(4.0, std.f64.floor(perim / (width * 5.0)))
                         let d = width * 3.0
-                        let g = std.f64.max(width, (perim - n * d) / n)
+                        let g = f64_max(width, (perim - n * d) / n)
                         (d, g)
                     }
                     push_dash_pair(mut s, d_len, g_len)
                 } else {
-                    let n = std.f64.max(4.0, std.f64.floor(perim / (width * 2.0) + 0.5))
+                    let n = f64_max(4.0, std.f64.floor(perim / (width * 2.0) + 0.5))
                     let per = perim / n
                     s.push_str("1 J [0 ")
                     push_num(mut s, per)
@@ -2776,12 +2798,12 @@ priv fn push_filled_dashes(
     dash: f64,
     gap: f64,
 ) -> () {
-    let step = std.f64.max(0.1, if dotted { thick * 2.0 } else { dash + gap })
+    let step = f64_max(0.1, if dotted { thick * 2.0 } else { dash + gap })
     let count: u32 = 0u32
     if horiz {
         let pos = a0
         while pos < a1 - 0.001 && count < 4096u32 {
-            let seg = std.f64.min(if dotted { thick } else { dash }, a1 - pos)
+            let seg = f64_min(if dotted { thick } else { dash }, a1 - pos)
             if seg > 0.001 {
                 push_rect_op(mut s, pos, cross, seg, thick, if dotted { " re\nf\n" } else { " re\n" })
             }
@@ -2799,7 +2821,7 @@ priv fn push_filled_dashes(
     } else {
         let pos = a0
         while pos > a1 + 0.001 && count < 4096u32 {
-            let seg = std.f64.min(dash, pos - a1)
+            let seg = f64_min(dash, pos - a1)
             if seg > 0.001 {
                 push_rect_op(mut s, cross, pos - seg, thick, seg, " re\n")
             }
@@ -2882,7 +2904,7 @@ priv fn emit_draw_line(
                 push_stroke_seg(mut s, x1, page_h - y1, x2, page_h - y2)
             } else {
                 let bw_px = std.f64.floor(width * (96.0 / 72.0) + 0.5)
-                let stripe = std.f64.max(1.0, std.f64.floor((bw_px + 1.0) / 3.0)) * 0.75
+                let stripe = f64_max(1.0, std.f64.floor((bw_px + 1.0) / 3.0)) * 0.75
                 let delta = (width - stripe) * 0.5
                 push_stroke_color_w(mut s, color, stripe)
                 s.push_str("[] 0 d\n")
@@ -2914,23 +2936,23 @@ priv fn emit_draw_line(
             let dash = if width >= 2.25 { w_eff * 2.0 } else { w_eff * 3.0 }
             let gap = if width >= 2.25 { w_eff } else { w_eff * 2.0 }
             if width >= 2.25 && len > w_eff * 3.0 {
-                let n = std.f64.max(2.0, std.f64.floor((len + w_eff) / (w_eff * 3.0) + 0.5))
+                let n = f64_max(2.0, std.f64.floor((len + w_eff) / (w_eff * 3.0) + 0.5))
                 let u = len / (n * 2.0 + (n - 1.0))
                 dash = u * 2.0
                 gap = u
             } else if len > w_eff * 6.0 {
                 let n = std.f64.floor((len + w_eff * 2.0) / (w_eff * 5.0) + 0.5)
-                if n >= 2.0 { gap = std.f64.max(w_eff, (len - n * dash) / (n - 1.0)) }
+                if n >= 2.0 { gap = f64_max(w_eff, (len - n * dash) / (n - 1.0)) }
             }
             if width < 2.25 && std.f64.abs(x1 - x2) < 0.001 {
                 push_rgb_rg(mut s, color)
-                let y_top_pdf = page_h - std.f64.min(y1, y2)
-                let y_bot_pdf = page_h - std.f64.max(y1, y2)
+                let y_top_pdf = page_h - f64_min(y1, y2)
+                let y_bot_pdf = page_h - f64_max(y1, y2)
                 push_filled_dashed_v(mut s, x1 - width * 0.5, y_top_pdf, y_bot_pdf, width, dash, gap)
             } else if width < 2.25 && std.f64.abs(y1 - y2) < 0.001 {
                 push_rgb_rg(mut s, color)
-                let x_left = std.f64.min(x1, x2)
-                let x_right = std.f64.max(x1, x2)
+                let x_left = f64_min(x1, x2)
+                let x_right = f64_max(x1, x2)
                 push_filled_dashed_h(mut s, x_left, x_right, page_h - y1 - width * 0.5, width, dash, gap)
             } else {
                 push_dash_pair(mut s, dash, gap)
@@ -2965,8 +2987,8 @@ priv fn emit_text_decoration(
     if std.f64.abs(x2 - x1) <= 0.001 && std.f64.abs(y2 - y1) <= 0.001 {
         return
     }
-    let start_x = std.f64.min(x1, x2)
-    let end_x = std.f64.max(x1, x2)
+    let start_x = f64_min(x1, x2)
+    let end_x = f64_max(x1, x2)
     let py = page_h - y1
 
     s.push_str("q\n")
@@ -2982,13 +3004,13 @@ priv fn emit_text_decoration(
         }
         TextDecorationStyle.Dashed => {
             if width < 2.25 && std.f64.abs(y1 - y2) < 0.001 {
-                let w_eff = std.f64.max(1.0, std.f64.floor(width * (96.0 / 72.0) + 0.5)) * 0.75
+                let w_eff = f64_max(1.0, std.f64.floor(width * (96.0 / 72.0) + 0.5)) * 0.75
                 let len = end_x - start_x
                 let dash = w_eff * 3.0
                 let gap = w_eff * 2.0
                 if len > w_eff * 6.0 {
                     let n = std.f64.floor((len + w_eff * 2.0) / (w_eff * 5.0) + 0.5)
-                    if n >= 2.0 { gap = std.f64.max(w_eff, (len - n * dash) / (n - 1.0)) }
+                    if n >= 2.0 { gap = f64_max(w_eff, (len - n * dash) / (n - 1.0)) }
                 }
                 push_rgb_rg(mut s, color)
                 push_filled_dashed_h(mut s, start_x, end_x, py - w_eff * 0.5, w_eff, dash, gap)
@@ -3001,14 +3023,14 @@ priv fn emit_text_decoration(
         }
         TextDecorationStyle.Dotted => {
             if width < 2.25 && std.f64.abs(y1 - y2) < 0.001 {
-                let w_eff = std.f64.max(1.0, std.f64.floor(width * (96.0 / 72.0) + 0.5)) * 0.75
+                let w_eff = f64_max(1.0, std.f64.floor(width * (96.0 / 72.0) + 0.5)) * 0.75
                 push_rgb_rg(mut s, color)
-                let step = std.f64.max(0.1, w_eff * 2.0)
+                let step = f64_max(0.1, w_eff * 2.0)
                 let pos = start_x
                 let y_bot = py - w_eff * 0.5
                 let count: u32 = 0u32
                 while pos + w_eff * 0.5 <= end_x && count < 4096u32 {
-                    let seg_w = std.f64.min(w_eff, end_x - pos)
+                    let seg_w = f64_min(w_eff, end_x - pos)
                     push_rect_op(mut s, pos, y_bot, seg_w, w_eff, " re f\n")
                     pos = pos + step
                     count += 1u32
@@ -3021,8 +3043,8 @@ priv fn emit_text_decoration(
             }
         }
         TextDecorationStyle.Double => {
-            let stripe = std.f64.max(width, 0.5)
-            let half_sep = std.f64.max(width, 0.75)
+            let stripe = f64_max(width, 0.5)
+            let half_sep = f64_max(width, 0.75)
             push_num(mut s, stripe)
             s.push_str(" w\n[] 0 d\n")
             push_stroke_seg(mut s, x1, page_h - y1 + half_sep, x2, page_h - y2 + half_sep)
@@ -3030,10 +3052,10 @@ priv fn emit_text_decoration(
         }
         TextDecorationStyle.Wavy => {
             // Blink StyledStrokeData rounds wavy decoration stroke width to integer CSS pixels.
-            let w_eff = std.f64.max(1.0, std.f64.floor(width * (96.0 / 72.0) + 0.5)) * 0.75
-            let amp = std.f64.max(width * 1.61, 1.40)
+            let w_eff = f64_max(1.0, std.f64.floor(width * (96.0 / 72.0) + 0.5)) * 0.75
+            let amp = f64_max(width * 1.61, 1.40)
             let ctrl_amp = amp * 1.3333
-            let half_wl = std.f64.max(width * 3.666667, 3.6)
+            let half_wl = f64_max(width * 3.666667, 3.6)
             // Clip strictly to [start_x, end_x] and anchor phase continuously so adjacent
             // spans under a propagated wavy decoration share one continuous wave phase!
             let clip_h = (ctrl_amp + w_eff) * 2.5
@@ -3119,10 +3141,10 @@ priv fn compute_path_bbox(ops: [PathOp]) -> Rect {
                 found = true
             }
             PathOp.CurveTo { x1, y1, x2, y2, x, y } => {
-                min_x = std.f64.min(min_x, std.f64.min(x1, std.f64.min(x2, x)))
-                min_y = std.f64.min(min_y, std.f64.min(y1, std.f64.min(y2, y)))
-                max_x = std.f64.max(max_x, std.f64.max(x1, std.f64.max(x2, x)))
-                max_y = std.f64.max(max_y, std.f64.max(y1, std.f64.max(y2, y)))
+                min_x = f64_min(min_x, f64_min(x1, f64_min(x2, x)))
+                min_y = f64_min(min_y, f64_min(y1, f64_min(y2, y)))
+                max_x = f64_max(max_x, f64_max(x1, f64_max(x2, x)))
+                max_y = f64_max(max_y, f64_max(y1, f64_max(y2, y)))
                 found = true
             }
             PathOp.Close => ()
@@ -3826,6 +3848,125 @@ priv fn emit_type3_text_run(
     s.push_str("Q\n")
 }
 
+// The marks with a position of their own, after a run that was placed with `Tm`.
+priv fn push_run_marks(mut s: std.bytes.Bytes, run: TextRun, base_pdf_y: f64) -> () {
+    let st = PdfStreamState.unknown()
+    st.has_pos = true
+    st.tx_m = f64_to_10k(run.x)
+    st.ty_m = f64_to_10k(base_pdf_y)
+    emit_pos_marks_slice(mut st, mut s, run.y_offsets.view_of(), run.x, base_pdf_y)
+}
+
+// The operators that show the glyphs of a run. In a clip no glyph may change the text rendering mode.
+priv fn push_run_glyphs(mut s: std.bytes.Bytes, run: TextRun, use_tt: bool, is_clip: bool) -> () {
+    let has_kerns = has_nonzero_kern(run.kerns.view_of())
+
+    if use_tt {
+        let (ws_matches, is_space) = build_is_space_vec(run, run.gids.len())
+        let has_y_off = !run.pos_marks && !run.y_offsets.is_empty()
+        if has_y_off || (!run.color_glyphs.is_empty() && !is_clip) {
+            let ws_1000 = if ws_matches { run.word_spacing * 1000.0 / run.font_size } else { 0.0 }
+            let cur_ts = 0.0
+            let open_tj = false
+            let invisible = false
+            for i in 0..run.gids.len() {
+                let painted = !is_clip && i < run.color_glyphs.len() && run.color_glyphs[i]
+                if painted != invisible {
+                    if open_tj {
+                        s.push_str("] TJ\n")
+                        open_tj = false
+                    }
+                    s.push_str(if painted { "3 Tr\n" } else { "0 Tr\n" })
+                    invisible = painted
+                }
+                let want_ts = if has_y_off && i < run.y_offsets.len() {
+                    run.y_offsets[i].to_f64() * run.font_size / 1000.0
+                } else {
+                    0.0
+                }
+                if std.f64.abs(want_ts - cur_ts) > 0.001 {
+                    if open_tj {
+                        s.push_str("] TJ\n")
+                        open_tj = false
+                    }
+                    push_num(mut s, want_ts)
+                    s.push_str(" Ts\n")
+                    cur_ts = want_ts
+                }
+                if !open_tj {
+                    s.push_str("[<")
+                    open_tj = true
+                } else {
+                    s.push_byte(60u8)
+                }
+                push_hex_u16(mut s, run.gids[i])
+                s.push_byte(62u8)
+                if i + 1 < run.gids.len() {
+                    let kern_1000 = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
+                    let space_1000 = if ws_matches && is_space[i] { ws_1000 } else { 0.0 }
+                    let total_adj = -(kern_1000 + space_1000)
+                    if std.f64.abs(total_adj) > 0.001 {
+                        s.push_byte(32u8)
+                        push_num(mut s, total_adj)
+                        s.push_byte(32u8)
+                    }
+                }
+            }
+            if open_tj {
+                s.push_str("] TJ\n")
+            }
+            if invisible { s.push_str("0 Tr\n") }
+            if std.f64.abs(cur_ts) > 0.001 {
+                s.push_str("0 Ts\n")
+            }
+        } else if has_kerns || ws_matches {
+            let ws_1000 = if ws_matches { run.word_spacing * 1000.0 / run.font_size } else { 0.0 }
+            s.push_str("[<")
+            let done: u64 = 0u64
+            for i in 0..(run.gids.len() - 1u64) {
+                let kern_1000 = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
+                let space_1000 = if ws_matches && is_space[i] { ws_1000 } else { 0.0 }
+                let total_adj = -(kern_1000 + space_1000)
+                if std.f64.abs(total_adj) > 0.001 {
+                    push_hex_gids(mut s, run.gids[done..(i + 1u64)])
+                    done = i + 1u64
+                    s.push_str("> ")
+                    push_num(mut s, total_adj)
+                    s.push_str(" <")
+                }
+            }
+            push_hex_gids(mut s, run.gids[done..])
+            s.push_str(">] TJ\n")
+        } else {
+            s.push_byte(60u8) // '<'
+            push_hex_gids(mut s, run.gids.view_of())
+            s.push_str("> Tj\n")
+        }
+    } else if has_kerns {
+        let cps: Vec<u32> = []
+        for ch in run.text.chars() {
+            let cp: u32 = ch
+            cps.push(cp)
+        }
+        s.push_str("[(")
+        for i in 0..cps.len() {
+            push_winansi_char(mut s, cps[i])
+            if i + 1 < cps.len() && i < run.kerns.len() {
+                let adj = -run.kerns[i]
+                if std.f64.abs(adj) > 0.001 {
+                    s.push_str(") ")
+                    push_num(mut s, adj)
+                    s.push_str(" (")
+                }
+            }
+        }
+        s.push_str(")] TJ\n")
+    } else {
+        push_winansi_literal(mut s, run.text)
+        s.push_str(" Tj\n")
+    }
+}
+
 priv fn emit_text_run(
     mut w: PdfWriter,
     mut tr: PageResourceTracker,
@@ -3964,112 +4105,7 @@ priv fn emit_text_run(
         push_text_pos_tracked(mut st, mut s, run.x, page_h - run.y)
     }
 
-    let has_kerns = has_nonzero_kern(run.kerns.view_of())
-
-    if use_tt {
-        let (ws_matches, is_space) = build_is_space_vec(run, run.gids.len())
-        let has_y_off = !run.pos_marks && !run.y_offsets.is_empty()
-        if has_y_off || !run.color_glyphs.is_empty() {
-            let ws_1000 = if ws_matches { run.word_spacing * 1000.0 / run.font_size } else { 0.0 }
-            let cur_ts = 0.0
-            let open_tj = false
-            let invisible = false
-            for i in 0..run.gids.len() {
-                let painted = i < run.color_glyphs.len() && run.color_glyphs[i]
-                if painted != invisible {
-                    if open_tj {
-                        s.push_str("] TJ\n")
-                        open_tj = false
-                    }
-                    s.push_str(if painted { "3 Tr\n" } else { "0 Tr\n" })
-                    invisible = painted
-                }
-                let want_ts = if has_y_off && i < run.y_offsets.len() {
-                    run.y_offsets[i].to_f64() * run.font_size / 1000.0
-                } else {
-                    0.0
-                }
-                if std.f64.abs(want_ts - cur_ts) > 0.001 {
-                    if open_tj {
-                        s.push_str("] TJ\n")
-                        open_tj = false
-                    }
-                    push_num(mut s, want_ts)
-                    s.push_str(" Ts\n")
-                    cur_ts = want_ts
-                }
-                if !open_tj {
-                    s.push_str("[<")
-                    open_tj = true
-                } else {
-                    s.push_byte(60u8)
-                }
-                push_hex_u16(mut s, run.gids[i])
-                s.push_byte(62u8)
-                if i + 1 < run.gids.len() {
-                    let kern_1000 = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
-                    let space_1000 = if ws_matches && is_space[i] { ws_1000 } else { 0.0 }
-                    let total_adj = -(kern_1000 + space_1000)
-                    if std.f64.abs(total_adj) > 0.001 {
-                        s.push_byte(32u8)
-                        push_num(mut s, total_adj)
-                        s.push_byte(32u8)
-                    }
-                }
-            }
-            if open_tj {
-                s.push_str("] TJ\n")
-            }
-            if invisible { s.push_str("0 Tr\n") }
-            if std.f64.abs(cur_ts) > 0.001 {
-                s.push_str("0 Ts\n")
-            }
-        } else if has_kerns || ws_matches {
-            let ws_1000 = if ws_matches { run.word_spacing * 1000.0 / run.font_size } else { 0.0 }
-            s.push_str("[<")
-            let done: u64 = 0u64
-            for i in 0..(run.gids.len() - 1u64) {
-                let kern_1000 = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
-                let space_1000 = if ws_matches && is_space[i] { ws_1000 } else { 0.0 }
-                let total_adj = -(kern_1000 + space_1000)
-                if std.f64.abs(total_adj) > 0.001 {
-                    push_hex_gids(mut s, run.gids[done..(i + 1u64)])
-                    done = i + 1u64
-                    s.push_str("> ")
-                    push_num(mut s, total_adj)
-                    s.push_str(" <")
-                }
-            }
-            push_hex_gids(mut s, run.gids[done..])
-            s.push_str(">] TJ\n")
-        } else {
-            s.push_byte(60u8) // '<'
-            push_hex_gids(mut s, run.gids.view_of())
-            s.push_str("> Tj\n")
-        }
-    } else if has_kerns {
-        let cps: Vec<u32> = []
-        for ch in run.text.chars() {
-            let cp: u32 = ch
-            cps.push(cp)
-        }
-        s.push_str("[(")
-        for i in 0..cps.len() {
-            push_winansi_char(mut s, cps[i])
-            if i + 1 < cps.len() && i < run.kerns.len() {
-                let adj = -run.kerns[i]
-                if std.f64.abs(adj) > 0.001 {
-                    s.push_str(") ")
-                    push_num(mut s, adj)
-                    s.push_str(" (")
-                }
-            }
-        }
-        s.push_str(")] TJ\n")
-    } else {
-        push_winansi_literal(mut s, run.text)
-        s.push_str(" Tj\n")
-    }
+    push_run_glyphs(mut s, run, use_tt, false)
 
     if run.letter_spacing != 0.0 {
         s.push_str("0 Tc\n")
@@ -4082,11 +4118,7 @@ priv fn emit_text_run(
         if hide_marks { s.push_str("3 Tr\n") }
         let base_pdf_y = page_h - run.y
         if isolated {
-            let loc_st = PdfStreamState.unknown()
-            loc_st.has_pos = true
-            loc_st.tx_m = f64_to_10k(run.x)
-            loc_st.ty_m = f64_to_10k(base_pdf_y)
-            emit_pos_marks_slice(mut loc_st, mut s, run.y_offsets.view_of(), run.x, base_pdf_y)
+            push_run_marks(mut s, run, base_pdf_y)
         } else {
             emit_pos_marks_slice(mut st, mut s, run.y_offsets.view_of(), run.x, base_pdf_y)
         }
@@ -4171,10 +4203,13 @@ priv fn push_grad_alpha_gs(
 }
 
 // Whether painting a range sets a soft mask, which would replace the one in effect.
-priv fn sets_soft_mask(cmds: [DrawCommand], from: u64, to: u64) -> bool {
+priv fn sets_soft_mask(cmds: [DrawCommand], from: u64, to: u64, in_svg: bool) -> bool {
     for i in from..to {
         match cmds[i] {
             DrawCommand.BeginSoftMask { .. } => return true
+            DrawCommand.ClipText { .. } | DrawCommand.FillBlurredRect { .. } | DrawCommand.DrawImage { .. } => {
+                if in_svg { return true }
+            }
             DrawCommand.DrawPath { path } => {
                 if path.fill_gradient is .Some(g) { if has_mixed_alpha(g.stops.view_of()) { return true } }
                 if path.stroke_gradient is .Some(g) { if has_mixed_alpha(g.stops.view_of()) { return true } }
@@ -4304,7 +4339,7 @@ priv fn emit_vector_path_pass(
                         let is_v = std.f64.abs(x1 - x0) < 1.0e-4 && std.f64.abs(y1 - y0) > 1.0e-4
                         if is_h || is_v {
                             let pat_len = 0.0
-                            for di in 0..path.dash_array.len() { pat_len += std.f64.max(0.0, path.dash_array[di]) }
+                            for di in 0..path.dash_array.len() { pat_len += f64_max(0.0, path.dash_array[di]) }
                             if pat_len > 1.0e-4 {
                                 let total_len = if is_h { std.f64.abs(x1 - x0) } else { std.f64.abs(y1 - y0) }
                                 let dir = if is_h { if x1 >= x0 { 1.0 } else { -1.0 } } else { if y1 >= y0 { 1.0 } else { -1.0 } }
@@ -4323,15 +4358,15 @@ priv fn emit_vector_path_pass(
                                 let idx: u64 = 0u64
                                 let emitted_any = false
                                 while pos < total_len {
-                                    let seg = std.f64.max(0.0, path.dash_array[idx % n_pat])
+                                    let seg = f64_max(0.0, path.dash_array[idx % n_pat])
                                     let is_on = (idx & 1u64) == 0u64
-                                    let s0 = std.f64.max(0.0, pos)
-                                    let s1 = std.f64.min(total_len, pos + seg)
+                                    let s0 = f64_max(0.0, pos)
+                                    let s1 = f64_min(total_len, pos + seg)
                                     if is_on && s1 > s0 + 1.0e-4 {
-                                        let rx0 = if is_h { std.f64.min(x0 + dir * s0, x0 + dir * s1) } else { x0 - sw * 0.5 }
-                                        let rx1 = if is_h { std.f64.max(x0 + dir * s0, x0 + dir * s1) } else { x0 + sw * 0.5 }
-                                        let ry0 = if is_h { y0 - sw * 0.5 } else { std.f64.min(y0 + dir * s0, y0 + dir * s1) }
-                                        let ry1 = if is_h { y0 + sw * 0.5 } else { std.f64.max(y0 + dir * s0, y0 + dir * s1) }
+                                        let rx0 = if is_h { f64_min(x0 + dir * s0, x0 + dir * s1) } else { x0 - sw * 0.5 }
+                                        let rx1 = if is_h { f64_max(x0 + dir * s0, x0 + dir * s1) } else { x0 + sw * 0.5 }
+                                        let ry0 = if is_h { y0 - sw * 0.5 } else { f64_min(y0 + dir * s0, y0 + dir * s1) }
+                                        let ry1 = if is_h { y0 + sw * 0.5 } else { f64_max(y0 + dir * s0, y0 + dir * s1) }
                                         let py0 = page_h - ry0
                                         let py1 = page_h - ry1
                                         push_quad_op(mut s, rx0, py0, rx1, py0, rx1, py1, rx0, py1, " m\n", " l\n", " l\nh\n")
@@ -4522,8 +4557,8 @@ priv fn bbox_include_pt(mut has: bool, mut min_x: f64, mut min_y: f64, mut max_x
         has = true
         min_x = x; max_x = x; min_y = y; max_y = y
     } else {
-        min_x = std.f64.min(min_x, x); max_x = std.f64.max(max_x, x)
-        min_y = std.f64.min(min_y, y); max_y = std.f64.max(max_y, y)
+        min_x = f64_min(min_x, x); max_x = f64_max(max_x, x)
+        min_y = f64_min(min_y, y); max_y = f64_max(max_y, y)
     }
 }
 
@@ -4593,8 +4628,8 @@ priv fn compute_draw_commands_pdf_bbox(
             DrawCommand.DrawLine { x1, y1, x2, y2, width, .. }
             | DrawCommand.DrawTextDecoration { x1, y1, x2, y2, width, .. } => {
                 let pad = width + 4.0
-                let rx = std.f64.min(x1, x2)
-                let ry = std.f64.min(y1, y2)
+                let rx = f64_min(x1, x2)
+                let ry = f64_min(y1, y2)
                 let r = Rect { x: rx, y: ry, w: std.f64.abs(x2 - x1), h: std.f64.abs(y2 - y1) }
                 bbox_include_td_rect(ctm, page_h, mut has, mut min_x, mut min_y, mut max_x, mut max_y, r, pad)
             }
@@ -4615,7 +4650,7 @@ priv fn compute_draw_commands_pdf_bbox(
                 }
             }
             DrawCommand.DrawText { run } => {
-                let fs = std.f64.max(12.0, run.font_size)
+                let fs = f64_max(12.0, run.font_size)
                 let tr = Rect { x: run.x - fs, y: run.y - fs * 1.5, w: run.width + fs * 2.0, h: fs * 2.5 }
                 bbox_include_td_rect(ctm, page_h, mut has, mut min_x, mut min_y, mut max_x, mut max_y, tr, 4.0)
             }
@@ -4626,10 +4661,10 @@ priv fn compute_draw_commands_pdf_bbox(
         return (0.0, 0.0, page_w, page_h)
     }
     (
-        std.f64.min(0.0, min_x - 8.0),
-        std.f64.min(0.0, min_y - 8.0),
-        std.f64.max(page_w, max_x + 8.0),
-        std.f64.max(page_h, max_y + 8.0),
+        f64_min(0.0, min_x - 8.0),
+        f64_min(0.0, min_y - 8.0),
+        f64_max(page_w, max_x + 8.0),
+        f64_max(page_h, max_y + 8.0),
     )
 }
 
@@ -4799,37 +4834,14 @@ priv fn emit_clip_text_runs(
             is_font_truetype(fonts, run.font_id)
         }
         let use_tt = is_tt && !run.gids.is_empty()
-        let has_kerns = has_nonzero_kern(run.kerns.view_of())
-        if use_tt {
-            if has_kerns {
-                s.push_str("[<")
-                for gi in 0..run.gids.len() {
-                    push_hex_u16(mut s, run.gids[gi])
-                    if gi + 1 < run.gids.len() {
-                        let k1000 = if gi < run.kerns.len() { run.kerns[gi] } else { 0.0 }
-                        if std.f64.abs(k1000) > 0.001 {
-                            s.push_str("> ")
-                            push_num(mut s, -k1000)
-                            s.push_str(" <")
-                        }
-                    }
-                }
-                s.push_str(">] TJ\n")
-            } else {
-                s.push_byte(60u8)
-                for gi in 0..run.gids.len() { push_hex_u16(mut s, run.gids[gi]) }
-                s.push_str("> Tj\n")
-            }
-        } else {
-            if run.word_spacing != 0.0 {
-                push_num(mut s, run.word_spacing)
-                s.push_str(" Tw\n")
-            }
-            push_winansi_literal(mut s, run.text)
-            s.push_str(" Tj\n")
-            if run.word_spacing != 0.0 { s.push_str("0 Tw\n") }
+        if !use_tt && run.word_spacing != 0.0 {
+            push_num(mut s, run.word_spacing)
+            s.push_str(" Tw\n")
         }
+        push_run_glyphs(mut s, run, use_tt, true)
+        if !use_tt && run.word_spacing != 0.0 { s.push_str("0 Tw\n") }
         if run.letter_spacing != 0.0 { s.push_str("0 Tc\n") }
+        if use_tt && run.pos_marks { push_run_marks(mut s, run, page_h - run.y) }
         if marked { s.push_str("EMC\n") }
     }
 }
@@ -5017,7 +5029,7 @@ priv fn emit_draw_commands_range(
                         end += 1u64
                     }
                     // Content with a mask of its own becomes a group, so that both apply.
-                    if sets_soft_mask(cmds, i + 1u64, end) {
+                    if sets_soft_mask(cmds, i + 1u64, end, is_svg_mask(mask_cmds.view_of())) {
                         emit_transparency_group_xobj(
                             mut w, mut tr, mut s, cmds, i + 1u64, end, 1.0, BlendMode.Normal,
                             page_w, page_h, fonts, font_res_ids, font_obj_ids, img_res_ids, img_obj_ids,
@@ -5046,7 +5058,7 @@ priv fn emit_draw_commands_range(
                 end_text_if_open(mut st, mut s)
                 if rect.w > 0.0 && rect.h > 0.0 {
                     let rr_c = radii.resolve(rect.w, rect.h)
-                    let max_r = std.f64.max(std.f64.max(rr_c.tl, rr_c.tr), std.f64.max(rr_c.br, rr_c.bl))
+                    let max_r = f64_max(f64_max(rr_c.tl, rr_c.tr), f64_max(rr_c.br, rr_c.bl))
                     let clip_segs: u64 = if max_r <= 2.5 { 2u64 } else { 4u64 }
                     push_rounded_rect_path(mut s, rect, radii, page_h, clip_segs)
                 } else {
@@ -5063,7 +5075,7 @@ priv fn emit_draw_commands_range(
                     FillRule.NonZero => s.push_str("W n\n")
                 }
             }
-            DrawCommand.ClipText { runs } => {
+            DrawCommand.ClipText { runs, outlines } => {
                 if !runs.is_empty() {
                     end_text_if_open(mut st, mut s)
                     let any_tt = for ri in 0..runs.len() {
@@ -5109,7 +5121,7 @@ priv fn emit_draw_commands_range(
                     }
                     if emitted_pattern_text {
                         // Already emitted direct pattern-filled text and consumed FillLinearGradient.
-                    } else if !tr.tagged && any_tt && group_depth < 8u32 {
+                    } else if !outlines && !tr.tagged && any_tt && group_depth < 8u32 {
                         // Match Blink/SkPDF: untagged TrueType text clipping uses an Alpha /SMask
                         // Form XObject with hinted 0 Tr glyphs rather than unhinted 7 Tr outlines.
                         let mask_cmds: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(runs.len())

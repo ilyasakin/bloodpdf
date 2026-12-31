@@ -1,6 +1,7 @@
 #!/bin/sh
 # BLOODPDF_MAX_MEMORY_BYTES (a multiple of 65536) caps the module's linear memory: a render that
 # needs more traps cleanly instead of growing past a host's memory limit (for example 128 MB).
+# Nested layouts keep to the 1 MiB stack by LAYOUT_STACK_LIMIT in core/src/layout.blood.
 EXTRA=""
 if [ -n "$BLOODPDF_MAX_MEMORY_BYTES" ]; then EXTRA="--max-memory=$BLOODPDF_MAX_MEMORY_BYTES"; fi
 for bin in wasm-ld-23 wasm-ld-22 /opt/homebrew/opt/lld/bin/wasm-ld wasm-ld; do

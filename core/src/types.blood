@@ -1,5 +1,16 @@
 namespace bloodpdf
 
+// One copy of each for the whole engine: the compiler otherwise writes the comparison out at
+// every call, which adds 38 KB to the release build.
+@inline(never)
+pub fn f64_max(a: f64, b: f64) -> f64 { std.f64.max(a, b) }
+
+@inline(never)
+pub fn f64_min(a: f64, b: f64) -> f64 { std.f64.min(a, b) }
+
+@inline(never)
+pub fn f64_clamp(v: f64, lo: f64, hi: f64) -> f64 { std.f64.clamp(v, lo, hi) }
+
 // ============================================================================
 // bloodpdf v1.0.0 — Canonical Shared Types & Interfaces (caps: [], zero unsafe)
 // Coordinate convention:
@@ -147,7 +158,7 @@ pub struct CornerRadii {
 }
 
 pub fn CornerRadii.pct_to_i16(pct: f64) -> i16 {
-    std.f64.floor(std.f64.clamp(pct * 100.0, -32700.0, 32700.0) + (if pct < 0.0 { -0.5 } else { 0.5 })).to_i16()
+    std.f64.floor(f64_clamp(pct * 100.0, -32700.0, 32700.0) + (if pct < 0.0 { -0.5 } else { 0.5 })).to_i16()
 }
 
 pub fn CornerRadii.zero() -> CornerRadii {
@@ -1397,11 +1408,11 @@ pub struct GradientStop {
 }
 
 pub fn color_lerp_premul(c0: Color, c1: Color, t: f64) -> Color {
-    let tc = std.f64.clamp(t, 0.0, 1.0)
+    let tc = f64_clamp(t, 0.0, 1.0)
     let a0 = c0.a.to_f64() / 255.0
     let a1 = c1.a.to_f64() / 255.0
     let a = a0 + (a1 - a0) * tc
-    let a_u8 = std.f64.floor(std.f64.clamp(a * 255.0 + 0.5, 0.0, 255.0)).to_u8()
+    let a_u8 = std.f64.floor(f64_clamp(a * 255.0 + 0.5, 0.0, 255.0)).to_u8()
     if a <= 1.0e-6 {
         return Color.rgba(0u8, 0u8, 0u8, 0u8)
     }
@@ -1409,9 +1420,9 @@ pub fn color_lerp_premul(c0: Color, c1: Color, t: f64) -> Color {
     let g = (c0.g.to_f64() * a0 + (c1.g.to_f64() * a1 - c0.g.to_f64() * a0) * tc) / a
     let b = (c0.b.to_f64() * a0 + (c1.b.to_f64() * a1 - c0.b.to_f64() * a0) * tc) / a
     Color.rgba(
-        std.f64.floor(std.f64.clamp(r + 0.5, 0.0, 255.0)).to_u8(),
-        std.f64.floor(std.f64.clamp(g + 0.5, 0.0, 255.0)).to_u8(),
-        std.f64.floor(std.f64.clamp(b + 0.5, 0.0, 255.0)).to_u8(),
+        std.f64.floor(f64_clamp(r + 0.5, 0.0, 255.0)).to_u8(),
+        std.f64.floor(f64_clamp(g + 0.5, 0.0, 255.0)).to_u8(),
+        std.f64.floor(f64_clamp(b + 0.5, 0.0, 255.0)).to_u8(),
         a_u8,
     )
 }
@@ -1431,11 +1442,11 @@ priv fn blink_hsv_light(c: Color) -> Color {
         return Color.rgba(85u8, 85u8, 85u8, c.a)
     }
     let v = max_c.to_f64() / 255.0
-    let mult = std.f64.min(1.0 / v, (v + (1.0 / 3.0)) / v)
+    let mult = f64_min(1.0 / v, (v + (1.0 / 3.0)) / v)
     Color {
-        r: std.f64.clamp(std.f64.floor(c.r.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
-        g: std.f64.clamp(std.f64.floor(c.g.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
-        b: std.f64.clamp(std.f64.floor(c.b.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
+        r: f64_clamp(std.f64.floor(c.r.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
+        g: f64_clamp(std.f64.floor(c.g.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
+        b: f64_clamp(std.f64.floor(c.b.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
         a: c.a
     }
 }
@@ -1446,11 +1457,11 @@ priv fn blink_hsv_dark(c: Color) -> Color {
         return c
     }
     let v = max_c.to_f64() / 255.0
-    let mult = std.f64.max(0.0, (v - 0.33) / v)
+    let mult = f64_max(0.0, (v - 0.33) / v)
     Color {
-        r: std.f64.clamp(std.f64.floor(c.r.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
-        g: std.f64.clamp(std.f64.floor(c.g.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
-        b: std.f64.clamp(std.f64.floor(c.b.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
+        r: f64_clamp(std.f64.floor(c.r.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
+        g: f64_clamp(std.f64.floor(c.g.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
+        b: f64_clamp(std.f64.floor(c.b.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
         a: c.a
     }
 }
@@ -1477,7 +1488,7 @@ pub fn blink_bevel_dark(c: Color) -> Color {
 // CSS Images 3/4 color stop fixup. Resolve explicit positions in order,
 // evenly space any intervening unpositioned stops, and expand color hints.
 pub fn resolve_gradient_stops(mut stops: Vec<GradientStop>, line_length: f64) -> () {
-    let span = std.f64.max(0.000001, line_length)
+    let span = f64_max(0.000001, line_length)
     let prev: u64 = 0
     let any_hint = false
     for i in 0..stops.len() {
@@ -1485,7 +1496,7 @@ pub fn resolve_gradient_stops(mut stops: Vec<GradientStop>, line_length: f64) ->
         if stops[i].auto_offset { continue }
         let pos = stops[i].offset + stops[i].offset_pt / span
         stops[i].offset_pt = 0.0
-        stops[i].offset = if i == 0 { pos } else { std.f64.max(pos, stops[prev].offset) }
+        stops[i].offset = if i == 0 { pos } else { f64_max(pos, stops[prev].offset) }
         if i > prev + 1 {
             let step = (stops[i].offset - stops[prev].offset) / (i - prev).to_f64()
             for j in (prev + 1)..i {
@@ -1518,7 +1529,7 @@ pub fn resolve_gradient_stops(mut stops: Vec<GradientStop>, line_length: f64) ->
                         let exp = -1.0 / std.f64.log2(h)
                         for k in 0..13u64 {
                             let t = ts[k]
-                            let w = std.f64.clamp(std.f64.exp2(exp * std.f64.log2(t)), 0.0, 1.0)
+                            let w = f64_clamp(std.f64.exp2(exp * std.f64.log2(t)), 0.0, 1.0)
                             let col = color_lerp_premul(c0, c1, w)
                             expanded.push(GradientStop { offset: p0 + t * seg, color: col })
                         }
@@ -2265,7 +2276,7 @@ priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
 
 @overflow(wrap)
 priv fn fnv_mix_f64(h: u64, v: f64) -> u64 {
-    let clamped = if std.f64.is_nan(v) || std.f64.is_infinite(v) { 0.0 } else { std.f64.clamp(v, -1.0e9, 1.0e9) }
+    let clamped = if std.f64.is_nan(v) || std.f64.is_infinite(v) { 0.0 } else { f64_clamp(v, -1.0e9, 1.0e9) }
     let q = (clamped * 1024.0).to_i64().to_u64()
     fnv_mix_u64(h, q)
 }
@@ -3018,6 +3029,7 @@ pub fn StylePool.intern(mut pool: StylePool, move s: ComputedStyle) -> u32 {
 
 // Blink StyleBuilderConverter::ClampLineWidth (style_builder_converter.cc:1961-1968):
 // non-zero CSS border widths in (0, 1px) snap to 1px (0.75pt); >= 1px floor to integer CSS px.
+@inline(never)
 pub fn blink_clamp_line_width(w_pt: f64) -> f64 {
     if w_pt <= 0.0 {
         return 0.0
@@ -3038,6 +3050,7 @@ pub fn blink_layout_unit_pt(pt: f64) -> f64 {
 
 // Blink LayoutUnit(float) truncating conversion (layout_unit.h:166 SaturatedSet):
 // truncates positive CSS px * 64 toward zero (exact match for @page mm margins & CSS padding).
+@inline(never)
 pub fn blink_layout_unit_trunc_pt(pt: f64) -> f64 {
     if pt <= 0.0 {
         return 0.0
@@ -3047,6 +3060,7 @@ pub fn blink_layout_unit_trunc_pt(pt: f64) -> f64 {
 }
 
 // Blink integer CSS pixel rounding (round(px) * 0.75pt).
+@inline(never)
 pub fn blink_snap_px_pt(pt: f64) -> f64 {
     std.f64.floor(pt * (96.0 / 72.0) + 0.5) * 0.75
 }
@@ -3379,7 +3393,9 @@ pub enum DrawCommand {
     Transform { matrix: Matrix2D }
     ClipRect { rect: Rect, radii: CornerRadii }
     ClipPath { ops: Vec<PathOp>, fill_rule: FillRule }
-    ClipText { runs: Vec<TextRun> }
+    // `outlines`: clip by the outlines of the glyphs, never through a soft mask. The clip then holds in any
+    // coordinate system, next to other soft masks, and its text can be searched.
+    ClipText { runs: Vec<TextRun>, outlines: bool }
     FillRect { rect: Rect, radii: CornerRadii, color: Color }
     FillBlurredRect { rect: Rect, radii: CornerRadii, color: Color, sigma: f64 }
     FillBlurredInsetRect { pad_rect: Rect, hole: Rect, hole_radii: CornerRadii, outer_rect: Rect, color: Color, sigma: f64 }
@@ -4548,7 +4564,7 @@ pub fn normalize_print_scale(scale: f64) -> f64 {
     if !(scale == scale) {
         return 1.0
     }
-    std.f64.clamp(scale, 0.1, 2.0)
+    f64_clamp(scale, 0.1, 2.0)
 }
 
 pub fn RenderOptions.default() -> RenderOptions {

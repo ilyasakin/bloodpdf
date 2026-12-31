@@ -1144,7 +1144,7 @@ test "fractional tracking preserves subpixel advances and pair positioning" {
         })?
     } catch { PdfError { .. } => { assert false; return } }
     let run = reg.shape_run(id, "AVA", 10.0, Color.black(), 0.0, 0.0, 0.0162, 0.0)
-    let em = run.font_size
+    let em = 13.328125 * 0.75
     let expected = 2.02 * em - 0.080 * run.font_size + 3.0 * 0.0162
     assert std.f64.abs(run.width - expected) < 0.00001
     assert std.f64.abs(reg.measure_text(id, "AVA", 10.0, 0.0162) - expected) < 0.00001
