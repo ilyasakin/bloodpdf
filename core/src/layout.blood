@@ -3984,9 +3984,10 @@ priv fn collect_svg_images(mut state: LayoutState, owner: u32, move refs: Vec<(u
     images
 }
 
-// `owner` is the element that shows the SVG, if it is known. Nothing is lost in a transparent one.
+// `owner` is the element that shows the SVG. Nothing is lost in a hidden one. It isn't known for
+// backgrounds and list markers, so there are no warnings for these.
 priv fn warn_unsupported_svg(mut state: LayoutState, owner: u32, names: [str]) {
-    if names.is_empty() { return }
+    if names.is_empty() || owner == DOM_NONE || state.styled.pool.styles[state.styled.node_style_id(owner).to_u64()].visibility != Visibility.Visible { return }
     let n = owner
     while n != DOM_NONE {
         if state.styled.pool.styles[state.styled.node_style_id(n).to_u64()].opacity <= 0.0 { return }

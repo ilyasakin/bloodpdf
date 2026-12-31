@@ -1474,7 +1474,7 @@ priv fn SvgDefs.knows(d: SvgDefs, kind: u64, id: str) -> bool {
 
 // Notes the effects of an element that paints something from `from` on.
 priv fn svg_miss_effects(mut defs: SvgDefs, st: SvgState, cmds: [DrawCommand], from: u64) {
-    if st.filter.is_empty() && !st.has_blend { return }
+    if !st.visible || (st.filter.is_empty() && !st.has_blend) { return }
     for i in from..cmds.len() {
         match cmds[i] {
             DrawCommand.DrawPath { .. } | DrawCommand.DrawText { .. } | DrawCommand.DrawImage { .. } | DrawCommand.FillRect { .. }
@@ -1513,19 +1513,13 @@ priv fn svg_would_paint(
     let shows = st.visible && ((tag != "line" && svg_paint_shows(defs, st.fill, st.color, st.fill_opacity))
         || (st.stroke_width > 0.0 && svg_paint_shows(defs, st.stroke, st.color, st.stroke_opacity)))
     if !packed_str_has(";g;a;text;tspan;", tag) {
-        if tag == "image" {
-            return st.visible && (svg_attr_len_opt(dom, node_id, "width", vb_w, st.font_size) ?? 1.0) > 0.0
-                && (svg_attr_len_opt(dom, node_id, "height", vb_h, st.font_size) ?? 1.0) > 0.0
-        }
-        if !shows { return false }
-        let area = svg_ops_bbox(svg_extract_shape_ops(dom, node_id, tag, vb_w, vb_h, st.font_size).view_of())
-        return area.w > 0.0 || area.h > 0.0
+        return if tag == "image" { st.visible } else { shows && packed_str_has(";path;rect;circle;ellipse;line;polygon;polyline;", tag) }
     }
     let cid = dom.first_child(node_id)
     while cid != DOM_NONE && defs.content_visits < SVG_MAX_CONTENT_VISITS {
         defs.content_visits += 1
         if dom.nodes[cid.to_u64()].kind != NodeKind.Element {
-            if shows && packed_str_has(";text;tspan;", tag) && !dom.node_text(cid).trim().is_empty() { return true }
+            if shows && st.font_size > 0.0 && packed_str_has(";text;tspan;", tag) && !dom.node_text(cid).trim().is_empty() { return true }
         } else if svg_conditions_hold(dom, cid) {
             let child = svg_clone_child_state(st)
             svg_apply_node_attrs(mut child, dom, cid, vb_w, vb_h, styled, false)
@@ -1537,9 +1531,12 @@ priv fn svg_would_paint(
 }
 
 // Notes <text> in a <clipPath>, which takes away what the text would let through.
-priv fn svg_miss_clip_text(dom: DomTree, mut defs: SvgDefs, node_id: u32, vb_w: f64, vb_h: f64, styled: StyledTree) {
+priv fn svg_miss_clip_text(dom: DomTree, mut defs: SvgDefs, clip_id: u32, node_id: u32, vb_w: f64, vb_h: f64, styled: StyledTree) {
     if defs.has_missed("<text> in <clipPath>") { return }
-    let st = svg_default_state(Matrix2D.identity(), Color.black())
+    let above = svg_default_state(Matrix2D.identity(), Color.black())
+    if node_id.to_u64() < styled.node_style.len() { above.visible = styled.pool.styles[styled.node_style_id(node_id).to_u64()].visibility == Visibility.Visible }
+    svg_apply_node_attrs(mut above, dom, clip_id, vb_w, vb_h, styled, false)
+    let st = svg_clone_child_state(above)
     svg_apply_node_attrs(mut st, dom, node_id, vb_w, vb_h, styled, false)
     if svg_would_paint(dom, node_id, "text", st, vb_w, vb_h, mut defs, styled) { defs.miss("<text> in <clipPath>") }
 }
@@ -1589,6 +1586,7 @@ priv fn svg_miss_paint(mut defs: SvgDefs, p: SvgPaint, opacity: f64, is_text: bo
 }
 
 priv fn svg_miss_text_paint(mut defs: SvgDefs, st: SvgState) {
+    if st.font_size <= 0.0 { return }
     svg_miss_paint(mut defs, st.fill, st.fill_opacity, true)
     if st.stroke_width > 0.0 { svg_miss_paint(mut defs, st.stroke, st.stroke_opacity, true) }
 }
@@ -2004,7 +2002,7 @@ priv fn svg_collect_clip_ops(
     while cid != DOM_NONE {
         if dom.nodes[cid.to_u64()].kind == NodeKind.Element && !svg_node_is_display_none(dom, cid, styled) && svg_conditions_hold(dom, cid) {
             let ctag = svg_lower_ascii(dom.node_tag(cid))
-            if ctag == "text" { svg_miss_clip_text(dom, mut defs, cid, vb_w, vb_h, styled) }
+            if ctag == "text" { svg_miss_clip_text(dom, mut defs, clip_node_id, cid, vb_w, vb_h, styled) }
             if svg_get_attr_ci(dom, cid, "clip-rule") is .Some(cr) {
                 if svg_lower_ascii(cr.trim()) == "evenodd" {
                     rule = FillRule.EvenOdd
@@ -2023,7 +2021,6 @@ priv fn svg_collect_clip_ops(
                         let u_ctm = Matrix2D.mul(child_ctm, Matrix2D.translate(ux, uy))
                         if target_id.to_u64() < dom.nodes.len() && !svg_node_is_display_none(dom, target_id, styled) && svg_conditions_hold(dom, target_id) {
                             let ttag = svg_lower_ascii(dom.node_tag(target_id))
-                            if ttag == "text" { svg_miss_clip_text(dom, mut defs, target_id, vb_w, vb_h, styled) }
                             let raw_ops = svg_extract_shape_ops(dom, target_id, ttag, vb_w, vb_h, font_size)
                             let tx = svg_transform_ops(raw_ops.view_of(), u_ctm)
                             svg_append_ops(mut out_ops, tx.view_of())
@@ -3404,7 +3401,7 @@ priv fn svg_render_element(
                         if svg_get_attr_ci(dom, fc, "stddeviation") is .Some(sd) {
                             blur_sigma = std.f64.max(blur_sigma, svg_parse_f64(sd, 0.0))
                         }
-                    } else if dom.nodes[fc.to_u64()].kind == NodeKind.Element {
+                    } else if dom.nodes[fc.to_u64()].kind == NodeKind.Element && !packed_str_has(";title;desc;metadata;", svg_lower_ascii(dom.node_tag(fc))) {
                         only_blurs = false
                     }
                     fc = dom.next_sibling(fc)
