@@ -3972,34 +3972,52 @@ priv fn resolve_image_source(mut state: LayoutState, src: str) -> Option<LayoutI
 }
 
 // The raster images that <image> elements show.
-priv fn collect_svg_images(mut state: LayoutState, move refs: Vec<(u32, str)>) -> Map<u32, RasterImageRef> {
+priv fn collect_svg_images(mut state: LayoutState, owner: u32, move refs: Vec<(u32, str)>) -> Map<u32, RasterImageRef> {
     let images = Map.new<u32, RasterImageRef>()
     for (id, src) in move refs {
         match resolve_image_source(mut state, src) {
             .Some(LayoutImageSource.Raster { raster }) => images.insert(id, raster)
-            .Some(LayoutImageSource.Svg { .. }) => warn_unsupported_svg(mut state, ["<image> with an SVG inside"])
+            .Some(LayoutImageSource.Svg { .. }) => warn_unsupported_svg(mut state, owner, ["<image> with an SVG inside"])
             _ => ()
         }
     }
     images
 }
 
-priv fn warn_unsupported_svg(mut state: LayoutState, names: [str]) {
+// `owner` is the element that shows the SVG, if it is known. Nothing is lost in a transparent one.
+priv fn warn_unsupported_svg(mut state: LayoutState, owner: u32, names: [str]) {
+    if names.is_empty() { return }
+    let n = owner
+    while n != DOM_NONE {
+        if state.styled.pool.styles[state.styled.node_style_id(n).to_u64()].opacity <= 0.0 { return }
+        n = state.dom.nodes[n.to_u64()].parent
+    }
     for name in names { warn_image_once(mut state.warnings, "svg: $name is not supported") }
+}
+
+priv const SVG_GRADIENT_TEXT: str = "svg: gradient on <text> is not supported"
+
+// Gradient text is painted after all when something else on the page makes the PDF list its gradients.
+priv fn drop_painted_gradient_warning(mut state: LayoutState, root: LayoutBox) {
+    let at = for i in 0..state.warnings.len() { if state.warnings[i] == SVG_GRADIENT_TEXT { break i } } else { return }
+    let painted = box_tree_needs_writer_objects(root.children.view_of(), state.styled.pool, state.extras.view_of(), 0u32)
+        || box_tree_needs_writer_objects(state.fixed_boxes.view_of(), state.styled.pool, state.extras.view_of(), 0u32)
+        || (for st in state.styled.pool.styles { if style_needs_writer_bg(st) { break true } } else { false })
+    if painted { let _ = state.warnings.remove(at) ?? "" }
 }
 
 // Draws an SVG document that is used as an image. When it paints images, it is drawn again with them,
 // so images in unused definitions are never decoded.
 priv fn draw_svg_image(
-    mut state: LayoutState, mut fonts: FontRegistry, dom: DomTree, root: u32, target: Rect, color: Color, move kept: Option<StyledTree>,
+    mut state: LayoutState, mut fonts: FontRegistry, dom: DomTree, root: u32, target: Rect, color: Color, move kept: Option<StyledTree>, owner: u32 = DOM_NONE,
 ) -> Vec<DrawCommand> {
     let styled = move kept ?? svg_document_styles(dom, target.w, target.h)
     let drawing = draw_svg(dom, root, target, mut fonts, color, styled, Map.new(), true)
     if !drawing.missing.is_empty() {
-        let images = collect_svg_images(mut state, move drawing.missing)
+        let images = collect_svg_images(mut state, owner, move drawing.missing)
         drawing = draw_svg(dom, root, target, mut fonts, color, styled, move images, true)
     }
-    warn_unsupported_svg(mut state, drawing.unsupported.view_of())
+    warn_unsupported_svg(mut state, owner, drawing.unsupported.view_of())
     move drawing.commands
 }
 
@@ -4115,13 +4133,11 @@ priv fn layout_svg_element(
     // viewBox scale, which also determines the quantized device font size.
     let target = Rect { x: 0.0, y: 0.0, w: blink_layout_unit_trunc_pt(cw), h: blink_layout_unit_trunc_pt(ch) }
     let drawing = draw_svg(state.dom, node_id, target, mut fonts, s.color, state.styled, Map.new(), false)
-    let warned = state.warnings.len()
     if !drawing.missing.is_empty() {
-        let images = collect_svg_images(mut state, move drawing.missing)
+        let images = collect_svg_images(mut state, node_id, move drawing.missing)
         drawing = draw_svg(state.dom, node_id, target, mut fonts, s.color, state.styled, move images, false)
     }
-    warn_unsupported_svg(mut state, drawing.unsupported.view_of())
-    if s.opacity <= 0.0 { state.warnings.truncate(warned) }
+    warn_unsupported_svg(mut state, node_id, drawing.unsupported.view_of())
     let cmds = move drawing.commands
 
     let box_w = cw + pad.left + pad.right + border.left + border.right
@@ -4350,7 +4366,7 @@ priv fn layout_img_element(
     let svg_cmds: Vec<DrawCommand> = []
     let kind = BoxKind.Image
     if move svg_dom_opt is .Some((sdom, srid, kept)) {
-        svg_cmds = draw_svg_image(mut state, mut fonts, sdom, srid, Rect { x: 0.0, y: 0.0, w: img_w, h: img_h }, s.color, move kept)
+        svg_cmds = draw_svg_image(mut state, mut fonts, sdom, srid, Rect { x: 0.0, y: 0.0, w: img_w, h: img_h }, s.color, move kept, node_id)
         kind = BoxKind.Svg
     }
 
@@ -27682,6 +27698,7 @@ priv fn layout_document_impl(
             state.extras[canvas_eidx].background_tile_ids = []
         }
     }
+    drop_painted_gradient_warning(mut state, root_box)
     ext_images = move state.ext_images
 
     report_unresolved_images(state.unresolved, mut state.warnings)

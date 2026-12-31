@@ -1728,8 +1728,15 @@ test "styles are only kept for drawing when the size of an SVG image can't chang
     }
 }
 
-test "looking for clipped content to warn about leaves the bounding boxes of the drawing alone" {
-    let uses = "<use href='#r'/>".repeat(5u64)
-    let svg = "<svg viewBox='0 0 9 9'><clipPath id='c'><text>A</text></clipPath><g id='r' clip-path='url(#c)'>$uses</g><clipPath id='b' clipPathUnits='objectBoundingBox'><rect width='1' height='1'/></clipPath><rect width='9' height='9' fill='red' clip-path='url(#b)'/></svg>"
+test "looking for clipped content to warn about leaves the visits of the drawing alone" {
+    let clipped = "<rect width='1' height='1' clip-path='url(#c)'/>".repeat(16384u64)
+    let svg = "<svg viewBox='0 0 9 9'><clipPath id='c'><text>A</text></clipPath>$clipped<clipPath id='b' clipPathUnits='objectBoundingBox'><rect width='1' height='1'/></clipPath><rect width='9' height='9' fill='red' clip-path='url(#b)'/></svg>"
     assert svg_test_fills(svg) == [Color.rgb(255, 0, 0)]
+}
+
+test "a switch with only a foreignObject takes one visit of the drawing" {
+    let tile = "<switch><foreignObject/></switch><g/><g/><g/><g/><g/><g/><g/><g/><g/><g/><g/><g/><rect width='1' height='1' fill='blue'/>"
+    let svg = "<svg viewBox='0 0 140 60'><pattern id='p' width='1' height='1' patternUnits='userSpaceOnUse' overflow='visible'>$tile</pattern><rect width='64' height='64' fill='url(#p)'/><rect width='20' height='20' x='80' fill='red'/></svg>"
+    let fills = svg_test_fills(svg)
+    assert fills[fills.len() - 1] == Color.rgb(255, 0, 0)
 }

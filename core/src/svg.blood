@@ -1246,6 +1246,7 @@ pub struct RasterImageRef {
 priv const SVG_MAX_RENDER_VISITS: u32 = 65536
 priv const SVG_MAX_USE_EXPANSIONS: u32 = 4096
 priv const SVG_MAX_BBOX_VISITS: u32 = 16384
+priv const SVG_MAX_CONTENT_VISITS: u32 = 1024
 
 priv const SVG_DEF_IDS: u64 = 0u64
 priv const SVG_DEF_GRAD: u64 = 1u64
@@ -1265,7 +1266,7 @@ priv struct SvgDefs {
     render_visits: u32
     use_expansions: u32
     bbox_visits: u32
-    // The visits of `svg_has_content`, which must not use up those of the drawing.
+    // The elements looked at for warnings, which must not use up the visits of the drawing.
     content_visits: u32 = 0
     // Names what the drawing uses but isn't painted.
     unsupported: Vec<str> = []
@@ -1458,131 +1459,78 @@ priv fn svg_lookup_def(dom: DomTree, mut defs: SvgDefs, kind: u64, id: str) -> O
 
 // Notes something that isn't painted, once per drawing.
 priv fn SvgDefs.miss(mut d: SvgDefs, what: str) {
-    for u in d.unsupported { if u == what { return } }
-    vpush_str(mut d.unsupported, what.clone())
+    if !d.has_missed(what) { vpush_str(mut d.unsupported, what.clone()) }
 }
 
-// Whether `filter` changes the drawing. A reference to a missing <filter> doesn't.
-priv fn svg_filter_applies(dom: DomTree, mut defs: SvgDefs, filter: str) -> bool {
-    for part in split_ascii_byte(filter, ')') {
-        let f = part.trim()
-        if !f.contains("(") { continue }
-        if !svg_lower_ascii(f).starts_with("url(") { return true }
-        if svg_parse_url_ref("$f)") is .Some(id) {
-            if svg_lookup_def(dom, mut defs, SVG_DEF_FILTER, id).is_some() { return true }
-        }
-    }
+priv fn SvgDefs.has_missed(d: SvgDefs, what: str) -> bool {
+    for u in d.unsupported { if u == what { return true } }
     false
+}
+
+// Whether a definition is known already. The warnings never search the whole document for one.
+priv fn SvgDefs.knows(d: SvgDefs, kind: u64, id: str) -> bool {
+    !id.is_empty() && d.maps[kind].lookup(id).is_some()
 }
 
 // Notes the effects of an element that paints something from `from` on.
-priv fn svg_miss_effects(dom: DomTree, mut defs: SvgDefs, st: SvgState, cmds: [DrawCommand], from: u64) {
-    if (!st.filter.is_empty() || st.has_blend) && svg_paints(cmds, from) { svg_miss_seen_effects(dom, mut defs, st) }
-}
-
-priv fn svg_miss_seen_effects(dom: DomTree, mut defs: SvgDefs, st: SvgState) {
-    if svg_filter_applies(dom, mut defs, st.filter) { defs.miss("<filter>") }
-    if st.has_blend { defs.miss("mix-blend-mode") }
-}
-
-// Whether anything is painted by the commands from `from` on.
-priv fn svg_paints(cmds: [DrawCommand], from: u64) -> bool {
+priv fn svg_miss_effects(mut defs: SvgDefs, st: SvgState, cmds: [DrawCommand], from: u64) {
+    if st.filter.is_empty() && !st.has_blend { return }
     for i in from..cmds.len() {
         match cmds[i] {
             DrawCommand.DrawPath { .. } | DrawCommand.DrawText { .. } | DrawCommand.DrawImage { .. } | DrawCommand.FillRect { .. }
-                | DrawCommand.FillBlurredRect { .. } | DrawCommand.FillLinearGradient { .. } | DrawCommand.FillRadialGradient { .. } => return true
+                | DrawCommand.FillBlurredRect { .. } | DrawCommand.FillLinearGradient { .. } | DrawCommand.FillRadialGradient { .. } => {
+                svg_miss_seen_effects(mut defs, st)
+                return
+            }
             _ => ()
         }
     }
-    false
 }
 
-priv fn svg_text_not_blank(dom: DomTree, node_id: u32) -> bool {
-    let text = std.bytes.Bytes.new()
-    svg_collect_text_content(dom, node_id, 0, mut text)
-    !text.into_str_lossy().trim().is_empty()
+priv fn svg_miss_seen_effects(mut defs: SvgDefs, st: SvgState) {
+    if st.has_blend { defs.miss("mix-blend-mode") }
+    for part in split_ascii_byte(st.filter, ')') {
+        let f = part.trim()
+        if !f.contains("(") { continue }
+        // A reference to a missing <filter> does nothing.
+        if svg_lower_ascii(f).starts_with("url(") && !defs.knows(SVG_DEF_FILTER, svg_parse_url_ref("$f)") ?? "") { continue }
+        defs.miss("<filter>")
+    }
 }
 
-// Whether the fill or stroke of an element can be seen.
-priv fn svg_shows(dom: DomTree, mut defs: SvgDefs, st: SvgState) -> bool {
-    svg_paint_shows(dom, mut defs, st.fill, st.color, st.opacity * st.fill_opacity)
-        || svg_stroke_shows(dom, mut defs, st)
-}
-
-priv fn svg_stroke_shows(dom: DomTree, mut defs: SvgDefs, st: SvgState) -> bool {
-    st.stroke_width > 0.0 && svg_paint_shows(dom, mut defs, st.stroke, st.color, st.opacity * st.stroke_opacity)
-}
-
-priv fn svg_paint_shows(dom: DomTree, mut defs: SvgDefs, p: SvgPaint, current_color: Color, opacity: f64) -> bool {
+priv fn svg_paint_shows(defs: SvgDefs, p: SvgPaint, current_color: Color, opacity: f64) -> bool {
     if opacity <= 0.0 { return false }
     if p.has_color { return !svg_resolve_paint_color(p, current_color).is_transparent() }
-    !p.gradient_id.is_empty()
-        && (svg_lookup_def(dom, mut defs, SVG_DEF_GRAD, p.gradient_id).is_some() || svg_lookup_def(dom, mut defs, SVG_DEF_PATTERN, p.gradient_id).is_some())
+    defs.knows(SVG_DEF_GRAD, p.gradient_id) || defs.knows(SVG_DEF_PATTERN, p.gradient_id)
 }
 
-// Whether a marker of the element can be seen, which doesn't depend on its fill and stroke.
-priv fn svg_marker_shows(
-    dom: DomTree, node_id: u32, tag: str, st: SvgState, vb_w: f64, vb_h: f64, mut defs: SvgDefs, styled: StyledTree, depth: u32,
+// Whether an element would paint a shape, image or text of its own or in a group. What it doesn't
+// look into, such as <use>, counts as nothing. The visits are limited for the whole drawing.
+priv fn svg_would_paint(
+    dom: DomTree, node_id: u32, tag: str, st: SvgState, vb_w: f64, vb_h: f64, mut defs: SvgDefs, styled: StyledTree, depth: u32 = 0,
 ) -> bool {
-    if !packed_str_has(";path;line;polyline;polygon;", tag) || (st.marker_start.is_empty() && st.marker_mid.is_empty() && st.marker_end.is_empty()) { return false }
-    let has_vertex = [false, false, false]
-    for (_, _, _, kind) in svg_extract_marker_vertices(svg_extract_shape_ops(dom, node_id, tag, vb_w, vb_h, st.font_size).view_of()) {
-        has_vertex[kind.to_u64()] = true
-    }
-    for kind in 0u8..3u8 {
-        if !has_vertex[kind.to_u64()] { continue }
-        let id = svg_marker_of(st, kind)
-        if id.is_empty() { continue }
-        let .Some(marker) = svg_lookup_def(dom, mut defs, SVG_DEF_MARKER, id) else { continue }
-        if svg_marker_size(dom, marker, st).is_none() { continue }
-        let m_st = svg_default_state(Matrix2D.identity(), st.color)
-        svg_apply_node_attrs(mut m_st, dom, marker, vb_w, vb_h, styled, false)
-        // Markers in a marker aren't painted.
-        m_st.marker_start = ""
-        m_st.marker_mid = ""
-        m_st.marker_end = ""
-        if svg_has_content(dom, marker, "g", m_st, vb_w, vb_h, mut defs, styled, depth + 1) { return true }
-    }
-    false
-}
-
-// Whether the element has something to clip that is seen, itself or in a child.
-priv fn svg_has_content(
-    dom: DomTree, node_id: u32, tag: str, st: SvgState, vb_w: f64, vb_h: f64, mut defs: SvgDefs, styled: StyledTree, depth: u32 = 0, in_text: bool = false,
-) -> bool {
-    if depth > 12 || st.display_none || st.opacity <= 0.0 || defs.content_visits >= SVG_MAX_BBOX_VISITS { return false }
-    defs.content_visits += 1
-    let is_text = in_text || tag == "text"
-    if !is_text && !packed_str_has(";g;a;svg;switch;", tag) {
-        if tag == "use" {
-            let .Some(id) = svg_parse_href_id(dom, node_id) else { return false }
-            let .Some(target) = svg_lookup_def(dom, mut defs, SVG_DEF_IDS, id) else { return false }
-            if !svg_conditions_hold(dom, target) { return false }
-            let child = svg_clone_child_state(st)
-            svg_apply_node_attrs(mut child, dom, target, vb_w, vb_h, styled, false)
-            let shown = svg_lower_ascii(dom.node_tag(target))
-            return svg_has_content(dom, target, if shown == "symbol" { "g" } else { shown }, child, vb_w, vb_h, mut defs, styled, depth + 1)
+    if depth > 12 || st.display_none || st.opacity <= 0.0 { return false }
+    let shows = st.visible && ((tag != "line" && svg_paint_shows(defs, st.fill, st.color, st.fill_opacity))
+        || (st.stroke_width > 0.0 && svg_paint_shows(defs, st.stroke, st.color, st.stroke_opacity)))
+    if !packed_str_has(";g;a;text;tspan;", tag) {
+        if tag == "image" {
+            return st.visible && (svg_attr_len_opt(dom, node_id, "width", vb_w, st.font_size) ?? 1.0) > 0.0
+                && (svg_attr_len_opt(dom, node_id, "height", vb_h, st.font_size) ?? 1.0) > 0.0
         }
-        if !st.visible { return false }
-        let is_painted = tag == "image" || (if tag == "line" { svg_stroke_shows(dom, mut defs, st) } else { svg_shows(dom, mut defs, st) })
-        if !is_painted && !svg_marker_shows(dom, node_id, tag, st, vb_w, vb_h, mut defs, styled, depth) { return false }
-        let drawing_visits = defs.bbox_visits
-        defs.bbox_visits = 0
-        let area = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
-        defs.bbox_visits = drawing_visits
+        if !shows { return false }
+        let area = svg_ops_bbox(svg_extract_shape_ops(dom, node_id, tag, vb_w, vb_h, st.font_size).view_of())
         return area.w > 0.0 || area.h > 0.0
     }
-    let is_switch = tag == "switch"
-    let cid = if is_switch { svg_switch_child(dom, node_id, mut defs.content_visits) } else { dom.first_child(node_id) }
-    while cid != DOM_NONE {
+    let cid = dom.first_child(node_id)
+    while cid != DOM_NONE && defs.content_visits < SVG_MAX_CONTENT_VISITS {
+        defs.content_visits += 1
         if dom.nodes[cid.to_u64()].kind != NodeKind.Element {
-            if is_text && st.visible && !dom.node_text(cid).trim().is_empty() && svg_shows(dom, mut defs, st) { return true }
+            if shows && packed_str_has(";text;tspan;", tag) && !dom.node_text(cid).trim().is_empty() { return true }
         } else if svg_conditions_hold(dom, cid) {
             let child = svg_clone_child_state(st)
             svg_apply_node_attrs(mut child, dom, cid, vb_w, vb_h, styled, false)
-            if svg_has_content(dom, cid, svg_lower_ascii(dom.node_tag(cid)), child, vb_w, vb_h, mut defs, styled, depth + 1, is_text) { return true }
+            if svg_would_paint(dom, cid, svg_lower_ascii(dom.node_tag(cid)), child, vb_w, vb_h, mut defs, styled, depth + 1) { return true }
         }
-        if is_switch { break }
         cid = dom.next_sibling(cid)
     }
     false
@@ -1590,40 +1538,59 @@ priv fn svg_has_content(
 
 // Notes <text> in a <clipPath>, which takes away what the text would let through.
 priv fn svg_miss_clip_text(dom: DomTree, mut defs: SvgDefs, node_id: u32, vb_w: f64, vb_h: f64, styled: StyledTree) {
+    if defs.has_missed("<text> in <clipPath>") { return }
     let st = svg_default_state(Matrix2D.identity(), Color.black())
     svg_apply_node_attrs(mut st, dom, node_id, vb_w, vb_h, styled, false)
-    if st.visible && svg_text_not_blank(dom, node_id) { defs.miss("<text> in <clipPath>") }
+    if svg_would_paint(dom, node_id, "text", st, vb_w, vb_h, mut defs, styled) { defs.miss("<text> in <clipPath>") }
 }
 
-// The width or height of a <foreignObject>, from CSS or else its attribute.
-priv fn svg_foreign_size(dom: DomTree, node_id: u32, name: str, whole: f64, font_size: f64, styled: StyledTree) -> f64 {
-    let size = svg_attr_len_opt(dom, node_id, name, whole, font_size) ?? 0.0
-    if node_id.to_u64() < styled.node_style.len() {
-        let s = styled.pool.styles[styled.node_style[node_id.to_u64()].to_u64()]
-        return if (if name == "width" { s.width } else { s.height }).resolve_opt(whole * 0.75) is .Some(pt) { pt / 0.75 } else { size }
-    }
-    for (p, v) in svg_parse_inline_style(svg_get_attr_ci(dom, node_id, "style") ?? "") {
-        if p == name { size = svg_parse_length(v, whole, font_size, dom.root_font_size) ?? size }
-    }
-    size
-}
-
-// Notes a <foreignObject> with content in an area that isn't empty. Layout paints the elements in a
-// `direct` child of an <svg> in the page, if its attributes give it a size.
-priv fn svg_miss_foreign_object(dom: DomTree, mut defs: SvgDefs, node_id: u32, st: SvgState, vb_w: f64, vb_h: f64, styled: StyledTree, direct: bool) {
-    let w = svg_foreign_size(dom, node_id, "width", vb_w, st.font_size, styled)
-    let h = svg_foreign_size(dom, node_id, "height", vb_h, st.font_size, styled)
-    if !st.visible || w <= 0.0 || h <= 0.0 { return }
-    let painted = direct && (parse_attr_f64_opt(dom, node_id, "width") ?? 0.0) > 0.0 && (parse_attr_f64_opt(dom, node_id, "height") ?? 0.0) > 0.0
+// Whether HTML has text that is seen. In an SVG image without style sheets, elements with a `style` don't count.
+priv fn svg_html_shows(dom: DomTree, node_id: u32, mut defs: SvgDefs, styled: StyledTree, visible: bool, depth: u32) -> bool {
     let cid = dom.first_child(node_id)
-    while cid != DOM_NONE {
-        let is_element = dom.nodes[cid.to_u64()].kind == NodeKind.Element
-        if (is_element && !painted) || (!is_element && !dom.node_text(cid).trim().is_empty()) {
-            defs.miss("<foreignObject>")
-            return
+    while cid != DOM_NONE && depth <= 12 && defs.content_visits < SVG_MAX_CONTENT_VISITS {
+        defs.content_visits += 1
+        if dom.nodes[cid.to_u64()].kind != NodeKind.Element {
+            if visible && !dom.node_text(cid).trim().is_empty() { return true }
+        } else {
+            let (shown, child_visible) = if cid.to_u64() < styled.node_style.len() {
+                let s = styled.pool.styles[styled.node_style_id(cid).to_u64()]
+                (s.display != Display.None && s.opacity > 0.0, s.visibility == Visibility.Visible)
+            } else {
+                (!dom.node_has_attr(cid, "style"), visible)
+            }
+            if shown && svg_html_shows(dom, cid, mut defs, styled, child_visible, depth + 1) { return true }
         }
         cid = dom.next_sibling(cid)
     }
+    false
+}
+
+// Notes a <foreignObject> with text, if its attributes alone give it a size.
+priv fn svg_miss_foreign_object(dom: DomTree, mut defs: SvgDefs, node_id: u32, st: SvgState, vb_w: f64, vb_h: f64, styled: StyledTree) {
+    if defs.has_missed("<foreignObject>") || !st.visible || svg_attr_len(dom, node_id, "width", vb_w, st.font_size) <= 0.0
+        || svg_attr_len(dom, node_id, "height", vb_h, st.font_size) <= 0.0
+    {
+        return
+    }
+    if node_id.to_u64() < styled.node_style.len() {
+        let s = styled.pool.styles[styled.node_style_id(node_id).to_u64()]
+        if !s.width.is_auto() || !s.height.is_auto() { return }
+    } else if dom.node_has_attr(node_id, "style") { return }
+    if svg_html_shows(dom, node_id, mut defs, styled, true, 0) { defs.miss("<foreignObject>") }
+}
+
+// Notes a gradient or pattern that can't be painted on text, or a pattern on a stroke.
+priv fn svg_miss_paint(mut defs: SvgDefs, p: SvgPaint, opacity: f64, is_text: bool) {
+    if p.gradient_id.is_empty() || opacity <= 0.0 { return }
+    // A color after the reference ends up in the id.
+    let id = split_ascii_byte(p.gradient_id, ')')[0]
+    if defs.knows(SVG_DEF_PATTERN, id) { defs.miss(if is_text { "<pattern> on <text>" } else { "<pattern> on a stroke" }) }
+    else if is_text && defs.knows(SVG_DEF_GRAD, id) { defs.miss("gradient on <text>") }
+}
+
+priv fn svg_miss_text_paint(mut defs: SvgDefs, st: SvgState) {
+    svg_miss_paint(mut defs, st.fill, st.fill_opacity, true)
+    if st.stroke_width > 0.0 { svg_miss_paint(mut defs, st.stroke, st.stroke_opacity, true) }
 }
 
 priv fn svg_collect_defs(dom: DomTree, root_id: u32, move images: Map<u32, RasterImageRef>) -> SvgDefs {
@@ -2130,7 +2097,7 @@ priv fn svg_render_text_children(
                     } else {
                         core
                     }
-                    svg_miss_text_paint(dom, mut defs, st, span_op)
+                    svg_miss_text_paint(mut defs, st)
                     let (item_opt, adv) = svg_shape_text_chunk_item(emit_txt, st, pen_x, pen_y, span_op, mut reg)
                     if item_opt is .Some(item) {
                         chunk.push(move item)
@@ -2170,8 +2137,8 @@ priv fn svg_render_text_children(
                     mut pen_x, mut pen_y, mut emitted_any, mut pending_space,
                     mut chunk, mut chunk_anchor, mut chunk_start_x, mut reg, mut cmds,
                 )
-                if (!ts_st.filter.is_empty() || ts_st.has_blend) && svg_has_content(dom, cid, "tspan", ts_st, vb_w, vb_h, mut defs, styled, 0, true) {
-                    svg_miss_seen_effects(dom, mut defs, ts_st)
+                if (!ts_st.filter.is_empty() || ts_st.has_blend) && svg_would_paint(dom, cid, "tspan", ts_st, vb_w, vb_h, mut defs, styled) {
+                    svg_miss_seen_effects(mut defs, ts_st)
                 }
             }
         }
@@ -2202,18 +2169,6 @@ priv fn svg_reflect_stops(stops: [GradientStop]) -> Vec<GradientStop> {
         out.push(GradientStop { offset: 1.0 - stops[j].offset * 0.5, color: stops[j].color })
     }
     out
-}
-
-// Text is painted in plain colours only. Notes a gradient or pattern on it.
-priv fn svg_miss_text_paint(dom: DomTree, mut defs: SvgDefs, st: SvgState, opacity: f64) {
-    if opacity <= 0.0 || st.font_size <= 0.0 { return }
-    let fill = if st.fill.has_color || st.fill_opacity <= 0.0 { "" } else { st.fill.gradient_id.clone() }
-    let stroke = if st.stroke.has_color || st.stroke_opacity <= 0.0 || st.stroke_width <= 0.0 { "" } else { st.stroke.gradient_id.clone() }
-    if fill.is_empty() && stroke.is_empty() { return }
-    for id in [fill, stroke] {
-        if svg_lookup_def(dom, mut defs, SVG_DEF_GRAD, id) is .Some(_) { defs.miss("gradient on <text>") }
-        if svg_lookup_def(dom, mut defs, SVG_DEF_PATTERN, id) is .Some(_) { defs.miss("<pattern> on <text>") }
-    }
 }
 
 priv fn svg_shape_text_chunk_item(
@@ -2876,20 +2831,6 @@ priv fn svg_extract_marker_vertices(ops: [PathOp]) -> Vec<(f64, f64, f64, u8)> {
     out
 }
 
-// The size of a marker and the scale of its units, or none when it isn't painted.
-priv fn svg_marker_size(dom: DomTree, marker_nid: u32, st: SvgState) -> Option<(f64, f64, f64)> {
-    let mw_raw = svg_attr_len_opt(dom, marker_nid, "markerwidth", 3.0, st.font_size) ?? 3.0
-    let mh_raw = svg_attr_len_opt(dom, marker_nid, "markerheight", 3.0, st.font_size) ?? 3.0
-    let units = svg_attr_lower(dom, marker_nid, "markerunits", "strokewidth")
-    let u_scale = if units == "userspaceonuse" { 1.0 } else { st.stroke_width }
-    if mw_raw <= 0.0 || mh_raw <= 0.0 || u_scale <= 0.0 { .None } else { .Some((mw_raw, mh_raw, u_scale)) }
-}
-
-// The marker for a vertex: 0 for the first, 2 for the last and 1 for those between.
-priv fn svg_marker_of(st: SvgState, kind: u8) -> str {
-    if kind == 0u8 { st.marker_start.clone() } else if kind == 2u8 { st.marker_end.clone() } else { st.marker_mid.clone() }
-}
-
 priv fn svg_render_single_marker(
     dom: DomTree,
     marker_nid: u32,
@@ -2905,7 +2846,12 @@ priv fn svg_render_single_marker(
     mut cmds: Vec<DrawCommand>,
 ) {
     if depth > 12 { return }
-    let .Some((mw_raw, mh_raw, u_scale)) = svg_marker_size(dom, marker_nid, st) else { return }
+    let mw_raw = svg_attr_len_opt(dom, marker_nid, "markerwidth", 3.0, st.font_size) ?? 3.0
+    let mh_raw = svg_attr_len_opt(dom, marker_nid, "markerheight", 3.0, st.font_size) ?? 3.0
+    if mw_raw <= 0.0 || mh_raw <= 0.0 { return }
+    let units = svg_attr_lower(dom, marker_nid, "markerunits", "strokewidth")
+    let u_scale = if units == "userspaceonuse" { 1.0 } else { st.stroke_width }
+    if u_scale <= 0.0 { return }
     let mw = mw_raw * u_scale
     let mh = mh_raw * u_scale
     let orient_str = svg_get_attr_ci(dom, marker_nid, "orient") ?? "0"
@@ -2941,7 +2887,9 @@ priv fn svg_render_single_marker(
     if clip_vp {
         cmd_save_clip_path(mut cmds, svg_clip_rect_ops(0.0, 0.0, mw, mh, marker_vp_ctm), FillRule.NonZero)
     }
+    let painted_from = cmds.len()
     svg_render_children(dom, marker_nid, m_st, m_vb_w, m_vb_h, mut defs, styled, depth + 1, mut reg, mut cmds)
+    svg_miss_effects(mut defs, m_st, cmds.view_of(), painted_from)
     if clip_vp { cmd_restore(mut cmds) }
     if need_op { cmd_end_opacity(mut cmds) }
 }
@@ -2962,7 +2910,13 @@ priv fn svg_render_path_markers(
     let verts = svg_extract_marker_vertices(ops)
     for i in 0..verts.len() {
         let (x, y, ang, kind) = verts[i]
-        let mid_id = svg_marker_of(st, kind)
+        let mid_id = if kind == 0u8 {
+            st.marker_start
+        } else if kind == 2u8 {
+            st.marker_end
+        } else {
+            st.marker_mid
+        }
         if !mid_id.is_empty() {
             if svg_lookup_def(dom, mut defs, SVG_DEF_MARKER, mid_id) is .Some(m_nid) {
                 svg_render_single_marker(dom, m_nid, x, y, ang, kind == 0u8, st, mut defs, styled, depth, mut reg, mut cmds)
@@ -3036,11 +2990,7 @@ priv fn svg_emit_shape(
         .None
     }
 
-    if stroke_color.is_none() && stroke_gradient.is_none() && stroke_radial_gradient.is_none() && st.stroke_opacity > 0.0
-        && scaled_sw > 0.0 && !st.stroke.gradient_id.is_empty() && svg_lookup_def(dom, mut defs, SVG_DEF_PATTERN, st.stroke.gradient_id) is .Some(_)
-    {
-        defs.miss("<pattern> on a stroke")
-    }
+    if scaled_sw > 0.0 { svg_miss_paint(mut defs, st.stroke, st.stroke_opacity, false) }
 
     let has_fill = fill_color.is_some() || fill_gradient.is_some() || fill_radial_gradient.is_some() || fill_pattern_nid.is_some()
     let has_stroke = stroke_color.is_some() || stroke_gradient.is_some() || stroke_radial_gradient.is_some()
@@ -3169,19 +3119,19 @@ priv fn svg_conditions_hold(dom: DomTree, node_id: u32) -> bool {
 }
 
 // The child that a <switch> paints: the first element whose conditions hold. A <foreignObject> isn't
-// painted here, so the fallback next to one is, if there is one. Counts the children it looks at in `visits`.
+// painted here, so the fallback next to one is. Counts the children it looks at in `visits`.
 priv fn svg_switch_child(dom: DomTree, node_id: u32, mut visits: u32) -> u32 {
-    let foreign = DOM_NONE
     let cid = dom.first_child(node_id)
     while cid != DOM_NONE {
         visits += 1
-        if dom.nodes[cid.to_u64()].kind == NodeKind.Element && svg_conditions_hold(dom, cid) {
-            if svg_lower_ascii(dom.node_tag(cid)) != "foreignobject" { return cid }
-            if foreign == DOM_NONE { foreign = cid }
+        if dom.nodes[cid.to_u64()].kind == NodeKind.Element && svg_lower_ascii(dom.node_tag(cid)) != "foreignobject"
+            && svg_conditions_hold(dom, cid)
+        {
+            break
         }
         cid = dom.next_sibling(cid)
     }
-    foreign
+    cid
 }
 
 priv fn svg_render_element(
@@ -3214,9 +3164,11 @@ priv fn svg_render_element(
     let st = svg_clone_child_state(parent_st)
     svg_apply_node_attrs(mut st, dom, node_id, vb_w, vb_h, styled, false)
     let proceed = !st.display_none && st.opacity > 0.0
-    if proceed && tag == "foreignobject" {
-        svg_miss_foreign_object(dom, mut defs, node_id, st, vb_w, vb_h, styled, depth == 0 && defs.in_page)
-        if dom.node_tag_is(node.parent, "switch") { return }
+    // Layout paints a <foreignObject> child of an <svg> in the page with a plain number as its size.
+    if proceed && tag == "foreignobject" && !(depth == 0 && defs.in_page
+        && (parse_attr_f64_opt(dom, node_id, "width") ?? 0.0) > 0.0 && (parse_attr_f64_opt(dom, node_id, "height") ?? 0.0) > 0.0)
+    {
+        svg_miss_foreign_object(dom, mut defs, node_id, st, vb_w, vb_h, styled)
     }
     let painted_from = cmds.len()
 
@@ -3246,7 +3198,7 @@ priv fn svg_render_element(
                 let clip_rule = svg_collect_clip_ops(
                     dom, clip_nid, clip_ctm, clip_vb_w, clip_vb_h, st.font_size, mut defs, styled, 0, mut clip_ops
                 )
-                if defs.unsupported.len() > noted && !svg_has_content(dom, node_id, tag, st, vb_w, vb_h, mut defs, styled) {
+                if defs.unsupported.len() > noted && !svg_would_paint(dom, node_id, tag, st, vb_w, vb_h, mut defs, styled) {
                     defs.unsupported.truncate(noted)
                 }
                 let cb = svg_ops_bbox(clip_ops.view_of())
@@ -3418,7 +3370,7 @@ priv fn svg_render_element(
                                 cmd_save_clip_path(mut cmds, svg_clip_rect_ops(ux, uy, dst_w, dst_h, pre_ctm), FillRule.NonZero)
                             }
                             svg_render_children(dom, target_id, use_st, sym_vb_w, sym_vb_h, mut defs, styled, depth + 1, mut reg, mut cmds)
-                            svg_miss_effects(dom, mut defs, use_st, cmds.view_of(), group_start)
+                            svg_miss_effects(mut defs, use_st, cmds.view_of(), group_start)
                             if clip_sym {
                                 cmd_restore(mut cmds)
                             }
@@ -3523,7 +3475,7 @@ priv fn svg_render_element(
                 let txt_buf = std.bytes.Bytes.new()
                 svg_collect_text_content(dom, node_id, 0, mut txt_buf)
                 let txt = collapse_whitespace(txt_buf.into_str_lossy(), WhiteSpace.Normal).trim()
-                if !txt.is_empty() { svg_miss_text_paint(dom, mut defs, st, span_op) }
+                if !txt.is_empty() { svg_miss_text_paint(mut defs, st) }
                 let (item_opt, _) = svg_shape_text_chunk_item(txt, st, ux + dx, uy + dy, span_op, mut reg)
                 if item_opt is .Some(item) {
                     chunk.push(move item)
@@ -3547,7 +3499,7 @@ priv fn svg_render_element(
         }
     }
 
-    svg_miss_effects(dom, mut defs, st, cmds.view_of(), painted_from)
+    svg_miss_effects(mut defs, st, cmds.view_of(), painted_from)
     if pushed_mask {
         cmd_end_soft_mask(mut cmds)
     }
@@ -3679,7 +3631,7 @@ priv fn draw_svg(
     // Layout applies the effects of an <svg> in the page, but not a <filter>, or a `filter` that isn't in its style.
     root_st.has_blend = false
     if standalone || svg_lower_ascii(root_st.filter).contains("url(") || styled.node_style.is_empty() || styled.pool.styles[styled.node_style_id(svg_node_id).to_u64()].filters.is_empty() {
-        svg_miss_effects(dom, mut defs, root_st, cmds.view_of(), root_group_start)
+        svg_miss_effects(mut defs, root_st, cmds.view_of(), root_group_start)
     }
 
     if need_root_group {
