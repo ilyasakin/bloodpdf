@@ -6820,11 +6820,15 @@ priv fn push_empty_inline_strut(
     })
 }
 
-// Whether atoms[from..] hold anything but inline box boundaries and empty-box struts.
+// Whether atoms[from..] hold anything but inline box boundaries, empty-box struts and the bidi
+// controls of unicode-bidi / dir (push_bidi_ctrl_atom: format-ignorable, they draw nothing).
 priv fn inline_atoms_have_content(atoms: [InlineAtom], from: u64) -> bool {
     for i in from..atoms.len() {
         match atoms[i].kind {
             InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } | InlineAtomKind.Strut { .. } => continue
+            InlineAtomKind.Word { text } => {
+                if !is_all_format_ignorable(text) { return true }
+            }
             _ => return true
         }
     }
@@ -7982,12 +7986,15 @@ priv fn normalize_cross_span_whitespace(move src: Vec<InlineAtom>) -> Vec<Inline
                 out.push(move a)
             }
             InlineAtomKind.HardBreak => {
-                // Remove any collapsible spaces immediately preceding a forced break (ignoring intervening close/open? stop at non-space)
+                // Remove any collapsible spaces immediately preceding a forced break (ignoring intervening close/open? stop at non-space).
+                // The struts of empty inline boxes stay, and spaces before them go too.
                 let k = out.len()
                 while k > 0u64 {
-                    if out[k - 1u64].kind is InlineAtomKind.Space { collapsible: true, .. } {
-                        let _ = try { out.pop()? } catch { std.NotFound { .. } => break }
-                        k = out.len()
+                    if out[k - 1u64].kind is InlineAtomKind.Strut { .. } {
+                        k = k - 1u64
+                    } else if out[k - 1u64].kind is InlineAtomKind.Space { collapsible: true, .. } {
+                        let _ = try { out.remove(k - 1u64)? } catch { std.NotFound { .. } => break }
+                        k = k - 1u64
                     } else {
                         break
                     }
@@ -8040,9 +8047,11 @@ priv fn normalize_cross_span_whitespace(move src: Vec<InlineAtom>) -> Vec<Inline
             }
         }
         if !seen_content && !out.is_empty() {
+            // A collapsible space is not content either: at the block start it collapses away
+            // (pretty-printed `<div>\n  <span></span>\n</div>` has no line).
             seen_content = match out[out.len() - 1u64].kind {
                 InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } | InlineAtomKind.SoftBreak
-                | InlineAtomKind.Float { .. } | InlineAtomKind.Strut { .. } => false
+                | InlineAtomKind.Float { .. } | InlineAtomKind.Strut { .. } | InlineAtomKind.Space { collapsible: true, .. } => false
                 _ => true
             }
         }
@@ -8895,13 +8904,14 @@ priv fn soft_break_allowed_before(
     atom_allows_wrap: bool,
 ) -> bool {
     let cur_len = placed.len()
-    // Find the last content atom on this line (looking past intervening OpenInline/CloseInline)
+    // Find the last content atom on this line (looking past intervening OpenInline/CloseInline
+    // and the struts of empty inline boxes)
     let prev_content_idx = cur_len
     let has_prev_content = false
     while prev_content_idx > line_start {
         prev_content_idx = prev_content_idx - 1u64
         match src_atoms[placed[prev_content_idx]].kind {
-            InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } => continue
+            InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } | InlineAtomKind.Strut { .. } => continue
             _ => { has_prev_content = true; break }
         }
     }
@@ -9364,7 +9374,8 @@ priv fn layout_inline_atoms_with_mut_floats(
                         state.layout_stack -= LINE_STACK
                         let has_line_content = for ci in line_start..placed.len() {
                             match src_atoms[placed[ci]].kind {
-                                InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } | InlineAtomKind.SoftBreak => {}
+                                InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } | InlineAtomKind.SoftBreak
+                                | InlineAtomKind.Strut { empty: true } => {}
                                 _ => { break true }
                             }
                         } else {
@@ -9470,7 +9481,7 @@ priv fn layout_inline_atoms_with_mut_floats(
                         while prev_idx > line_start {
                             prev_idx = prev_idx - 1u64
                             match src_atoms[placed[prev_idx]].kind {
-                                InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } => continue
+                                InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } | InlineAtomKind.Strut { .. } => continue
                                 InlineAtomKind.Space { .. } | InlineAtomKind.SoftBreak => {
                                     prev_allows = src_atoms[placed[prev_idx]].props.white_space != WhiteSpace.Nowrap && src_atoms[placed[prev_idx]].props.white_space != WhiteSpace.Pre
                                     break
@@ -9696,12 +9707,12 @@ priv fn layout_inline_atoms_with_mut_floats(
         }
 
         // Trim trailing collapsible spaces, hanging pre-wrap spaces, & soft breaks from [line_start, line_end)
-        // Preserve any trailing CloseInline atoms while trimming collapsible space immediately inside them!
+        // Preserve any trailing CloseInline atoms (and empty-box struts, for the line height) while trimming collapsible space immediately inside them!
         let line_end = placed.len()
         let saved_closes: Vec<u64> = []
         while line_end > line_start {
             match src_atoms[placed[line_end - 1u64]].kind {
-                InlineAtomKind.CloseInline { .. } => {
+                InlineAtomKind.CloseInline { .. } | InlineAtomKind.Strut { .. } => {
                     vpush_u64(mut saved_closes, placed[line_end - 1u64])
                     line_end = line_end - 1u64
                 }
@@ -15872,6 +15883,13 @@ priv fn has_meaningful_inline_atoms(atoms: [InlineAtom]) -> bool {
                 }
             }
             InlineAtomKind.CloseInline { .. } => {}
+            // The strut of an empty inline box without inline padding, border or margin is not
+            // content: a block holding only such boxes has no line (empty_strut_fixup drops them)
+            InlineAtomKind.Strut { empty } => {
+                if !empty {
+                    return true
+                }
+            }
             _ => return true
         }
     }
