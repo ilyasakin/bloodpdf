@@ -3399,6 +3399,76 @@ priv fn measure_pseudo_intrinsic(state: LayoutState, fonts: FontRegistry, node_i
     IntrinsicWidths { min_w: 0.0, max_w: 0.0, unbroken: true }
 }
 
+// Intrinsic widths of the inside marker (`list-style-position: inside`) that starts list item
+// `node_id`'s first line, as push_inside_list_marker_atoms lays it out. Zero when there is none.
+priv fn measure_inside_marker_intrinsic(state: LayoutState, fonts: FontRegistry, node_id: u32) -> IntrinsicWidths {
+    let none = IntrinsicWidths { min_w: 0.0, max_w: 0.0, unbroken: true }
+    let csid = state.styled.node_style_id(node_id)
+    let cs = state.styled.pool.styles[csid.to_u64()]
+    if cs.display != Display.ListItem || !cs.list_style_inside {
+        return none
+    }
+    let m_sid = state.styled.marker_style_id(node_id) ?? csid
+    let ms = state.styled.pool.styles[m_sid.to_u64()]
+    let ltype = cs.list_style_type
+    // A list-style-image marker's size is known only once the picture is decoded.
+    if !ms.has_content && (ltype == ListStyleType.None || !cs.list_style_image_url.is_empty()) {
+        return none
+    }
+    if !ms.has_content && (ltype == ListStyleType.Disc || ltype == ListStyleType.Circle || ltype == ListStyleType.Square) {
+        let m_font = fonts.resolve(ms.font_family, ms.font_weight, ms.font_style)
+        let (_, d, gap) = inside_bullet_marker_dims(fonts.ascent_pt(m_font, ms.font_size), ms.font_size)
+        let tw = d + gap
+        return IntrinsicWidths { min_w: tw, max_w: tw }
+    }
+    let marker_str = if ms.has_content {
+        eval_pseudo_content_ro(state, ms, ms.content.view_of(), node_id)
+    } else if ltype == ListStyleType.Custom {
+        cs.list_style_custom.clone()
+    } else {
+        format_signed_list_marker(ltype, list_item_ordinal(state, node_id))
+    }
+    if marker_str.is_empty() {
+        return none
+    }
+    measure_text_intrinsic(fonts, marker_str, ms)
+}
+
+// The number list item `node_id` shows: the list's start (or item count when reversed), stepped
+// over the list items before it, with value attributes resetting it (as the block layout counts).
+priv fn list_item_ordinal(state: LayoutState, node_id: u32) -> i32 {
+    let .Some(pid) = state.dom.node_parent(node_id) else { return parse_attr_i32_opt(state.dom, node_id, "value") ?? 1 }
+    let is_ol = state.dom.node_tag_is(pid, "ol")
+    let reversed = is_ol && state.dom.node_has_attr(pid, "reversed")
+    let step: i32 = if reversed { -1 } else { 1 }
+    let counter: i32 = 1
+    if is_ol {
+        if parse_attr_i32_opt(state.dom, pid, "start") is .Some(sv) {
+            counter = sv
+        } else if reversed {
+            let n: i32 = 0
+            let kc = state.dom.first_child(pid)
+            while kc != DOM_NONE {
+                if state.dom.nodes[kc.to_u64()].kind == NodeKind.Element && state.dom.node_tag_is(kc, "li") { n = n + 1 }
+                kc = state.dom.next_sibling(kc)
+            }
+            counter = n
+        }
+    }
+    let sib = state.dom.first_child(pid)
+    while sib != DOM_NONE {
+        if state.dom.nodes[sib.to_u64()].kind == NodeKind.Element
+            && state.styled.pool.styles[state.styled.node_style_id(sib).to_u64()].display == Display.ListItem
+        {
+            if parse_attr_i32_opt(state.dom, sib, "value") is .Some(lv) { counter = lv }
+            if sib == node_id { return counter }
+            counter = counter + step
+        }
+        sib = state.dom.next_sibling(sib)
+    }
+    counter
+}
+
 // Outer intrinsic widths of a ::before / ::after that is a flex item.
 priv fn measure_flex_pseudo(state: LayoutState, fonts: FontRegistry, node_id: u32, is_before: bool) -> Option<IntrinsicWidths> {
     let ps_sid = if is_before { state.styled.before_style_id(node_id) } else { state.styled.after_style_id(node_id) }
@@ -3811,6 +3881,14 @@ priv fn measure_node_intrinsic_impl(
         base_indent_w
     } else {
         0.0
+    }
+    // An inside list marker starts the first line, ahead of ::before (Tailwind's list-inside)
+    let marker_iw = measure_inside_marker_intrinsic(state, fonts, node_id)
+    if marker_iw.max_w > 0.0 {
+        push_intrinsic_inline_piece(
+            is_inline_elem, seen_break, mut inline_widths, mut cur_inline_max,
+            mut has_inline_content, mut pending_space_w, mut indent_w, marker_iw,
+        )
     }
     let before_iw = measure_pseudo_intrinsic(state, fonts, node_id, true)
     push_intrinsic_inline_piece(
@@ -14441,6 +14519,18 @@ priv fn shift_inside_list_marker(mut state: LayoutState, mut child_box: LayoutBo
     }
 }
 
+// An inside disc / circle / square marker: (the font's ascent in whole px, the bullet's size,
+// the gap after it). Blink ListMarker: the marker box is the bullet + 2px wide with inline
+// margins of -1px (start) and 1em (end), and the bullet sits 1px into it: so the bullet starts at
+// the content edge and the text after it starts 1px + 1em after the bullet. The layout
+// (push_inside_list_marker_atoms) and the intrinsic widths (measure_inside_marker_intrinsic)
+// both use it.
+priv fn inside_bullet_marker_dims(ascent: f64, font_size: f64) -> (f64, f64, f64) {
+    let asc_px = std.f64.floor(ascent * (96.0 / 72.0) + 0.5)
+    let d = f64_max(1.0, std.f64.floor(asc_px / 3.0 + 0.5)) * 0.75
+    (asc_px, d, 0.75 + font_size)
+}
+
 priv fn push_inside_list_marker_atoms(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -14498,14 +14588,8 @@ priv fn push_inside_list_marker_atoms(
     }
 
     if !has_custom_content && (eff_ltype == ListStyleType.Disc || eff_ltype == ListStyleType.Circle || eff_ltype == ListStyleType.Square) {
-        let asc_px = std.f64.floor(ascent * (96.0 / 72.0) + 0.5)
-        let d_px = f64_max(1.0, std.f64.floor(asc_px / 3.0 + 0.5))
-        let d = d_px * 0.75
+        let (asc_px, d, gap) = inside_bullet_marker_dims(ascent, ms_fs)
         let r = d * 0.5
-        // Blink ListMarker: an inside symbol marker box is the bullet + 2px wide with inline margins of
-        // -1px (start) and 1em (end), and the bullet sits 1px into it: so the bullet starts at the
-        // content edge and the text after it starts 1px + 1em after the bullet.
-        let gap = 0.75 + ms_fs
         let m_style = ComputedStyle.default()
         m_style.display = Display.InlineBlock
         m_style.color = ms_col

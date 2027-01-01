@@ -9361,3 +9361,17 @@ test "test_reg182_ellipsis_child_span_does_not_rewind_ellipsis_over_text" {
     }
     assert ell_x > 65.0
 }
+
+// Tailwind `list-inside` in a flex item: the inside marker is part of the item's first line, so
+// the list's max-content width holds it and the item stays on one line.
+test "an inside list marker counts in the max-content width of a flex item" {
+    let html = """
+    <html><body style="margin:0;font-size:12pt"><div style="display:flex"><ul style="margin:0;padding:0;list-style:square inside"><li id="a">Square one</li></ul><span>after</span></div>
+    <div style="display:flex"><ol style="margin:0;padding:0;list-style:decimal inside"><li id="b">Decimal one</li></ol><span>after</span></div>
+    <div style="display:flex"><ol start="9" style="margin:0;padding:0;list-style:decimal inside"><li>x</li><li id="c">Ten here</li></ol><span>after</span></div></body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    assert lt_must_id(lo, "a").rect.h < 20.0
+    assert lt_must_id(lo, "b").rect.h < 20.0
+    assert lt_must_id(lo, "c").rect.h < 20.0
+}
