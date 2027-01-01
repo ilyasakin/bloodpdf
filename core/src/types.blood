@@ -61,12 +61,45 @@ pub struct PdfError {
 // Geometry & Color Primitives
 // ============================================================================
 
+// CMYK ink amounts in 1/10000ths, 16 bits each from C (highest) to K.
+priv const INK_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// Colors from `device-cmyk()` also keep their ink amounts, which go into the PDF unconverted.
+// r, g and b then hold the sRGB fallback for everything that needs RGB (filters, color-mix(), ...).
 @derive(Copy, Eq, Show)
 pub struct Color {
     pub r: u8
     pub g: u8
     pub b: u8
     pub a: u8
+    pub ink: u64 = INK_NONE
+}
+
+pub fn Color.is_cmyk(c: Color) -> bool {
+    c.ink != INK_NONE
+}
+
+// `i` is 0 for C to 3 for K.
+pub fn Color.ink_at(c: Color, i: u64) -> u16 {
+    ((c.ink >> (48u64 - i * 16u64)) & 0xFFFFu64).to_u16()
+}
+
+// Amounts from 0 to 1. The fallback is the naive conversion of CSS Color 5 §10.3.
+pub fn Color.device_cmyk(cmyk: [f64; 4], a: u8) -> Color {
+    let ink: u64 = 0
+    let rgb: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let k = f64_clamp(cmyk[3], 0.0, 1.0)
+    for i in 0..4u64 {
+        let v = f64_clamp(cmyk[i], 0.0, 1.0)
+        ink = (ink << 16) | (v * 10000.0 + 0.5).to_u64()
+        rgb[i] = ((1.0 - v) * (1.0 - k) * 255.0 + 0.5).to_u8()
+    }
+    Color { r: rgb[0], g: rgb[1], b: rgb[2], a, ink }
+}
+
+// The same color with another alpha.
+pub fn Color.with_alpha(c: Color, a: u8) -> Color {
+    Color { r: c.r, g: c.g, b: c.b, a, ink: c.ink }
 }
 
 pub fn Color.rgb(r: u8, g: u8, b: u8) -> Color {
@@ -1425,6 +1458,14 @@ pub fn color_lerp_premul(c0: Color, c1: Color, t: f64) -> Color {
     let r = (c0.r.to_f64() * a0 + (c1.r.to_f64() * a1 - c0.r.to_f64() * a0) * tc) / a
     let g = (c0.g.to_f64() * a0 + (c1.g.to_f64() * a1 - c0.g.to_f64() * a0) * tc) / a
     let b = (c0.b.to_f64() * a0 + (c1.b.to_f64() * a1 - c0.b.to_f64() * a0) * tc) / a
+    if c0.is_cmyk() && c1.is_cmyk() {
+        let ink: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        for i in 0..4u64 {
+            let v0 = c0.ink_at(i).to_f64() * a0
+            ink[i] = (v0 + (c1.ink_at(i).to_f64() * a1 - v0) * tc) / a / 10000.0
+        }
+        return Color.device_cmyk(ink, a_u8)
+    }
     Color.rgba(
         std.f64.floor(f64_clamp(r + 0.5, 0.0, 255.0)).to_u8(),
         std.f64.floor(f64_clamp(g + 0.5, 0.0, 255.0)).to_u8(),
@@ -2292,7 +2333,7 @@ priv fn fnv_mix_f64(h: u64, v: f64) -> u64 {
 @overflow(wrap)
 priv fn fnv_mix_color(h: u64, c: Color) -> u64 {
     let packed = (c.r.to_u64() << 24) | (c.g.to_u64() << 16) | (c.b.to_u64() << 8) | c.a.to_u64()
-    fnv_mix_u64(h, packed)
+    fnv_mix_u64(fnv_mix_u64(h, packed), c.ink)
 }
 
 priv fn fnv_mix_len(h: u64, l: Length) -> u64 {

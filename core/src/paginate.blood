@@ -12647,7 +12647,7 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
             DrawCommand.FillRect { rect, radii, color } => {
                 if !color.is_transparent() && out.len() < limit {
                     let a = ((color.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
-                    let col = Color.rgba(sh_color.r, sh_color.g, sh_color.b, a)
+                    let col = sh_color.with_alpha(a)
                     if src.len() <= 16u64 && out.len() + 18u64 <= limit {
                         emit_gaussian_blur_rect(mut out, rect, radii, col, blur)
                     } else {
@@ -12668,13 +12668,13 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
             DrawCommand.StrokeRect { rect, radii, color, width, style } => {
                 if !color.is_transparent() && out.len() < limit {
                     let a = ((color.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
-                    cmd_stroke_rect(mut out, rect, radii, Color.rgba(sh_color.r, sh_color.g, sh_color.b, a), width, style)
+                    cmd_stroke_rect(mut out, rect, radii, sh_color.with_alpha(a), width, style)
                 }
             }
             DrawCommand.DrawLine { x1, y1, x2, y2, color, width, style } => {
                 if !color.is_transparent() && out.len() < limit {
                     let a = ((color.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
-                    cmd_draw_line(mut out, x1, y1, x2, y2, Color.rgba(sh_color.r, sh_color.g, sh_color.b, a), width, style)
+                    cmd_draw_line(mut out, x1, y1, x2, y2, sh_color.with_alpha(a), width, style)
                 }
             }
             DrawCommand.DrawPath { path } => {
@@ -12682,7 +12682,7 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
                     let vp = path.clone()
                     if vp.fill_color is .Some(fc) {
                         let a = ((fc.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
-                        vp.fill_color = .Some(Color.rgba(sh_color.r, sh_color.g, sh_color.b, a))
+                        vp.fill_color = .Some(sh_color.with_alpha(a))
                     } else if vp.fill_gradient.is_some() || vp.fill_radial_gradient.is_some() {
                         vp.fill_gradient = .None
                         vp.fill_radial_gradient = .None
@@ -12690,7 +12690,7 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
                     }
                     if vp.stroke_color is .Some(sc) {
                         let a = ((sc.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
-                        vp.stroke_color = .Some(Color.rgba(sh_color.r, sh_color.g, sh_color.b, a))
+                        vp.stroke_color = .Some(sh_color.with_alpha(a))
                     }
                     cmd_draw_path(mut out, move vp)
                 }
@@ -12701,7 +12701,7 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
                 } else if out.len() < limit {
                     let r = run.clone()
                     let a = ((r.color.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
-                    r.color = Color.rgba(sh_color.r, sh_color.g, sh_color.b, a)
+                    r.color = sh_color.with_alpha(a)
                     cmd_draw_text(mut out, move r)
                 }
             }
@@ -12919,7 +12919,7 @@ priv fn apply_css_filters(mut cmds: Vec<DrawCommand>, start_idx: u64, filters: [
                                                     let sr = run.clone()
                                                     sr.x = sr.x + GAUSS_BLUR8_OFF[ix] * radius
                                                     sr.y = sr.y + dy
-                                                    sr.color = Color.rgba(run.color.r, run.color.g, run.color.b, a_u8)
+                                                    sr.color = run.color.with_alpha(a_u8)
                                                     cmd_draw_text(mut blurred, move sr)
                                                 }
                                             }
@@ -13857,7 +13857,7 @@ priv fn run_paint_stack(
                                                 let sr = run.clone()
                                                 sr.x = sr.x + sh.offset_x + TEXT_SHADOW_OFF6[ix] * sigma
                                                 sr.y = sr.y + sh.offset_y + dy
-                                                sr.color = Color.rgba(sh.color.r, sh.color.g, sh.color.b, TEXT_SHADOW_W3X3[qy * 3u64 + qx])
+                                                sr.color = sh.color.with_alpha(TEXT_SHADOW_W3X3[qy * 3u64 + qx])
                                                 sr.stroke_color = .None
                                                 cmd_draw_text(mut cmds, move sr)
                                             }

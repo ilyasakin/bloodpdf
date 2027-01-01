@@ -663,7 +663,7 @@ priv fn push_atomic_box_atom(
 ) -> () {
     push_atom(mut atoms, InlineAtom {
         kind: InlineAtomKind.AtomicBox { box: Box.new(move bx), baseline_offset }
-        props
+        props: props.clone()
         span_style_id: STYLE_NONE
         dec_style_id: STYLE_NONE
         font_id
@@ -5628,7 +5628,6 @@ priv fn layout_form_control(
 // Inline Formatting Context (Mixed Runs, Styled Spans, Inline-Block, Wrapping)
 // ============================================================================
 
-@derive(Copy)
 priv struct InlineTextProps {
     font_size: f64
     letter_spacing: f64
@@ -5642,7 +5641,7 @@ priv struct InlineTextProps {
     numeric: FontNumeric
     white_space: WhiteSpace
     vertical_align: VerticalAlign
-    word_break: u8 // 1: break-all, 2: overflow-wrap. One byte keeps this Copy struct at 64 bytes.
+    word_break: u8 // 1: break-all, 2: overflow-wrap
     hyphens_auto: bool = false
     synthetic_bold: bool = false
 }
@@ -5948,7 +5947,7 @@ priv fn push_styled_atom(
 ) -> () {
     push_atom(mut atoms, InlineAtom {
         kind: move kind
-        props
+        props: props.clone()
         span_style_id: sp_sid
         dec_style_id: dec_sid
         font_id
@@ -6482,7 +6481,7 @@ priv fn push_plain_atom(
 ) -> () {
     push_atom(mut atoms, InlineAtom {
         kind: move kind
-        props
+        props: props.clone()
         span_style_id: STYLE_NONE
         font_id
         width

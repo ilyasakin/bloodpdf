@@ -2779,3 +2779,61 @@ test "test_reg190_wavy_text_decoration_huge_finite_coords" {
     assert !bytes_contains_ascii(pdf.view_of(), "Infinity")
     assert pdf.len() < 4096u64
 }
+
+priv fn render_uncompressed(html: str, standard: PdfStandard = PdfStandard.None) -> Vec<u8> {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.pdf_standard = standard
+    render_html_to_pdf(html, opts).pdf_bytes
+}
+
+test "device-cmyk() paints HTML and SVG with the CMYK operators" {
+    let html = """
+    <div style="background:device-cmyk(0 1 0 0.25);height:20pt"></div>
+    <div style="border:3pt double device-cmyk(1 0 0 0);height:20pt"></div>
+    <p style="color:device-cmyk(0 0 0 1)">Text</p>
+    <svg width="40" height="40"><rect width="30" height="30" fill="device-cmyk(0.1234 0 1 0)" stroke="device-cmyk(0 0.5 0 0)"/></svg>
+    """
+    let pdf = render_uncompressed(html)
+    assert bytes_contains_ascii(pdf.view_of(), "0 1 0 0.25 k\n")
+    assert bytes_contains_ascii(pdf.view_of(), "1 0 0 0 K\n")
+    assert bytes_contains_ascii(pdf.view_of(), "0 0 0 1 k\n")
+    assert bytes_contains_ascii(pdf.view_of(), "0.1234 0 1 0 k\n")
+    assert bytes_contains_ascii(pdf.view_of(), "0 0.5 0 0 K\n")
+    assert !bytes_contains_ascii(pdf.view_of(), " rg\n")
+    assert !bytes_contains_ascii(pdf.view_of(), "/DefaultCMYK")
+}
+
+test "two CMYK colors with the same sRGB fallback stay apart" {
+    let html = "<p><span style='color:device-cmyk(0 0 0 1)'>a</span><span style='color:device-cmyk(1 1 1 1)'>b</span><span style='color:#000'>c</span></p>"
+    let pdf = render_uncompressed(html)
+    assert bytes_contains_ascii(pdf.view_of(), "0 0 0 1 k\n")
+    assert bytes_contains_ascii(pdf.view_of(), "1 1 1 1 k\n")
+    assert bytes_contains_ascii(pdf.view_of(), "0 0 0 rg\n")
+}
+
+test "a gradient is CMYK only if all its visible stops are" {
+    for kind in ["linear-gradient(", "radial-gradient(", "conic-gradient("] {
+        let cmyk = render_uncompressed("<div style='height:40pt;background:$kind device-cmyk(1 0 0 0), device-cmyk(0 0 1 0), transparent)'></div>")
+        assert bytes_contains_ascii(cmyk.view_of(), "/ColorSpace /DeviceCMYK")
+        assert !bytes_contains_ascii(cmyk.view_of(), "/ColorSpace /DeviceRGB")
+        let mixed = render_uncompressed("<div style='height:40pt;background:$kind device-cmyk(1 0 0 0), red)'></div>")
+        assert bytes_contains_ascii(mixed.view_of(), "/ColorSpace /DeviceRGB")
+        assert !bytes_contains_ascii(mixed.view_of(), "/DeviceCMYK")
+    }
+}
+
+test "PDF/A gives device-cmyk() a profile through /DefaultCMYK" {
+    let needle = "/ColorSpace << /DefaultCMYK [/ICCBased "
+    for color in ["device-cmyk(0 1 0 0)", "device-cmyk(0 1 0 0 / 50%)"] {
+        let pdf = render_uncompressed("<div style='background:$color;height:20pt'></div>", PdfStandard.PdfA2b)
+        assert bytes_contains_ascii(pdf.view_of(), needle)
+        assert bytes_contains_ascii(pdf.view_of(), "0 1 0 0 k\n")
+    }
+    let text = render_uncompressed("<p style='color:device-cmyk(0 1 0 0)'>Text</p>", PdfStandard.PdfA2b)
+    assert bytes_contains_ascii(text.view_of(), needle)
+    let group = render_uncompressed("<div style='opacity:0.5'><div style='background:device-cmyk(0 1 0 0);height:20pt'></div><p>Text</p></div>", PdfStandard.PdfA2b)
+    assert bytes_contains_ascii(group.view_of(), needle)
+    let rgb = render_uncompressed("<div style='background:red;height:20pt'></div>", PdfStandard.PdfA2b)
+    assert !bytes_contains_ascii(rgb.view_of(), "/DefaultCMYK")
+}

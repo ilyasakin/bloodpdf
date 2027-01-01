@@ -11,10 +11,11 @@ For **PDF/A-2**, **PDF/A-3 (Factur-X / ZUGFeRD / XRechnung)**, **PDF/UA-1**, and
 1. [CLI Reference](#cli-reference)
 2. [Headers & Footers on Every Page](#headers--footers-on-every-page)
 3. [Print Scale (`--scale`)](#print-scale---scale)
-4. [Colour Emoji (COLR v0 / CPAL & `ccmp`)](#colour-emoji-colr-v0--cpal--ccmp)
-5. [Presentation MathML (`<math>`)](#presentation-mathml-math)
-6. [Tagged PDFs](#tagged-pdfs)
-7. [Performance & Memory Tuning](#performance--memory-tuning)
+4. [CMYK Colours (`device-cmyk()`)](#cmyk-colours-device-cmyk)
+5. [Colour Emoji (COLR v0 / CPAL & `ccmp`)](#colour-emoji-colr-v0--cpal--ccmp)
+6. [Presentation MathML (`<math>`)](#presentation-mathml-math)
+7. [Tagged PDFs](#tagged-pdfs)
+8. [Performance & Memory Tuning](#performance--memory-tuning)
 
 ---
 
@@ -117,6 +118,21 @@ Standard W3C CSS Paged Media & Generated Content for Paged Media (GCPM Level 3) 
   - `target-counter(attr(href), page[, style])`, `target-counters(attr(href), section, ".")`, `target-text(attr(href)[, content | before | after | first-letter])`, and right-aligned grid `leader(dotted | solid | space | "string")`.
 - **CSS Bookmarks & `@page :nth(An+B)`:**
   - `bookmark-level: none | <integer>`, `bookmark-label`, and `bookmark-state: open | closed` (negative `/Count` in PDF `/Outlines`), plus `@page :nth(2n+1)` / `@page :nth(2)` page selectors.
+
+---
+
+## CMYK Colours (`device-cmyk()`)
+
+`device-cmyk()` from CSS Color 5 works wherever CSS or SVG takes a colour. The ink amounts go into the PDF unconverted, as `DeviceCMYK`:
+
+```css
+h1 { color: device-cmyk(0 0 0 1); }                     /* black ink only */
+.band { background: device-cmyk(0 81% 81% 30% / 50%); } /* with alpha */
+```
+
+- **Gradients:** a gradient is painted in CMYK if all its visible stops are `device-cmyk()`, otherwise in RGB.
+- **RGB fallback:** `color-mix()`, `filter` and the shades of `groove`, `ridge`, `inset` and `outset` borders are computed in sRGB, from the naive conversion that CSS Color 5 defines.
+- **PDF/A:** the output intent stays sRGB, and a generic CMYK profile (`/DefaultCMYK`) says how to show the inks. The ink amounts don't change.
 
 ---
 
