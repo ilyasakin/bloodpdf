@@ -3600,3 +3600,287 @@ test "gh286 extreme colspan values including streamed tables never overflow or t
     let res = render_html_to_pdf(html, opts)
     assert res.page_count >= 1u32
 }
+
+// ============================================================================
+// Regression tests for commit 6aa03cb (engine.blood)
+// ============================================================================
+
+priv fn eng_reg180_make_rgb_png_uri(r: u8, g: u8, b: u8) -> str {
+    let png = std.bytes.Bytes.new()
+    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    for i in 0u64..8u64 { png.push_byte(sig[i]) }
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(4u32)
+    ihdr.push_u32_be(4u32)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(2u8) // 8-bit RGB, no alpha, so cropped PNG rewriting applies
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    engine_test_push_png_chunk(mut png, "IHDR", ihdr.view_of())
+    let raw = std.bytes.Bytes.new()
+    for _ in 0u64..4u64 {
+        raw.push_byte(0u8)
+        for _ in 0u64..4u64 {
+            raw.push_byte(r)
+            raw.push_byte(g)
+            raw.push_byte(b)
+        }
+    }
+    let zdata = zlib_compress(raw.view_of())
+    engine_test_push_png_chunk(mut png, "IDAT", zdata.view_of())
+    let empty: Vec<u8> = []
+    engine_test_push_png_chunk(mut png, "IEND", empty.view_of())
+    let b64 = engine_test_base64_encode(png.view_of())
+    "data:image/png;base64,$b64"
+}
+
+priv fn eng_reg180_stream_pdf(raw: [u8], move opts: RenderOptions) -> (Vec<u8>, u32, Vec<str>, u64) {
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw)
+    let init_len = sr.output_len()
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    let pc = sr.page_count()
+    let warns: Vec<str> = []
+    for w in sr.warnings() {
+        warns.push(w.clone())
+    }
+    (std.bytes.Bytes.into_vec(move out), pc, move warns, init_len)
+}
+
+test "test_reg180_streaming_target_text_detected_and_resolved" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+    <!doctype html><html><head><style>
+      @page { size: 400pt 260pt; margin: 20pt; }
+      body { margin: 0; font-family: Helvetica; font-size: 9pt; }
+      a.tref::after { content: " [" target-text(attr(href)) "]"; }
+    </style></head><body>
+      <div class="toc"><a class="tref" href="#late-sec">Ref</a></div>
+      <table><tbody>
+    """)
+    for i in 0u64..140u64 {
+        b.push_str("<tr><td>Row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("""
+      </tbody></table>
+      <div id="late-sec">LATE-CHAPTER-TITLE</div>
+    </body></html>
+    """)
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let (pdf, pc, _, init_len) = eng_reg180_stream_pdf(raw.view_of(), move opts)
+    assert init_len > 0u64
+    assert pc >= 4u32
+    let v = pdf.view_of()
+    // TargetText must be detected by styled_has_page_target_counters so TOC is deferred & resolved.
+    assert engine_test_bytes_contains_ascii(v, "[LATE-CHAPTER-TITLE]")
+    assert engine_test_count_ascii(v, "LATE-CHAPTER-TITLE") == 2u32
+}
+
+test "test_reg180_streaming_counter_style_batch1" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+    <!doctype html><html><head><style>
+      @page { size: 400pt 260pt; margin: 20pt; }
+      body { margin: 0; font-family: Helvetica; font-size: 9pt; }
+      @counter-style stars {
+        system: cyclic;
+        symbols: "STAR";
+        suffix: " ";
+      }
+      ul.custom { list-style-type: stars; padding-left: 50pt; margin: 0; }
+    </style></head><body><table><tbody>
+      <tr><td><ul class="custom"><li>B0-ITEM</li></ul></td></tr>
+    """)
+    for i in 1u64..132u64 {
+        b.push_str("<tr><td>Row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("<tr><td><ul class=\"custom\"><li>B1-ITEM</li></ul></td></tr>")
+    for i in 133u64..145u64 {
+        b.push_str("<tr><td>Row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let (pdf, pc, _, init_len) = eng_reg180_stream_pdf(raw.view_of(), move opts)
+    assert init_len > 0u64
+    assert pc >= 4u32
+    let v = pdf.view_of()
+    assert engine_test_bytes_contains_ascii(v, "B0-ITEM")
+    assert engine_test_bytes_contains_ascii(v, "B1-ITEM")
+    assert engine_test_count_ascii(v, "STAR") >= 2u32
+}
+
+test "test_reg180_streaming_extra_pseudos_batch1_and_eof" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+    <!doctype html><html><head><style>
+      @page { size: 400pt 260pt; margin: 20pt; }
+      body { margin: 0; font-family: Helvetica; font-size: 9pt; }
+      p { margin: 1pt 0; }
+      ul.m { margin: 0; padding-left: 50pt; }
+      ul.m li::marker { content: "MK-B1 "; }
+      p.fl::first-letter { color: #ff0000; font-size: 18pt; }
+      p.fline::first-line { color: #0000ff; }
+      span.fn { float: footnote; }
+      span.fn::footnote-call { content: "[FNCALL]"; }
+      span.fn::footnote-marker { content: "[FNMK] "; }
+    </style></head><body>
+    """)
+    // Batch 0: 128 plain paragraphs (0..127).
+    for i in 0u64..128u64 {
+        b.push_str("<p>B0-")
+        b.push_u64(i)
+        b.push_str("</p>")
+    }
+    // Batch 1 (128..255): exercise all 5 extra pseudo maps!
+    b.push_str("<ul class='m'><li>M-B1</li></ul>")
+    b.push_str("<p class='fl'>Zebra</p>")
+    b.push_str("<p class='fline'>FLINE-B1</p>")
+    b.push_str("<p>Note<span class='fn'>FN-B1</span></p>")
+    for i in 132u64..256u64 {
+        b.push_str("<p>B1-")
+        b.push_u64(i)
+        b.push_str("</p>")
+    }
+    // EOF trailing blocks (256..259): also verify style_trailing syncs extra pseudos!
+    b.push_str("<ul class='m'><li>M-EOF</li></ul>")
+    b.push_str("<p>END</p>")
+    b.push_str("</body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let (pdf, pc, _, init_len) = eng_reg180_stream_pdf(raw.view_of(), move opts)
+    assert init_len > 0u64
+    assert pc >= 8u32
+    let v = pdf.view_of()
+    // ::marker works in both Batch 1 and EOF tail.
+    assert engine_test_count_ascii(v, "MK-B1") == 2u32
+    // ::first-letter colored #ff0000 -> 1 0 0 rg.
+    assert engine_test_bytes_contains_ascii(v, "1 0 0 rg")
+    // ::first-line colored #0000ff -> 0 0 1 rg.
+    assert engine_test_bytes_contains_ascii(v, "0 0 1 rg")
+    // ::footnote-call and ::footnote-marker in Batch 1.
+    assert engine_test_bytes_contains_ascii(v, "[FNCALL]")
+    assert engine_test_bytes_contains_ascii(v, "[FNMK]")
+}
+
+test "test_reg180_streaming_block_mode_deferred_toc_preserved_across_rewind" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+    <!doctype html><html><head><style>
+      @page { size: 400pt 200pt; margin: 20pt; }
+      body { margin: 0; font-family: Helvetica; font-size: 9pt; }
+      p { margin: 2pt 0; }
+      a.toc-link::after { content: " - " target-text(attr(href)) " p." target-counter(attr(href), page); }
+    </style></head><body>
+      <div class="toc"><a class="toc-link" href="#end-sec">TOC-ENTRY</a></div>
+    """)
+    for i in 1u64..138u64 {
+        b.push_str("<p>Body block ")
+        b.push_u64(i)
+        b.push_str("</p>")
+    }
+    b.push_str("""
+      <div id="end-sec">END-SECTION-HEADING</div>
+    </body></html>
+    """)
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let (pdf, pc, _, init_len) = eng_reg180_stream_pdf(raw.view_of(), move opts)
+    assert init_len > 0u64
+    assert pc >= 4u32
+    let v = pdf.view_of()
+    // Batch 0 TOC DOM nodes must survive block-mode rewind and resolve at EOF.
+    assert engine_test_bytes_contains_ascii(v, "TOC-ENTRY")
+    assert engine_test_count_ascii(v, "END-SECTION-HEADING") == 2u32
+    assert engine_test_bytes_contains_ascii(v, "p.$pc")
+}
+
+test "test_reg180_streaming_batch0_abort_clears_warnings" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+    <!doctype html><html><head><style>
+      @page {
+        size: 400pt 260pt;
+        margin: 20pt;
+        @top-left {
+          background-image: url("data:image/png;base64,AAAA");
+          content: "x";
+        }
+      }
+      body { margin: 0; font-family: Helvetica; font-size: 9pt; column-count: 2; }
+    </style></head><body>
+    """)
+    for i in 0u64..135u64 {
+        b.push_str("<p>P")
+        b.push_u64(i)
+        b.push_str("</p>")
+    }
+    b.push_str("</body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let (_, pc, warns, init_len) = eng_reg180_stream_pdf(raw.view_of(), move opts)
+    // column-count: 2 on <body> aborts Batch 0 streaming and falls back to full render at EOF.
+    assert init_len == 0u64
+    assert pc >= 1u32
+    // Batch 0's warning must be cleared on abort so fallback render does NOT duplicate it.
+    assert warns.len() == 1u64
+    assert warns[0].contains("margin image decode failed")
+
+    let html = std.text.from_utf8_lossy(raw.view_of())
+    let direct_res = render_html_to_pdf(html, RenderOptions.default())
+    assert direct_res.warnings.len() == warns.len()
+}
+
+test "test_reg180_streaming_template_image_base_skips_cropped_ids" {
+    let png_a = eng_reg180_make_rgb_png_uri(220u8, 20u8, 20u8)
+    let png_h = eng_reg180_make_rgb_png_uri(20u8, 180u8, 20u8)
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>@page { size: 400pt 260pt; margin: 30pt 20pt; } body { margin: 0; font-size: 9pt; } td { padding: 2pt; }</style></head><body><table><tbody>")
+    b.push_str("<tr><td><img src='")
+    b.push_str(png_a)
+    b.push_str("' style='width:20pt;height:40pt;object-fit:cover;display:block'></td></tr>")
+    for i in 1u64..140u64 {
+        b.push_str("<tr><td>Row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.header_template = "<div style='width:100%'><img src='$png_h' style='width:12pt;height:12pt'></div>"
+    let (pdf, pc, _, init_len) = eng_reg180_stream_pdf(raw.view_of(), move opts)
+    assert init_len > 0u64
+    assert pc >= 5u32
+    let v = pdf.view_of()
+    // png_a -> /Im1, cropped png_a -> /Im2 (invoked once in body); header template must use /Im3 (NOT collide with /Im2!).
+    assert engine_test_count_ascii(v, "/Im2 Do") == 1u32
+    assert engine_test_count_ascii(v, "/Im3 Do") >= pc
+}
