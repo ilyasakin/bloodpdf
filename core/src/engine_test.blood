@@ -5118,3 +5118,144 @@ test "test_reg182_painted_body_large_top_margin_not_clipped_off_page" {
         assert pos.len() == 1u64 && pos[0].1 > 0.0 && pos[0].1 < 300.0
     }
 }
+
+priv fn engine_test_png_uri_of(width: u32, height: u32, bit_depth: u8, color_type: u8, raw_rows: [u8]) -> str {
+    let png = std.bytes.Bytes.new()
+    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    for i in 0u64..8u64 { png.push_byte(sig[i]) }
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(bit_depth)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    engine_test_push_png_chunk(mut png, "IHDR", ihdr.view_of())
+    let zdata = zlib_compress(raw_rows)
+    engine_test_push_png_chunk(mut png, "IDAT", zdata.view_of())
+    let empty: Vec<u8> = []
+    engine_test_push_png_chunk(mut png, "IEND", empty.view_of())
+    let b64 = engine_test_base64_encode(png.view_of())
+    "data:image/png;base64,$b64"
+}
+
+test "engine draws one xobject for a long data uri used twice, with spaces around it" {
+    // 40x30 gray: a data URI longer than the 256 bytes kept whole as a layout cache key
+    let rows: Vec<u8> = []
+    for y in 0u64..30u64 {
+        rows.push(0u8)
+        for x in 0u64..40u64 {
+            rows.push(((x * 7u64 + y * 13u64) % 251u64).to_u8())
+        }
+    }
+    let uri = engine_test_png_uri_of(40u32, 30u32, 8u8, 0u8, rows.view_of())
+    assert uri.len() > 256u64
+    let html = """
+    <!doctype html><html><body>
+      <img src="$uri" style="width: 40pt"><img src="  $uri " style="width: 80pt">
+      <table><tr><td><img src="$uri"></td></tr></table>
+      <div style="width: 60pt; height: 30pt; background-image: url('$uri')"></div>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 1u32
+    assert res.warnings.is_empty()
+    let pdf = res.pdf_bytes.view_of()
+    // as many image objects as with the URI kept whole as the key (3 on this page)
+    assert engine_test_count_ascii(pdf, "/Subtype /Image") <= 3u32
+    assert engine_test_count_ascii(pdf, "/Width 40 /Height 30") >= 1u32
+    // three <img> and the tiled background (2 x 3 tiles), as with the URI kept whole
+    assert engine_test_count_ascii(pdf, " Do") == 9u32
+}
+
+test "engine list-style-image with a long data uri draws the one embedded picture on every item" {
+    // The marker cache is keyed like the other images: a URI longer than 256 bytes is hashed.
+    let rows: Vec<u8> = []
+    for y in 0u64..30u64 {
+        rows.push(0u8)
+        for x in 0u64..40u64 {
+            rows.push(((x * 5u64 + y * 11u64) % 251u64).to_u8())
+        }
+    }
+    let uri = engine_test_png_uri_of(40u32, 30u32, 8u8, 0u8, rows.view_of())
+    assert uri.len() > 256u64
+    let html = """
+    <!doctype html><html><body>
+      <ul style="list-style-image: url('$uri')"><li>One</li><li>Two</li><li>Three</li></ul>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.warnings.is_empty()
+    let pdf = res.pdf_bytes.view_of()
+    assert engine_test_count_ascii(pdf, "/Subtype /Image") == 1u32
+    // every marker draws that image (a fresh decode would get an id that is never written)
+    assert engine_test_count_ascii(pdf, "/Im1 Do") == 3u32
+    assert !engine_test_bytes_contains_ascii(pdf, "/Im2")
+}
+
+// 80x60 gray noise: a PNG data URI of several KiB
+@overflow(wrap)
+priv fn engine_test_noise_png_uri() -> str {
+    let rows: Vec<u8> = []
+    let s: u32 = 7u32
+    for _ in 0u64..60u64 {
+        rows.push(0u8)
+        for _ in 0u64..80u64 {
+            s = s * 1103515245u32 + 12345u32
+            rows.push((s >> 16).to_u8())
+        }
+    }
+    engine_test_png_uri_of(80u32, 60u32, 8u8, 0u8, rows.view_of())
+}
+
+test "engine draws css backgrounds from long data uris kept out of the css" {
+    let uri = engine_test_noise_png_uri()
+    assert uri.len() > 4096u64
+    let html = """
+    <!doctype html><html><head><style>
+      @page { @top-center { content: ""; width: 30pt; height: 20pt; background: url("$uri") no-repeat; background-size: 30pt 20pt } }
+      .bg { width: 90pt; height: 60pt; background: url("$uri") no-repeat; background-size: 30pt 20pt }
+      ul { list-style-image: url("$uri") }
+    </style></head><body>
+      <div class="bg"></div>
+      <div style="width: 90pt; height: 60pt; background-image: url('$uri'); background-size: 45pt 30pt"></div>
+      <img src="$uri" style="width: 30pt">
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 1u32
+    assert res.warnings.is_empty()
+    let pdf = res.pdf_bytes.view_of()
+    // The <img> and both body backgrounds share one image; the margin box has its own
+    assert engine_test_count_ascii(pdf, "/Subtype /Image") == 2u32
+    // <img> 1 + no-repeat background 1 + 2x2 tiles + margin box 1
+    assert engine_test_count_ascii(pdf, " Do") == 7u32
+}
+
+test "engine draws long css data uri backgrounds in streamed table rows" {
+    let uri = engine_test_noise_png_uri()
+    let rows = std.bytes.Bytes.new()
+    for i in 0u64..400u64 {
+        rows.push_str("<tr><td>Row ")
+        rows.push_u64(i)
+        rows.push_str("</td><td><div style=\"width: 12pt; height: 9pt; background: url('$uri') no-repeat; background-size: 12pt 9pt\"></div></td></tr>")
+    }
+    let body = rows.into_str_lossy()
+    let html = "<!doctype html><html><head><style>.h { width: 40pt; height: 30pt; background-image: url('$uri') }</style></head><body><div class=\"h\"></div><table><tbody>$body</tbody></table></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count > 1u32
+    assert res.warnings.is_empty()
+    let pdf = res.pdf_bytes.view_of()
+    assert engine_test_count_ascii(pdf, "/Subtype /Image") >= 1u32
+    // the header background (one tile) and every row's background
+    assert engine_test_count_ascii(pdf, " Do") == 401u32
+}
