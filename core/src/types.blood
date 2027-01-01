@@ -1697,6 +1697,8 @@ pub enum ContentToken {
     TargetCounters { href_attr: str, literal_url: str, counter: str, separator: str, style: ListStyleType = ListStyleType.Decimal }
     TargetText { href_attr: str, literal_url: str, mode: TargetTextMode = TargetTextMode.Content }
     Leader { pattern: str }
+    // `url(...)`: a picture, drawn as a replaced inline box (::before / ::after only)
+    Image { url: str }
 }
 
 pub struct MarginBackground {
@@ -2548,6 +2550,10 @@ priv fn content_tok_eq(a: ContentToken, b: ContentToken) -> bool {
         }
         ContentToken.Leader { pattern } => match b {
             ContentToken.Leader { pattern: bp } => pattern == bp
+            _ => false
+        }
+        ContentToken.Image { url } => match b {
+            ContentToken.Image { url: bu } => url == bu
             _ => false
         }
     }

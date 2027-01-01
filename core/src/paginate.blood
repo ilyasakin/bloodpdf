@@ -2644,7 +2644,8 @@ priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32, 
                 | ContentToken.TargetCounter { .. }
                 | ContentToken.TargetCounters { .. }
                 | ContentToken.TargetText { .. }
-                | ContentToken.Leader { .. } => false
+                | ContentToken.Leader { .. }
+                | ContentToken.Image { .. } => false
             }
             if truncated {
                 break
@@ -14308,7 +14309,8 @@ priv fn evaluate_content_tokens(
             | ContentToken.TargetCounter { .. }
             | ContentToken.TargetCounters { .. }
             | ContentToken.TargetText { .. }
-            | ContentToken.Leader { .. } => false
+            | ContentToken.Leader { .. }
+            | ContentToken.Image { .. } => false
         }
         if truncated {
             break
