@@ -9361,3 +9361,121 @@ test "test_reg182_ellipsis_child_span_does_not_rewind_ellipsis_over_text" {
     }
     assert ell_x > 65.0
 }
+
+test "an empty inline box adds its strut to the line height" {
+    // Blink HandleOpenTag: every inline box on a line adds its strut, so an empty 40px span makes
+    // the line as tall as a 40px line, and an empty span raised by vertical-align raises the line
+    // top (Chrome: 28px instead of 15px). A line holding only empty boxes without inline padding,
+    // border or margin has no height (CSS 2.1 §9.4.2); a margin makes it a line.
+    let html = """
+    <html><head><style>body{margin:0;font:10pt Helvetica}p,div{margin:0}</style></head><body>
+    <p id="a">Line <span style="font-size:40pt"></span> after</p>
+    <p id="b">Plain line</p>
+    <p id="v">Line <span style="vertical-align:10pt"></span> after</p>
+    <div id="e"><span></span></div>
+    <div id="m"><span style="margin-left:10pt"></span></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    let a = lt_must_id(lo, "a").rect
+    let b = lt_must_id(lo, "b").rect
+    assert a.h > b.h * 3.0
+    assert lt_must_id(lo, "v").rect.h > b.h * 1.5
+    assert lt_approx(lt_must_id(lo, "e").rect.h, 0.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "m").rect.h, b.h, 0.01)
+}
+
+test "an empty inline box between blocks keeps their margins collapsing and makes no line" {
+    // The anonymous block around an empty <span> has no line, so it does not separate the
+    // margins of the paragraphs around it: they collapse to 30px (22.5pt), not 50px.
+    let html = """
+    <html><head><style>body{margin:0;font:10pt Helvetica}</style></head><body>
+    <div id="w"><p id="p1" style="margin:0 0 20px">A</p><span></span><p id="p2" style="margin:30px 0 0">B</p></div>
+    <div id="x"><p id="q1" style="margin:0 0 20px">A</p><span style="font-size:40pt"></span><p id="q2" style="margin:30px 0 0">B</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    for (a, b) in [("p1", "p2"), ("q1", "q2")] {
+        let r1 = lt_must_id(lo, a).rect
+        let r2 = lt_must_id(lo, b).rect
+        assert lt_approx(r2.y - (r1.y + r1.h), 22.5, 0.01)
+    }
+}
+
+test "pretty-printed whitespace around empty inline boxes makes no line" {
+    // A collapsible space at the block start is not content, so a block holding only empty
+    // inline boxes and whitespace still has no line, whatever the boxes' font-size.
+    let html = """
+    <html><head><style>body{margin:0;font:10pt Helvetica}div{margin:0}</style></head><body>
+    <div id="a">
+      <span></span>
+    </div>
+    <div id="b">
+      <span style="font-size:40pt"></span>
+      <span></span>
+    </div>
+    <div id="c"><b>
+      <span></span>
+    </b></div>
+    <div id="d"><span>  <span style="font-size:40pt"></span>  </span></div>
+    <p id="plain" style="margin:0">Plain line</p>
+    <div id="m">
+      <span style="margin-left:10pt"></span>
+    </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    for id in ["a", "b", "c", "d"] {
+        assert lt_approx(lt_must_id(lo, id).rect.h, 0.0, 0.01)
+    }
+    // An inline margin makes the box content: one line
+    assert lt_approx(lt_must_id(lo, "m").rect.h, lt_must_id(lo, "plain").rect.h, 0.01)
+}
+
+test "spaces before an empty inline box are trimmed at a line end and a forced break" {
+    // text-align: right puts each line's last letter at the right edge only if the space after
+    // it is trimmed. Line breaking and trimming look past the empty box's strut like past an
+    // inline box boundary.
+    let html = """
+    <html><head><style>body{margin:0;font:10pt Helvetica}div{width:35pt;text-align:right}</style></head><body>
+    <div id="ref">aaaa bbbb</div>
+    <div id="wrap">aaaa <span></span>bbbb</div>
+    <div id="refbr">aaaa<br>bbbb</div>
+    <div id="br">aaaa <span></span><br>bbbb</div>
+    <div id="tbr">aaaa <span style="font-size:14pt"></span><br>bbbb</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    let .Some(x_ref) = lt_run_x_with(lt_must_id(lo, "ref"), lo, "aaaa") else { assert false; return }
+    let .Some(x_wrap) = lt_run_x_with(lt_must_id(lo, "wrap"), lo, "aaaa") else { assert false; return }
+    let .Some(x_refbr) = lt_run_x_with(lt_must_id(lo, "refbr"), lo, "aaaa") else { assert false; return }
+    let .Some(x_br) = lt_run_x_with(lt_must_id(lo, "br"), lo, "aaaa") else { assert false; return }
+    let .Some(x_tbr) = lt_run_x_with(lt_must_id(lo, "tbr"), lo, "aaaa") else { assert false; return }
+    assert lt_approx(x_wrap, x_ref, 0.01)
+    assert lt_approx(x_br, x_refbr, 0.01)
+    // a taller empty box too (its strut used to be a zero-width word, which kept the space)
+    assert lt_approx(x_tbr, x_refbr, 0.01)
+    // both stay two lines
+    assert lt_approx(lt_must_id(lo, "wrap").rect.h, lt_must_id(lo, "ref").rect.h, 0.01)
+}
+
+test "an empty inline box with dir still adds its strut" {
+    // dir="rtl" wraps the box in bidi isolate controls; they are not content of the box.
+    let fonts = FontRegistry.new()
+    let s = ComputedStyle.default()
+    let atoms: Vec<InlineAtom> = []
+    push_bidi_ctrl_atom(mut atoms, fonts, s, "\u{2067}")
+    assert !inline_atoms_have_content(atoms.view_of(), 0u64)
+    push_bidi_ctrl_atom(mut atoms, fonts, s, "\u{2069}")
+    assert !inline_atoms_have_content(atoms.view_of(), 0u64)
+    push_bidi_ctrl_atom(mut atoms, fonts, s, "x")
+    assert inline_atoms_have_content(atoms.view_of(), 0u64)
+    let html = """
+    <html><head><style>body{margin:0;font:10pt Helvetica}p{margin:0}</style></head><body>
+    <p id="a">Line <span dir="rtl" style="font-size:40pt"></span> after</p>
+    <p id="b">Plain line</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    assert lt_must_id(lo, "a").rect.h > lt_must_id(lo, "b").rect.h * 3.0
+}
