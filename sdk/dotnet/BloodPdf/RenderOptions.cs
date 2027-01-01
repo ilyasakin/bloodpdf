@@ -85,7 +85,7 @@ public sealed class RenderOptions
 
     /// <summary>
     /// Optional name of an attribute, for example <c>"data-measure"</c>. Every element that has it is listed
-    /// in <see cref="RenderResult.Measurements"/>.
+    /// in <see cref="RenderResult.Measurements"/> and <see cref="MeasureResult.Measurements"/>.
     /// </summary>
     public string? MeasureAttr { get; set; }
 }

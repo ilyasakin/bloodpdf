@@ -1361,6 +1361,55 @@ test "engine gh5 missing glyph warnings deduplicated across wasm non-streaming a
     assert sw[0] == "no glyph for U+2605"
 }
 
+priv fn engine_test_measures(html: str, width: Option<f64>, scale: f64, expected: f64) -> bool {
+    let opts = RenderOptions.default()
+    opts.scale = scale
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    let r = measure_html_with_registries(html, move opts, width, mut fonts, mut imgs)
+    std.f64.abs(r.height - expected) < 0.001
+}
+
+test "engine measures the height of the content in CSS px without paginating" {
+    let tall = "<body style='margin:0'><div style='height:3000px'></div><div style='height:20px;break-before:page'></div>"
+    assert engine_test_measures(tall, .None, 1.0, 3020.0)
+    assert engine_test_measures(tall, .None, 0.5, 3020.0)
+    let ratio = "<body style='margin:0'><div style='width:50%;aspect-ratio:1'></div>"
+    assert engine_test_measures(ratio, .Some(300.0), 1.0, 200.0)
+    assert engine_test_measures(ratio, .Some(300.0), 0.5, 400.0)
+}
+
+test "engine measure collapses the margins of body as pagination does" {
+    let p = "<div style='height:20px;margin:14px 0'></div>"
+    assert engine_test_measures("<body>$p</body>", .None, 1.0, 48.0)
+    assert engine_test_measures("<body style='padding:9px'>$p</body>", .None, 1.0, 82.0)
+    assert engine_test_measures("<body style='border:1px solid'>$p</body>", .None, 1.0, 66.0)
+    assert engine_test_measures("<body style='height:80px'>$p</body>", .None, 1.0, 102.0)
+    assert engine_test_measures("<body>$p<div style='float:left;width:9px;height:70px'></div></body>", .None, 1.0, 118.0)
+    assert engine_test_measures("<body>$p<div style='position:absolute;height:900px'></div></body>", .None, 1.0, 48.0)
+    assert engine_test_measures("<body></body>", .None, 1.0, 8.0)
+    assert engine_test_measures("<body style='max-height:15px'>$p</body>", .None, 1.0, 37.0)
+    assert engine_test_measures("<body>$p<div style='height:20px;position:relative;top:9px'></div></body>", .None, 1.0, 76.0)
+}
+
+test "engine measure counts floats that reach below the content" {
+    let float = "<img style='float:left;width:9px;height:70px;margin:5px'>"
+    assert engine_test_measures("<body style='margin:0'><div><div style='height:20px'>$float</div></div></body>", .None, 1.0, 80.0)
+    assert engine_test_measures("<body style='margin:0'><div style='height:20px;position:relative;top:9px'>$float</div></body>", .None, 1.0, 80.0)
+    assert engine_test_measures("<body style='margin:0'><div style='height:20px;overflow:hidden'>$float</div></body>", .None, 1.0, 20.0)
+    assert engine_test_measures("<body style='margin:0'>$float<div style='height:90px'></div></body>", .None, 1.0, 90.0)
+}
+
+test "engine measures named pages at their own width unless a width is given" {
+    let css = "<style>@page{size:400pt 1000pt;margin:50pt}@page wide{size:800pt 1000pt;margin:50pt}body{margin:0}</style>"
+    let half = "<div style='width:50%;aspect-ratio:1'></div>"
+    // 700pt is 933.33px, laid out as 934px
+    let wide = 934.0 * 0.5
+    assert engine_test_measures("$css<div style='page:wide'>$half</div>", .None, 1.0, wide)
+    assert engine_test_measures("$css<body style='page:wide'>$half</body>", .None, 1.0, wide)
+    assert engine_test_measures("$css<div style='page:wide'>$half</div>", .Some(300.0), 1.0, 200.0)
+}
+
 test "engine margin box paints first-page image over a gradient in the deferred overlay" {
     let png = engine_test_make_png_uri()
     let html = """

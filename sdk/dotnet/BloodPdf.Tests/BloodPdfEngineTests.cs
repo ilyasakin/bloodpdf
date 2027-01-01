@@ -685,4 +685,27 @@ public sealed class BloodPdfEngineTests
         Assert.Throws<ArgumentOutOfRangeException>(() => engine.RenderDetailed(html, new RenderOptions { Scale = 2.5 }));
         Assert.Throws<ArgumentOutOfRangeException>(() => engine.RenderDetailed(html, new RenderOptions { Scale = double.NaN }));
     }
+
+    [Fact]
+    public void Measure_ReturnsContentHeightWithoutAffectingRenders()
+    {
+        using var engine = new BloodPdfEngine();
+        const string box = "<body style='margin:0'><div style='width:50%;aspect-ratio:1'></div>";
+        var before = engine.Render(box);
+
+        Assert.Equal(200.0, engine.Measure(box, 300).Height, 3);
+        Assert.Equal(400.0, engine.Measure(box, 300, new RenderOptions { Scale = 0.5 }).Height, 3);
+        Assert.Equal(0.0, engine.Measure("").Height);
+        Assert.NotEmpty(engine.Measure("<img src='missing.png'>").Warnings);
+        Assert.Equal(before, engine.Render(box));
+        var marked = box.Replace("<div", "<div data-m='box'");
+        var attr = new RenderOptions { MeasureAttr = "data-m" };
+        Assert.Equal(200.0, Assert.Single(engine.Measure(marked, 300, attr).Measurements).ClientHeight, 3);
+        Assert.Equal(engine.RenderDetailed(marked, attr).Measurements, engine.Measure(marked, null, attr).Measurements);
+        Assert.Empty(engine.Measure(marked).Measurements);
+        Assert.Throws<ArgumentOutOfRangeException>(() => engine.Measure(box, 0));
+        var cancelled = new CancellationToken(canceled: true);
+        Assert.Throws<OperationCanceledException>(() => engine.Measure(box, 300, null, cancelled));
+        Assert.Equal(200.0, engine.Measure(box, 300).Height, 3);
+    }
 }

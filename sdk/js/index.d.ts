@@ -161,7 +161,7 @@ export interface RenderOptions {
   footerTemplate?: string;
   /**
    * Name of an attribute, for example `'data-measure'`. Every element that has it is measured, and
-   * the result of `renderDetailed` has `measurements`. The PDF stays the same.
+   * the results of `renderDetailed` and `measure` have `measurements`. The PDF stays the same.
    */
   measureAttr?: string;
   /** Optional per-render Wasm linear-memory budget override in bytes. */
@@ -170,6 +170,27 @@ export interface RenderOptions {
   imageDecoder?: ImageDecoder;
   /** Optional per-render decoder hook for WOFF 2.0 (`data:font/woff2`) data URIs and `options.fonts`. */
   fontDecoder?: FontDecoder;
+}
+
+/** Options of `render()`. Those that do not affect layout are ignored. */
+export interface MeasureOptions extends RenderOptions {
+  /**
+   * Width available to the content, as a number of PDF points or a CSS length (default: the width
+   * of the page content area). Rounded up to whole CSS pixels at `scale`, as page areas are.
+   */
+  width?: number | string;
+}
+
+export interface MeasureResult {
+  /**
+   * Height of the content in CSS px (1/96 in), before `scale` and before content that is too wide
+   * for the page is shrunk to fit it. Counts the margins of `<body>` (8px each unless the document
+   * resets them), not the page margins.
+   */
+  height: number;
+  /** The elements with the attribute named by `measureAttr`, in document order. Empty without `measureAttr`. */
+  measurements: ElementMeasurement[];
+  warnings: string[];
 }
 
 export interface TopLevelRenderOptions extends RenderOptions {
@@ -270,6 +291,12 @@ export class BloodPdfEngine {
   reset(): void;
   render(html: string, options?: RenderOptions): PdfBytes;
   renderDetailed(html: string, options?: RenderOptions): RenderDetailedResult;
+  /**
+   * Lays `html` out as `render()` does and returns the height of its content, without writing a
+   * PDF. With `measureAttr` it also measures elements, as `renderDetailed()` does. Forced page breaks do not add height, and footnotes, running elements and
+   * absolutely or fixed positioned boxes are not counted.
+   */
+  measure(html: string, options?: MeasureOptions): MeasureResult;
   renderAsync(html: string, options?: RenderOptions): Promise<PdfBytes>;
   renderDetailedAsync(html: string, options?: RenderOptions): Promise<RenderDetailedResult>;
   dispose(): void;

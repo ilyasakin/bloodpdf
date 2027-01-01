@@ -19,6 +19,7 @@ __all__ = [
     "BloodPdfError",
     "ElementMeasurement",
     "Engine",
+    "MeasureResult",
     "PAGE_SIZES",
     "PdfAttachment",
     "RenderResult",
@@ -140,6 +141,17 @@ class RenderResult:
     def bytes(self) -> int:
         """Byte length of the rendered PDF payload."""
         return len(self.pdf)
+
+
+@dataclass(frozen=True)
+class MeasureResult:
+    """Result returned by :meth:`Engine.measure`."""
+
+    height: float
+    """Height of the content in CSS px, before the print ``scale``, with the margins of ``<body>``."""
+    warnings: list[str]
+    measurements: list[ElementMeasurement] = field(default_factory=list)
+    """The elements with the attribute ``measure_attr``, in document order."""
 
 
 def parse_length_pt(value: float | int | str) -> float:
@@ -486,6 +498,7 @@ class Engine:
             "bloodpdf_clear_attachments",
             "bloodpdf_set_document_options",
             "bloodpdf_set_scale",
+            "bloodpdf_measure",
             "bloodpdf_set_measure_attr",
             "bloodpdf_measurements_len",
             "bloodpdf_copy_measurements",
@@ -637,6 +650,64 @@ class Engine:
             )
             for row in rows
         ]
+
+    def _register_per_call_fonts(self, handle: int, fonts: Sequence[Mapping[str, Any]]) -> None:
+        """Register the fonts of one call on its own handle, with the fonts and images of the engine."""
+        per_call_by_family: dict[str, list[Mapping[str, Any]]] = {}
+        per_call_face_keys: set[tuple[str, int, int]] = set()
+        for f in fonts:
+            key = _normalize_font_family(f.get("family") if isinstance(f, Mapping) else None)
+            if key:
+                per_call_by_family.setdefault(key, []).append(f)
+                pw = _normalize_weight(f.get("weight", 400))
+                pit = _normalize_italic(f.get("style", f.get("italic", False)))
+                per_call_face_keys.add((key, pw, pit))
+        emitted_families: set[str] = set()
+        deferred_shadowed: list[tuple[str, bytes, int, int]] = []
+        # Walk persistent fonts in registration order so persistent family priority
+        # (including default / generic fallback at index 0) is preserved, injecting
+        # matching per-call faces inline right before the family's first persistent
+        # face so per-call overrides win same-family/weight/style ties. Shadowed
+        # persistent faces (same family, weight, and style) are deferred to the end
+        # so active font IDs (and PDF subset tags) stay identical to a fresh CLI run
+        # while preserving missing-glyph fallback.
+        for fam, ttf_bytes, w, it in self._registered_fonts:
+            key = _normalize_font_family(fam)
+            if key and key in per_call_by_family and key not in emitted_families:
+                for pf in per_call_by_family[key]:
+                    self._register_font_on_handle(
+                        handle,
+                        pf["family"],
+                        pf["data"],
+                        weight=pf.get("weight", 400),
+                        italic=pf.get("style", pf.get("italic", False)),
+                    )
+                emitted_families.add(key)
+            if key and (key, w, it) in per_call_face_keys:
+                deferred_shadowed.append((fam, ttf_bytes, w, it))
+            else:
+                self._register_font_on_handle(
+                    handle, fam, ttf_bytes, weight=w, italic=bool(it)
+                )
+        # Register remaining per-call fonts (new families not present persistently)
+        # in their original order after persistent fonts so they cannot hijack
+        # generic (`sans-serif`/`serif`/`monospace`) or default fallback.
+        for f in fonts:
+            key = _normalize_font_family(f.get("family") if isinstance(f, Mapping) else None)
+            if not key or key not in emitted_families:
+                self._register_font_on_handle(
+                    handle,
+                    f["family"],
+                    f["data"],
+                    weight=f.get("weight", 400),
+                    italic=f.get("style", f.get("italic", False)),
+                )
+        for fam, ttf_bytes, w, it in deferred_shadowed:
+            self._register_font_on_handle(
+                handle, fam, ttf_bytes, weight=w, italic=bool(it)
+            )
+        for img_name, img_bytes in self._registered_images:
+            self._register_image_on_handle(handle, img_name, img_bytes)
 
     def _register_font_on_handle(
         self,
@@ -976,61 +1047,7 @@ class Engine:
                     raise BloodPdfError("bloodpdf_create() failed for scoped render")
 
                 if per_call_fonts and fonts is not None:
-                    per_call_by_family: dict[str, list[Mapping[str, Any]]] = {}
-                    per_call_face_keys: set[tuple[str, int, int]] = set()
-                    for f in fonts:
-                        key = _normalize_font_family(f.get("family") if isinstance(f, Mapping) else None)
-                        if key:
-                            per_call_by_family.setdefault(key, []).append(f)
-                            pw = _normalize_weight(f.get("weight", 400))
-                            pit = _normalize_italic(f.get("style", f.get("italic", False)))
-                            per_call_face_keys.add((key, pw, pit))
-                    emitted_families: set[str] = set()
-                    deferred_shadowed: list[tuple[str, bytes, int, int]] = []
-                    # Walk persistent fonts in registration order so persistent family priority
-                    # (including default / generic fallback at index 0) is preserved, injecting
-                    # matching per-call faces inline right before the family's first persistent
-                    # face so per-call overrides win same-family/weight/style ties. Shadowed
-                    # persistent faces (same family, weight, and style) are deferred to the end
-                    # so active font IDs (and PDF subset tags) stay identical to a fresh CLI run
-                    # while preserving missing-glyph fallback.
-                    for fam, ttf_bytes, w, it in self._registered_fonts:
-                        key = _normalize_font_family(fam)
-                        if key and key in per_call_by_family and key not in emitted_families:
-                            for pf in per_call_by_family[key]:
-                                self._register_font_on_handle(
-                                    handle,
-                                    pf["family"],
-                                    pf["data"],
-                                    weight=pf.get("weight", 400),
-                                    italic=pf.get("style", pf.get("italic", False)),
-                                )
-                            emitted_families.add(key)
-                        if key and (key, w, it) in per_call_face_keys:
-                            deferred_shadowed.append((fam, ttf_bytes, w, it))
-                        else:
-                            self._register_font_on_handle(
-                                handle, fam, ttf_bytes, weight=w, italic=bool(it)
-                            )
-                    # Register remaining per-call fonts (new families not present persistently)
-                    # in their original order after persistent fonts so they cannot hijack
-                    # generic (`sans-serif`/`serif`/`monospace`) or default fallback.
-                    for f in fonts:
-                        key = _normalize_font_family(f.get("family") if isinstance(f, Mapping) else None)
-                        if not key or key not in emitted_families:
-                            self._register_font_on_handle(
-                                handle,
-                                f["family"],
-                                f["data"],
-                                weight=f.get("weight", 400),
-                                italic=f.get("style", f.get("italic", False)),
-                            )
-                    for fam, ttf_bytes, w, it in deferred_shadowed:
-                        self._register_font_on_handle(
-                            handle, fam, ttf_bytes, weight=w, italic=bool(it)
-                        )
-                    for img_name, img_bytes in self._registered_images:
-                        self._register_image_on_handle(handle, img_name, img_bytes)
+                    self._register_per_call_fonts(handle, fonts)
                     for att in self._registered_attachments:
                         self._register_attachment_on_handle(handle, att)
 
@@ -1177,6 +1194,113 @@ class Engine:
                     except Exception:
                         # Any failure/trap during cleanup triggers a clean Wasm re-instantiation
                         # so no per-call templates, options, or attachments can ever leak.
+                        self._recover_from_trap()
+
+    def measure(
+        self,
+        html: str,
+        *,
+        width: float | int | str | None = None,
+        css: str | Sequence[str] | None = None,
+        page_size: str | tuple[float | int | str, float | int | str] | Mapping[str, float | int | str] | None = None,
+        landscape: bool = False,
+        prefer_css_page_size: bool = True,
+        scale: float = 1.0,
+        pdf_standard: str | None = None,
+        margin: float | int | str | Mapping[str, float | int | str] | Sequence[float | int | str] | None = None,
+        fonts: Sequence[Mapping[str, Any]] | None = None,
+        measure_attr: str | None = None,
+    ) -> MeasureResult:
+        """Lay HTML out as :meth:`render` does and return the height of its content, without
+        writing a PDF.
+
+        ``width`` is the width available to the content (default: the page content area). Forced page
+        breaks do not add height, and footnotes, running elements and absolutely or fixed positioned
+        boxes are not counted. ``measure_attr`` measures elements too, as in :meth:`render_detailed`.
+        """
+        if not isinstance(html, str):
+            raise TypeError("html must be a str")
+        width_pt = 0.0 if width is None else parse_length_pt(width)
+        if width is not None and width_pt <= 0.0:
+            raise ValueError(f"Invalid width: {width} (expected a positive length)")
+        extra_css = css if isinstance(css, str) else "\n".join(css or ())
+        page_w, page_h = resolve_page_size(page_size)
+        m_top, m_right, m_bottom, m_left = parse_margin(margin)
+        eff_scale = _normalize_scale(scale)
+        flags = (
+            (1 if landscape else 0)
+            | ((_normalize_pdf_standard(pdf_standard) & 0xF) << 3)
+            | (0 if prefer_css_page_size else 128)
+        )
+        html_bytes = html.encode("utf-8")
+        css_bytes = extra_css.encode("utf-8")
+        measure_bytes = (measure_attr or "").strip().encode("utf-8")
+        per_call_fonts = bool(fonts)
+
+        with self._lock:
+            self._ensure_open()
+            if "bloodpdf_measure" not in self._funcs:
+                raise BloodPdfError("Loaded bloodpdf.wasm does not export bloodpdf_measure")
+            handle = 0
+            html_ptr = html_len = css_ptr = css_len = 0
+            measure_ptr = measure_len = 0
+            trapped = False
+            try:
+                handle = int(self._funcs["bloodpdf_create"](self._store)) if per_call_fonts else self._handle
+                if handle == 0:
+                    raise BloodPdfError("bloodpdf_create() failed for scoped measure")
+
+                if per_call_fonts and fonts is not None:
+                    self._register_per_call_fonts(handle, fonts)
+
+                html_ptr, html_len = self._write_bytes(html_bytes)
+                css_ptr, css_len = self._write_bytes(css_bytes)
+                if measure_bytes:
+                    if "bloodpdf_set_measure_attr" not in self._funcs:
+                        raise BloodPdfError("Loaded bloodpdf.wasm does not export bloodpdf_set_measure_attr")
+                    measure_ptr, measure_len = self._write_bytes(measure_bytes)
+                    rc = int(self._funcs["bloodpdf_set_measure_attr"](self._store, handle, measure_ptr, measure_len))
+                    if rc < 0:
+                        raise BloodPdfError(f"bloodpdf_set_measure_attr failed ({rc})", code=rc)
+                height = float(
+                    self._funcs["bloodpdf_measure"](
+                        self._store,
+                        handle,
+                        html_ptr,
+                        html_len,
+                        css_ptr,
+                        css_len,
+                        width_pt,
+                        page_w,
+                        page_h,
+                        m_top,
+                        m_right,
+                        m_bottom,
+                        m_left,
+                        flags,
+                        eff_scale,
+                    )
+                )
+                if height < 0.0:
+                    raise BloodPdfError(f"bloodpdf_measure failed ({height})", code=int(height))
+                return MeasureResult(
+                    height=height,
+                    warnings=self._read_warnings(handle),
+                    measurements=self._read_measurements(handle) if measure_bytes else [],
+                )
+            except (wasmtime.Trap, wasmtime.WasmtimeError) as exc:
+                trapped = True
+                self._recover_from_trap()
+                raise BloodPdfError(f"Wasm runtime error during measure: {exc}") from exc
+            finally:
+                if not trapped:
+                    try:
+                        self._free_slice(measure_ptr, measure_len)
+                        self._free_slice(css_ptr, css_len)
+                        self._free_slice(html_ptr, html_len)
+                        if per_call_fonts and handle != 0:
+                            self._funcs["bloodpdf_destroy"](self._store, handle)
+                    except Exception:
                         self._recover_from_trap()
 
     def render(

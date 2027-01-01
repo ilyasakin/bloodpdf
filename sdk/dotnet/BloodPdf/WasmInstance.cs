@@ -23,6 +23,7 @@ internal sealed class WasmInstance
     private readonly Function _setPageTemplates;
     private readonly Function? _setDocumentOptions;
     private readonly Func<long, double, int>? _setScale;
+    private readonly Function? _measure;
     private readonly Func<long, int, int, int>? _setMeasureAttr;
     private readonly Func<long, int>? _measurementsLen;
     private readonly Func<long, int, int, int>? _copyMeasurements;
@@ -70,6 +71,7 @@ internal sealed class WasmInstance
         _setPageTemplates = RequireFunction("bloodpdf_set_page_templates");
         _setDocumentOptions = _instance.GetFunction("bloodpdf_set_document_options");
         _setScale = _instance.GetFunction<long, double, int>("bloodpdf_set_scale");
+        _measure = _instance.GetFunction("bloodpdf_measure");
         _setMeasureAttr = _instance.GetFunction<long, int, int, int>("bloodpdf_set_measure_attr");
         _measurementsLen = _instance.GetFunction<long, int>("bloodpdf_measurements_len");
         _copyMeasurements = _instance.GetFunction<long, int, int, int>("bloodpdf_copy_measurements");
@@ -219,10 +221,7 @@ internal sealed class WasmInstance
         RenderOptions? options,
         IReadOnlyList<PdfAttachment>? persistentAttachments = null)
     {
-        // Linear memory only grows. Measure once after registrations, before
-        // allocating inputs, so successive renders cannot raise their own limit.
-        if (_retentionLimit == 0)
-            _retentionLimit = Math.Max(16 * MiB, _memory.GetLength() + 10 * MiB);
+        SetRetentionLimit();
 
         var pageW = options?.PageSize?.WidthPt ?? 0.0;
         var pageH = options?.PageSize?.HeightPt ?? 0.0;
@@ -284,14 +283,7 @@ internal sealed class WasmInstance
             }
         }
 
-        if (measureSlice.Len > 0)
-        {
-            if (_setMeasureAttr is null)
-                throw new BloodPdfException("Loaded bloodpdf.wasm does not export bloodpdf_set_measure_attr.");
-            var setMeasure = _setMeasureAttr(_handle, measureSlice.Ptr, measureSlice.Len);
-            if (setMeasure < 0)
-                throw new BloodPdfException($"bloodpdf_set_measure_attr failed ({setMeasure})", setMeasure);
-        }
+        SetMeasureAttr(measureSlice);
 
         var rc = Convert.ToInt32(_render.Invoke(
             _handle,
@@ -363,6 +355,66 @@ internal sealed class WasmInstance
         }
 
         return (pdf, pageCount, warnings, measurements);
+    }
+
+    public MeasureResult Measure(string html, double widthPt, RenderOptions? options)
+    {
+        if (_measure is null)
+            throw new BloodPdfException("Loaded bloodpdf.wasm does not export bloodpdf_measure.");
+        SetRetentionLimit();
+
+        var margin = options?.Margin ?? PageMargin.Default;
+        var flags =
+            (options?.Landscape == true ? 1 : 0) |
+            (((int)(options?.PdfStandard ?? PdfStandard.None) & 0xF) << 3) |
+            (options?.PreferCssPageSize == false ? 128 : 0);
+        var htmlSlice = WriteUtf8(html);
+        var cssSlice = WriteUtf8(options?.Css);
+        var measureSlice = WriteUtf8(options?.MeasureAttr?.Trim());
+        SetMeasureAttr(measureSlice);
+        var height = Convert.ToDouble(_measure.Invoke(
+            _handle,
+            htmlSlice.Ptr,
+            htmlSlice.Len,
+            cssSlice.Ptr,
+            cssSlice.Len,
+            widthPt,
+            options?.PageSize?.WidthPt ?? 0.0,
+            options?.PageSize?.HeightPt ?? 0.0,
+            margin.TopPt,
+            margin.RightPt,
+            margin.BottomPt,
+            margin.LeftPt,
+            flags,
+            options?.Scale ?? 1.0));
+        if (height < 0.0)
+            throw new BloodPdfException($"bloodpdf_measure failed ({height})", (int)height);
+
+        var warnings = ReadWarnings(_handle);
+        var measurements = measureSlice.Len > 0 ? ReadMeasurements(_handle) : Array.Empty<ElementMeasurement>();
+        FreeSlice(measureSlice);
+        FreeSlice(cssSlice);
+        FreeSlice(htmlSlice);
+        return new MeasureResult(height, measurements, warnings);
+    }
+
+    private void SetMeasureAttr((int Ptr, int Len) name)
+    {
+        if (name.Len == 0)
+            return;
+        if (_setMeasureAttr is null)
+            throw new BloodPdfException("Loaded bloodpdf.wasm does not export bloodpdf_set_measure_attr.");
+        var rc = _setMeasureAttr(_handle, name.Ptr, name.Len);
+        if (rc < 0)
+            throw new BloodPdfException($"bloodpdf_set_measure_attr failed ({rc})", rc);
+    }
+
+    // Linear memory only grows. Measure once after registrations, before
+    // allocating inputs, so successive renders cannot raise their own limit.
+    private void SetRetentionLimit()
+    {
+        if (_retentionLimit == 0)
+            _retentionLimit = Math.Max(16 * MiB, _memory.GetLength() + 10 * MiB);
     }
 
     private (int Ptr, int Len) WriteUtf8(string? value)

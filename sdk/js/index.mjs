@@ -1100,6 +1100,68 @@ export class BloodPdfEngine {
   }
 
   /**
+   * Register the fonts of one call on its own handle, with the fonts and images of the engine.
+   * @param {bigint} handle
+   * @param {ReadonlyArray<any>} fonts
+   * @param {any} fontDecoder
+   */
+  _registerPerCallFonts(handle, fonts, fontDecoder) {
+    const perCallByFamily = new Map();
+    const perCallFaceKeys = new Set();
+    for (const f of fonts) {
+      const key = normalizeFontFamily(f && f.family);
+      if (key.length > 0) {
+        let group = perCallByFamily.get(key);
+        if (!group) {
+          group = [];
+          perCallByFamily.set(key, group);
+        }
+        group.push(f);
+        perCallFaceKeys.add(`${key}\0${normalizeFontWeight(f.weight)}\0${resolveFontItalic(f)}`);
+      }
+    }
+    const emittedFamilies = new Set();
+    const deferredShadowed = [];
+    // Walk persistent fonts in registration order so persistent family priority
+    // (including default / generic fallback at index 0) is preserved, injecting
+    // matching per-call faces inline right before the family's first persistent
+    // face so per-call overrides win same-family/weight/style ties. Shadowed
+    // persistent faces (same family, weight, and style) are deferred to the end
+    // so active font IDs (and PDF subset tags) stay identical to a fresh CLI run
+    // while preserving missing-glyph fallback.
+    for (const f of this._registeredFonts) {
+      const key = normalizeFontFamily(f.family);
+      if (key.length > 0 && perCallByFamily.has(key) && !emittedFamilies.has(key)) {
+        for (const pf of perCallByFamily.get(key)) {
+          this._registerFontOnHandle(handle, pf, fontDecoder);
+        }
+        emittedFamilies.add(key);
+      }
+      const faceKey = `${key}\0${normalizeFontWeight(f.weight)}\0${resolveFontItalic(f)}`;
+      if (key.length > 0 && perCallFaceKeys.has(faceKey)) {
+        deferredShadowed.push(f);
+      } else {
+        this._registerFontOnHandle(handle, f);
+      }
+    }
+    // Register remaining per-call fonts (new families not present persistently)
+    // in their original order after persistent fonts so they cannot hijack
+    // generic (`sans-serif`/`serif`/`monospace`) or default fallback.
+    for (const f of fonts) {
+      const key = normalizeFontFamily(f && f.family);
+      if (key.length === 0 || !emittedFamilies.has(key)) {
+        this._registerFontOnHandle(handle, f, fontDecoder);
+      }
+    }
+    for (const f of deferredShadowed) {
+      this._registerFontOnHandle(handle, f);
+    }
+    for (const img of this._registeredImages) {
+      this._registerImageOnHandle(handle, img.name, img.data);
+    }
+  }
+
+  /**
    * Register a custom TrueType (`.ttf`) or WOFF 1.0 (`.woff`) font on a specific engine handle.
    * @param {bigint} handle
    * @param {{ family: string, weight?: number | string, style?: string | boolean, italic?: boolean, data: Uint8Array | ArrayBuffer | ArrayBufferView, fontDecoder?: ((bytes: Uint8Array, mime: string) => any) | null }} font
@@ -1633,59 +1695,7 @@ export class BloodPdfEngine {
       }
 
       if (perCallFonts) {
-        const perCallByFamily = new Map();
-        const perCallFaceKeys = new Set();
-        for (const f of options.fonts) {
-          const key = normalizeFontFamily(f && f.family);
-          if (key.length > 0) {
-            let group = perCallByFamily.get(key);
-            if (!group) {
-              group = [];
-              perCallByFamily.set(key, group);
-            }
-            group.push(f);
-            perCallFaceKeys.add(`${key}\0${normalizeFontWeight(f.weight)}\0${resolveFontItalic(f)}`);
-          }
-        }
-        const emittedFamilies = new Set();
-        const deferredShadowed = [];
-        // Walk persistent fonts in registration order so persistent family priority
-        // (including default / generic fallback at index 0) is preserved, injecting
-        // matching per-call faces inline right before the family's first persistent
-        // face so per-call overrides win same-family/weight/style ties. Shadowed
-        // persistent faces (same family, weight, and style) are deferred to the end
-        // so active font IDs (and PDF subset tags) stay identical to a fresh CLI run
-        // while preserving missing-glyph fallback.
-        for (const f of this._registeredFonts) {
-          const key = normalizeFontFamily(f.family);
-          if (key.length > 0 && perCallByFamily.has(key) && !emittedFamilies.has(key)) {
-            for (const pf of perCallByFamily.get(key)) {
-              this._registerFontOnHandle(handle, pf, activeFontDecoder);
-            }
-            emittedFamilies.add(key);
-          }
-          const faceKey = `${key}\0${normalizeFontWeight(f.weight)}\0${resolveFontItalic(f)}`;
-          if (key.length > 0 && perCallFaceKeys.has(faceKey)) {
-            deferredShadowed.push(f);
-          } else {
-            this._registerFontOnHandle(handle, f);
-          }
-        }
-        // Register remaining per-call fonts (new families not present persistently)
-        // in their original order after persistent fonts so they cannot hijack
-        // generic (`sans-serif`/`serif`/`monospace`) or default fallback.
-        for (const f of options.fonts) {
-          const key = normalizeFontFamily(f && f.family);
-          if (key.length === 0 || !emittedFamilies.has(key)) {
-            this._registerFontOnHandle(handle, f, activeFontDecoder);
-          }
-        }
-        for (const f of deferredShadowed) {
-          this._registerFontOnHandle(handle, f);
-        }
-        for (const img of this._registeredImages) {
-          this._registerImageOnHandle(handle, img.name, img.data);
-        }
+        this._registerPerCallFonts(handle, options.fonts, activeFontDecoder);
         for (const att of this._registeredAttachments) {
           this._registerAttachmentOnHandle(handle, att);
         }
@@ -1954,6 +1964,129 @@ export class BloodPdfEngine {
         }
       }
     }
+  }
+
+  /**
+   * Lay an HTML document out as `render()` does and return the height of its content, without
+   * writing a PDF. `measureAttr` measures elements too, as in `renderDetailed()`. Takes the options
+   * of `render()` (those that do not affect layout are ignored) plus `width`, the width available
+   * to the content.
+   * @param {string} html
+   * @param {Parameters<BloodPdfEngine['renderDetailed']>[1] & { width?: number | string }} [options]
+   * @returns {{ height: number, measurements: ReturnType<BloodPdfEngine['_readMeasurements']>, warnings: string[] }} `height` is in CSS px, before `scale`
+   */
+  measure(html, options = {}) {
+    this._ensureActive();
+    if (typeof html !== 'string') {
+      throw new TypeError('html must be a string');
+    }
+    if (typeof this._e.bloodpdf_measure !== 'function') {
+      throw new BloodPdfError('Loaded bloodpdf.wasm does not export bloodpdf_measure');
+    }
+    let width = 0;
+    if (options.width !== undefined && options.width !== null) {
+      width = parseLengthPt(options.width);
+      if (!(width > 0)) {
+        throw new RangeError(`Invalid width: ${options.width} (expected a positive length)`);
+      }
+    }
+    const limitBytes =
+      options.maxMemoryBytes !== undefined
+        ? normalizeMaxMemoryBytes(options.maxMemoryBytes)
+        : this._maxMemoryBytes;
+    const imageDecoder =
+      options.imageDecoder !== undefined ? options.imageDecoder : this._imageDecoder;
+    const fontDecoder = options.fontDecoder !== undefined ? options.fontDecoder : this._fontDecoder;
+    const preparedHtml = preprocessFontsSync(
+      preprocessHtmlImagesSync(html, imageDecoder),
+      fontDecoder
+    );
+    const rawCss = Array.isArray(options.css) ? options.css.join('\n') : options.css;
+    const css = preprocessFontsSync(typeof rawCss === 'string' ? rawCss : '', fontDecoder);
+    const { width: pageW, height: pageH } = resolvePageSize(options.pageSize);
+    const margin = parseMargin(options.margin);
+    const scale = normalizeScale(options.scale);
+    const flags =
+      (options.landscape ? 1 : 0) |
+      ((normalizePdfStandard(options.pdfStandard) & 0xf) << 3) |
+      (options.preferCssPageSize === false ? 128 : 0);
+    const measureAttr = typeof options.measureAttr === 'string' ? options.measureAttr.trim() : '';
+
+    this._checkMemoryLimit(limitBytes);
+
+    const perCallFonts = Array.isArray(options.fonts) && options.fonts.length > 0;
+    let handle = 0n;
+    let htmlSlice = { ptr: 0, len: 0, allocLen: 0 };
+    let cssSlice = { ptr: 0, len: 0, allocLen: 0 };
+    let measureSlice = { ptr: 0, len: 0, allocLen: 0 };
+    let result;
+    try {
+      handle = perCallFonts ? this._e.bloodpdf_create() : this._handle;
+      if (handle === 0n) {
+        throw new BloodPdfError('bloodpdf_create() failed for scoped measure');
+      }
+      if (perCallFonts) {
+        this._registerPerCallFonts(handle, options.fonts, fontDecoder);
+      }
+      htmlSlice = this._writeString(preparedHtml);
+      cssSlice = this._writeString(css);
+      if (measureAttr) {
+        if (typeof this._e.bloodpdf_set_measure_attr !== 'function') {
+          throw new BloodPdfError('Loaded bloodpdf.wasm does not export bloodpdf_set_measure_attr');
+        }
+        measureSlice = this._writeString(measureAttr);
+        this._e.bloodpdf_set_measure_attr(handle, measureSlice.ptr, measureSlice.len);
+      }
+      const height = Number(
+        this._e.bloodpdf_measure(
+          handle,
+          htmlSlice.ptr,
+          htmlSlice.len,
+          cssSlice.ptr,
+          cssSlice.len,
+          width,
+          pageW,
+          pageH,
+          margin.top,
+          margin.right,
+          margin.bottom,
+          margin.left,
+          flags,
+          scale
+        )
+      );
+      if (height < 0) {
+        throw new BloodPdfError(this._readError(handle) || `bloodpdf_measure failed (${height})`, {
+          code: height,
+        });
+      }
+      result = {
+        height,
+        measurements: measureAttr ? this._readMeasurements(handle) : [],
+        warnings: this._readWarnings(handle),
+      };
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        handle = 0n;
+        this._recoverFromTrap(err);
+      }
+      throw err;
+    } finally {
+      if (handle !== 0n) {
+        try {
+          this._freeSlice(measureSlice);
+          this._freeSlice(cssSlice);
+          this._freeSlice(htmlSlice);
+          if (perCallFonts) {
+            this._e.bloodpdf_destroy(handle);
+          }
+        } catch (cleanupErr) {
+          this._recoverFromTrap(cleanupErr);
+        }
+      }
+    }
+    this._checkMemoryLimit(limitBytes);
+    return result;
   }
 
   /**

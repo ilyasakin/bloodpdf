@@ -4067,6 +4067,118 @@ async function main() {
     }
   });
 
+  await test('measure() returns the height a render of the same document takes, without affecting renders', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      for (const [weight, file] of [[400, 'IBMPlexSans-Regular.ttf'], [700, 'IBMPlexSans-Bold.ttf']]) {
+        engine.registerFont({ family: 'IBM Plex Sans', weight, data: readFileSync(join(fontsDir, file)) });
+      }
+      const png =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+      engine.registerImage('logo', Buffer.from(png.split(',')[1], 'base64'));
+
+      const css = `body { margin: 0; font: 14px/1.4 "IBM Plex Sans" }
+        table { width: 100%; border-collapse: collapse } th, td { border: 1px solid #999; padding: 4px 6px }`;
+      const text = 'Yearly maintenance of the packing line with spare parts, two visits and remote support. ';
+      const head = '<thead><tr><th>Item</th><th>Description of the goods</th><th>Total</th></tr></thead>';
+      const row = `<tr><td>1</td><td>${text}</td><td>1,250.00</td></tr>`;
+
+      // The top of a marker painted right after the content, from the top of the page area, in CSS px.
+      const renderedHeight = (html, options) => {
+        const doc = `<div style="display:flow-root">${html}</div><div style="height:6px;background:#00f"></div>`;
+        const { pdf, pageCount } = engine.renderDetailed(doc, { css, compress: false, ...options });
+        assert.equal(pageCount, 1);
+        const s = latin1.decode(pdf);
+        const [, y, h] = /\nq\n[\d.]+ ([\d.]+) [\d.]+ ([\d.]+) re\nW n/.exec(s).map(Number);
+        const [, my, mh] = /0 0 1 rg\n[\d.]+ ([\d.]+) [\d.]+ ([\d.]+) re/.exec(s).map(Number);
+        const cm = /W n\n([\d.]+) 0 0 [\d.]+ [\d.-]+ ([\d.-]+) cm/.exec(s);
+        const [scale, dy] = cm ? [Number(cm[1]), Number(cm[2])] : [1, 0];
+        return (y + h - ((my + mh) * scale + dy)) / (0.75 * scale);
+      };
+
+      const pieces = {
+        paragraph: `<p>${text.repeat(4)}</p>`,
+        table: `<table>${head}<tbody>${row.repeat(3)}</tbody></table>`,
+        'table row': `<table><tbody>${row}</tbody></table>`,
+        thead: `<table>${head}</table>`,
+        'data image': `<img src="${png}" style="display:block;width:50%">`,
+        'registered image': '<img src="logo" width="40" height="33">',
+        flex: `<div style="display:flex;gap:8px"><b style="flex:1">${text}</b><div style="flex:2">${text}</div></div>`,
+        'wider than the page': '<div style="width:700px;height:50px"></div>',
+      };
+      const layouts = [
+        { pageSize: { width: 300, height: 1200 }, margin: 20 },
+        { pageSize: 'A4', margin: '15mm' },
+        { pageSize: 'A4', margin: { top: 90, right: 10, bottom: 5, left: 60 }, scale: 0.8 },
+      ];
+      for (const [name, html] of Object.entries(pieces)) {
+        for (const options of layouts) {
+          const { height } = engine.measure(html, { css, ...options });
+          assert.ok(
+            height > 0 && Math.abs(height - renderedHeight(html, options)) <= 1,
+            `${name} ${JSON.stringify(options)}: measured ${height}, rendered ${renderedHeight(html, options)}`
+          );
+        }
+      }
+
+      const linesAt = (width, margin) => engine.measure(`<div>${text}</div>`, { css, width, margin }).height / (14 * 1.4);
+      const [narrow, wide] = [linesAt('200px'), linesAt('360px')];
+      assert.ok(Math.abs(narrow - Math.round(narrow)) < 0.01 && narrow > wide && wide > 1.5, `${narrow} ${wide}`);
+      assert.equal(linesAt(150, '30mm'), narrow);
+      assert.equal(engine.measure(pieces.table, { css, width: 555, pageSize: 'A4' }).height,
+        engine.measure(pieces.table, { css, pageSize: { width: 575, height: 800 }, margin: 10 }).height);
+
+      const mono = { family: 'IBM Plex Sans', data: readFileSync(join(fontsDir, 'IBMPlexMono-Regular.ttf')) };
+      const own = engine.measure(pieces.paragraph, { css, width: 300 }).height;
+      assert.ok(engine.measure(pieces.paragraph, { css, width: 300, fonts: [mono] }).height > own);
+      assert.equal(engine.measure(pieces.paragraph, { css, width: 300 }).height, own);
+      const other = { ...mono, family: 'Other' };
+      assert.equal(engine.measure(pieces.paragraph, { css, width: 300, fonts: [other] }).height, own, 'keeps registered fonts');
+
+      const marked = `<main data-m="main">${Object.entries(pieces).map(([k, v]) => `<div data-m="${k}">${v}</div>`).join('')}
+        <p data-m="cut" style="height:20px;overflow:hidden">${text.repeat(9)}</p><table data-m="rows">${row.repeat(200)}</table></main>`;
+      for (const options of layouts) {
+        const o = { css, ...options, measureAttr: 'data-m' };
+        const measured = engine.measure(marked, o);
+        assert.equal(measured.measurements.length, 11);
+        assert.deepEqual(measured.measurements, engine.renderDetailed(marked, o).measurements);
+        assert.ok(Math.abs(measured.measurements[0].height - measured.height) <= 14 * 2 + 1);
+        assert.equal(engine.measure(marked, { css, ...options }).height, measured.height);
+      }
+      assert.deepEqual(engine.measure('<p data-m="x">x</p>', { css }).measurements, []);
+      const [box] = engine.measure('<div data-m="x">x</div>', { css, width: '320px', measureAttr: 'data-M' }).measurements;
+      assert.equal(box.clientWidth, 320);
+      assert.equal(engine.renderDetailed('<p data-m="x">x</p>', { css }).measurements, undefined);
+
+      const html = engine._writeString('<img src="logo" style="display:block;width:100%">');
+      const raw = (w) => engine._e.bloodpdf_measure(engine._handle, html.ptr, html.len, 0, 0, w, 0, 0, -1, -1, -1, -1, 0, 1);
+      assert.ok(raw(0) > 0 && raw(150) < raw(0));
+      for (const w of [NaN, Infinity, -1]) assert.equal(raw(w), raw(0), `width ${w} falls back to the page`);
+      engine._freeSlice(html);
+
+      assert.equal(engine.measure('').height, 0);
+      assert.equal(engine.measure('<body></body>', { css: 'body { margin: 0 }' }).height, 0);
+      assert.equal(engine.measure('<body></body>').height, 8);
+
+      const doc = `<h1>Offer</h1>${Object.values(pieces).join('')}`;
+      const before = engine.render(doc, { css });
+      const heights = new Set();
+      for (let i = 0; i < 50; i++) heights.add(engine.measure(pieces.table, { css, width: 400 }).height);
+      assert.equal(heights.size, 1);
+      assert.deepEqual(engine.render(doc, { css }), before);
+
+      assert.ok(engine.measure('<img src="missing.png">').warnings.length > 0, 'warnings are reported');
+      assert.throws(() => engine.measure(/** @type {any} */ (null)), TypeError);
+      assert.throws(() => engine.measure('x', { width: 0 }), RangeError);
+      assert.throws(() => engine.measure('x', { width: -5 }), RangeError);
+      assert.throws(() => engine.measure('x', { width: 'wide' }), TypeError);
+      assert.throws(() => engine.measure('x', { scale: 3 }), RangeError);
+    } finally {
+      engine.dispose();
+    }
+    assert.throws(() => engine.measure('x'), BloodPdfError);
+  });
+
   await test('Failed render cleans up per-call attachments and one-shot templates on shared handle', async () => {
     const engine = await createEngine(rawWasmBytes);
     try {

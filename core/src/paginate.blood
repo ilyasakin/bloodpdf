@@ -14799,6 +14799,35 @@ priv fn take_canvas_background(mut p: Paginator, mut root_box: LayoutBox) -> () 
     }
 }
 
+// Where the floats in `b` end that are not inside a box that grows with them.
+priv fn open_floats_end(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool) -> f64 {
+    let end = 0.0
+    for ch in b.children {
+        let st = style_pool.styles[ch.style_id.to_u64()]
+        if st.position == Position.Absolute || st.position == Position.Fixed { continue }
+        let (_, dy) = compute_relative_offset(st, 0.0, -1.0, false)
+        if st.float != FloatKind.None {
+            end = f64_max(end, ch.rect.y - dy + ch.rect.h + edge_pool.edges[ch.edges_id.to_u64()].margin.bottom)
+        } else if ch.kind == BoxKind.Block && st.overflow == Overflow.Visible && st.column_count <= 1u32
+            && (st.display == Display.Block || st.display == Display.ListItem)
+        {
+            end = f64_max(end, open_floats_end(ch, style_pool, edge_pool) - dy)
+        }
+    }
+    end
+}
+
+// The height of the flow content with the margins of <body>, which layout has collapsed.
+priv fn root_flow_height(root: LayoutBox, style_pool: StylePool, edge_pool: EdgePool) -> f64 {
+    let e = edge_pool.edges[root.edges_id.to_u64()]
+    let h = if root.rect.h == 0.0 {
+        collapse_margins(e.margin.top, e.margin.bottom)
+    } else {
+        e.margin.top + root.rect.h + e.margin.bottom
+    }
+    f64_max(0.0, f64_max(h, e.margin.top + open_floats_end(root, style_pool, edge_pool) - root.rect.y))
+}
+
 priv fn paginate_into_builders_impl(
     move root_box: LayoutBox,
     fixed_boxes: [LayoutBox],

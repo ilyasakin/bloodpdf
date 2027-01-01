@@ -447,7 +447,7 @@ pub fn bloodpdf_set_scale(handle: u64, scale: f64) -> i32 {
     rc
 }
 
-/// Measures the elements that have this attribute in the NEXT render on this handle.
+/// Measures the elements that have this attribute in the NEXT render or `bloodpdf_measure` on this handle.
 /// Returns 0 on success or < 0 on error.
 @export("bloodpdf_set_measure_attr")
 pub fn bloodpdf_set_measure_attr(handle: u64, attribute: [u8]) -> i32 {
@@ -460,6 +460,110 @@ pub fn bloodpdf_set_measure_attr(handle: u64, attribute: [u8]) -> i32 {
     eng.measure_attr = std.text.from_utf8_lossy(attribute)
     std.hot.box_put(handle, move eng)
     0
+}
+
+priv fn layout_options(
+    move css: str,
+    page_w_pt: f64,
+    page_h_pt: f64,
+    margin_top_pt: f64,
+    margin_right_pt: f64,
+    margin_bottom_pt: f64,
+    margin_left_pt: f64,
+    flags: u32,
+) -> bloodpdf.RenderOptions {
+    let opts = bloodpdf.RenderOptions.default()
+    if page_w_pt > 0.0 && page_h_pt > 0.0 {
+        opts.page_width = page_w_pt
+        opts.page_height = page_h_pt
+    }
+    if margin_top_pt >= 0.0 {
+        opts.margin_top = margin_top_pt
+    }
+    if margin_right_pt >= 0.0 {
+        opts.margin_right = margin_right_pt
+    }
+    if margin_bottom_pt >= 0.0 {
+        opts.margin_bottom = margin_bottom_pt
+    }
+    if margin_left_pt >= 0.0 {
+        opts.margin_left = margin_left_pt
+    }
+    opts.landscape = (flags & 1u32) != 0u32
+    opts.pdf_standard = bloodpdf.PdfStandard.from_u32((flags >> 3u32) & 0xFu32)
+    opts.prefer_css_page_size = (flags & 128u32) == 0u32
+    opts.extra_css = move css
+    opts
+}
+
+priv fn join_warnings(font_warnings: [str], warnings: [str]) -> str {
+    let buf = std.bytes.Bytes.new()
+    for w in font_warnings {
+        if !buf.is_empty() { buf.push_byte('\n') }
+        buf.push_str(w)
+    }
+    for w in warnings {
+        if !buf.is_empty() { buf.push_byte('\n') }
+        buf.push_str(w)
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Lays UTF-8 HTML out as `bloodpdf_render` does and returns the height of its content in CSS px,
+/// before the print scale, or < 0 on error. Writes no PDF: the last PDF, the fonts and images of the handle and
+/// the options set for the next render stay as they are, except for the attribute of
+/// `bloodpdf_set_measure_attr`, which this call uses. The last warnings and measurements become its own.
+///
+/// `width_pt` is the width of the page content area. Pass `<= 0` or a non-finite value to use the width the first page
+/// has. `flags` and the page arguments are those of `bloodpdf_render`.
+@export("bloodpdf_measure")
+pub fn bloodpdf_measure(
+    handle: u64,
+    html: [u8],
+    css: [u8],
+    width_pt: f64,
+    page_w_pt: f64,
+    page_h_pt: f64,
+    margin_top_pt: f64,
+    margin_right_pt: f64,
+    margin_bottom_pt: f64,
+    margin_left_pt: f64,
+    flags: u32,
+    scale: f64,
+) -> f64 {
+    if handle == 0 {
+        return -1.0
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2.0
+    }
+    let opts = layout_options(
+        std.text.from_utf8_lossy(css),
+        page_w_pt,
+        page_h_pt,
+        margin_top_pt,
+        margin_right_pt,
+        margin_bottom_pt,
+        margin_left_pt,
+        flags,
+    )
+    opts.scale = scale
+    let measures = !eng.measure_attr.is_empty()
+    opts.measure_attr = std.mem.replace(mut eng.measure_attr, "")
+    eng.fonts.reset_render_state()
+    let res = bloodpdf.measure_html_with_registries(
+        std.text.from_utf8_lossy(html),
+        move opts,
+        if width_pt > 0.0 && width_pt.is_finite() { .Some(width_pt) } else { .None },
+        mut eng.fonts,
+        mut eng.images,
+    )
+    eng.fonts.reset_render_state()
+    eng.last_error = ""
+    eng.last_measurements = if measures { bloodpdf.measurements_to_json(res.measurements.view_of()) } else { "" }
+    eng.last_warnings = join_warnings(eng.font_warnings.view_of(), res.warnings.view_of())
+    std.hot.box_put(handle, move eng)
+    res.height
 }
 
 /// Renders UTF-8 HTML (+ optional extra CSS) into a deterministic PDF 1.7 binary
@@ -581,28 +685,11 @@ priv fn render_on_engine(
     eng.last_measurements = ""
     eng.fonts.reset_render_state()
 
-    let opts = bloodpdf.RenderOptions.default()
-    if page_w_pt > 0.0 && page_h_pt > 0.0 {
-        opts.page_width = page_w_pt
-        opts.page_height = page_h_pt
-    }
-    if margin_top_pt >= 0.0 {
-        opts.margin_top = margin_top_pt
-    }
-    if margin_right_pt >= 0.0 {
-        opts.margin_right = margin_right_pt
-    }
-    if margin_bottom_pt >= 0.0 {
-        opts.margin_bottom = margin_bottom_pt
-    }
-    if margin_left_pt >= 0.0 {
-        opts.margin_left = margin_left_pt
-    }
-    opts.landscape = (landscape & 1u32) != 0u32
+    let opts = layout_options(
+        move css_str, page_w_pt, page_h_pt, margin_top_pt, margin_right_pt, margin_bottom_pt, margin_left_pt, landscape,
+    )
     opts.compress = (landscape & 2u32) == 0u32
     opts.tagged = (landscape & 4u32) != 0u32
-    opts.pdf_standard = bloodpdf.PdfStandard.from_u32((landscape >> 3u32) & 0xFu32)
-    opts.prefer_css_page_size = (landscape & 128u32) == 0u32
     opts.creation_date = std.mem.replace(mut eng.creation_date, "")
     opts.lang = std.mem.replace(mut eng.lang, "")
     opts.scale = eng.scale
@@ -612,7 +699,6 @@ priv fn render_on_engine(
     if !eng.attachments.is_empty() {
         opts.attachments = eng.attachments.clone()
     }
-    opts.extra_css = move css_str
     opts.header_template = std.mem.replace(mut eng.header_template, "")
     opts.footer_template = std.mem.replace(mut eng.footer_template, "")
 
@@ -626,22 +712,8 @@ priv fn render_on_engine(
 
     eng.last_pdf = move res.pdf_bytes
     eng.last_page_count = res.page_count
+    eng.last_warnings = join_warnings(eng.font_warnings.view_of(), res.warnings.view_of())
     if measures { eng.last_measurements = bloodpdf.measurements_to_json(res.measurements.view_of()) }
-    if eng.font_warnings.len() > 0 || res.warnings.len() > 0 {
-        let wbuf = std.bytes.Bytes.new()
-        let first = true
-        for w in eng.font_warnings {
-            if !first { wbuf.push_byte('\n') }
-            wbuf.push_str(w)
-            first = false
-        }
-        for w in move res.warnings {
-            if !first { wbuf.push_byte('\n') }
-            wbuf.push_str(w)
-            first = false
-        }
-        eng.last_warnings = std.text.from_utf8_lossy(wbuf.view_of())
-    }
 
     if eng.last_pdf.len() == 0 {
         eng.last_error = "render produced empty PDF output"

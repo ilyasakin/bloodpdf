@@ -657,6 +657,39 @@ class BloodPdfPythonTests(unittest.TestCase):
             recovered = engine.render(html)
             self.assertEqual(recovered, with_persist)
 
+    def test_measure_height(self) -> None:
+        box = '<body style="margin:0"><div style="width:50%;aspect-ratio:1"></div>'
+        with bloodpdf.Engine() as engine:
+            before = engine.render(box)
+            self.assertAlmostEqual(engine.measure(box, width=300).height, 200.0)
+            self.assertAlmostEqual(engine.measure(box, width="400px", scale=0.5).height, 400.0)
+            self.assertAlmostEqual(
+                engine.measure(box, page_size=(360, 720), margin=30, css="div { width: 100% !important }").height, 400.0
+            )
+            marked = box.replace("<div", '<div data-m="box"')
+            measured = engine.measure(marked, width=300, measure_attr="data-m")
+            self.assertEqual([(m.value, m.client_height) for m in measured.measurements], [("box", 200.0)])
+            self.assertEqual(
+                engine.measure(marked, measure_attr="data-m").measurements,
+                engine.render_detailed(marked, measure_attr="data-m").measurements,
+            )
+            self.assertEqual(engine.measure(marked).measurements, [])
+            text = '<p style="font:14px Mono">' + "narrow words " * 30
+            own = engine.measure(text, width=300).height
+            mono = {"family": "Mono", "data": self._font_path("IBMPlexMono-Regular.ttf").read_bytes()}
+            self.assertGreater(engine.measure(text, width=300, fonts=[mono]).height, own)
+            self.assertEqual(engine.measure(text, width=300).height, own)
+            engine.register_font("Mono", mono["data"])
+            registered = engine.measure(text, width=300).height
+            sans = {"family": "Other", "data": self._font_path("IBMPlexSans-Regular.ttf").read_bytes()}
+            self.assertEqual(engine.measure(text, width=300, fonts=[sans]).height, registered)
+            engine.clear_fonts()
+            self.assertEqual(engine.measure("").height, 0.0)
+            self.assertTrue(engine.measure('<img src="missing.png">').warnings)
+            self.assertEqual(engine.render(box), before)
+            with self.assertRaises(ValueError):
+                engine.measure(box, width=0)
+
 
 if __name__ == "__main__":
     unittest.main()

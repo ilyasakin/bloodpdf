@@ -267,8 +267,7 @@ public sealed class BloodPdfEngine : IDisposable
     public RenderResult RenderDetailed(string html, RenderOptions? options, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(html);
-        if (options?.Scale is double s && (!double.IsFinite(s) || s < 0.1 || s > 2.0))
-            throw new ArgumentOutOfRangeException(nameof(RenderOptions.Scale), s, "Scale must be a finite number between 0.1 and 2.0.");
+        ValidateScale(options);
         var sw = Stopwatch.StartNew();
         return Execute(() =>
         {
@@ -279,6 +278,42 @@ public sealed class BloodPdfEngine : IDisposable
             sw.Stop();
             return new RenderResult(pdf, pageCount, sw.Elapsed.TotalMilliseconds, warnings) { Measurements = measurements };
         }, nameof(Render), options?.Timeout, cancellationToken);
+    }
+
+    /// <summary>
+    /// Lays HTML out as <see cref="Render(string, RenderOptions?)"/> does and returns the height of its
+    /// content, without writing a PDF. <see cref="RenderOptions.MeasureAttr"/> measures elements too. Options that do not affect layout are ignored.
+    /// </summary>
+    /// <param name="html">HTML to lay out. Forced page breaks do not add height, and footnotes, running
+    /// elements and absolutely or fixed positioned boxes are not counted.</param>
+    /// <param name="widthPt">Width available to the content in PDF points (default: the page content area).</param>
+    /// <param name="options">Options of the render the content is measured for.</param>
+    public MeasureResult Measure(string html, double? widthPt = null, RenderOptions? options = null) =>
+        Measure(html, widthPt, options, default);
+
+    /// <summary>Measures HTML with cancellation while waiting or executing Wasm.</summary>
+    /// <exception cref="OperationCanceledException">The caller cancelled the operation.</exception>
+    /// <exception cref="TimeoutException">The <see cref="RenderOptions.Timeout"/> expired.</exception>
+    public MeasureResult Measure(string html, double? widthPt, RenderOptions? options, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(html);
+        if (widthPt is double w && !(double.IsFinite(w) && w > 0.0))
+            throw new ArgumentOutOfRangeException(nameof(widthPt), w, "Width must be a positive number of points.");
+        ValidateScale(options);
+        return Execute(() =>
+        {
+            var instance = GetInstance();
+            var result = instance.Measure(html, widthPt ?? 0.0, options);
+            if (instance.IsOversized)
+                DiscardStore();
+            return result;
+        }, nameof(Measure), options?.Timeout, cancellationToken);
+    }
+
+    private static void ValidateScale(RenderOptions? options)
+    {
+        if (options?.Scale is double s && (!double.IsFinite(s) || s < 0.1 || s > 2.0))
+            throw new ArgumentOutOfRangeException(nameof(RenderOptions.Scale), s, "Scale must be a finite number between 0.1 and 2.0.");
     }
 
     private T Execute<T>(Func<T> action, [CallerMemberName] string operation = "",
