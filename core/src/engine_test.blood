@@ -5118,3 +5118,44 @@ test "test_reg182_painted_body_large_top_margin_not_clipped_off_page" {
         assert pos.len() == 1u64 && pos[0].1 > 0.0 && pos[0].1 < 300.0
     }
 }
+
+test "streaming rows that each end a page split keeps the text pools bounded" {
+    // Each row is 25 lines on pages of 18, so most pages end in a split row, and a page break
+    // between rows (where the pools are rewound) comes only now and then. The runs of rows on
+    // pages already written must still be dropped: the pools stay the size of about one row
+    // however many rows go by between those breaks.
+    let cell = std.bytes.Bytes.new()
+    for i in 0..25u64 {
+        cell.push_str("<div>Line ")
+        cell.push_u64(i)
+        cell.push_str("</div>")
+    }
+    let tall = cell.into_str_lossy()
+    let sr = StreamingRenderer.new(RenderOptions.default())
+    sr.push_html_chunk(std.bytes.of_str("<html><head><style>@page{size:400px 400px;margin:20px}body{margin:0;font:16px/20px sans-serif}table{border-spacing:0}td{padding:0;vertical-align:top}div{orphans:1;widows:1}</style></head><body><table><tbody>").view_of())
+    let max_runs = 0u64
+    let max_extras = 0u64
+    let samples = 0u64
+    for chunk in 0..40u64 {
+        let rows = std.bytes.Bytes.new()
+        for i in 0..7u64 {
+            rows.push_str("<tr><td>R")
+            rows.push_u64(chunk * 7u64 + i)
+            rows.push_str("X</td><td>$tall</td></tr>")
+        }
+        sr.push_html_chunk(rows.view_of())
+        let _ = sr.take_output_chunk()
+        if chunk >= 20u64 && sr.sess is .Some(sess) {
+            if sess.p.run_pool.len() > max_runs { max_runs = sess.p.run_pool.len() }
+            if sess.p.extras.len() > max_extras { max_extras = sess.p.extras.len() }
+            samples += 1u64
+        }
+    }
+    sr.push_html_chunk(std.bytes.of_str("</tbody></table><p>TAILMARKER</p></body></html>").view_of())
+    while sr.finish_step() { let _ = sr.take_output_chunk() }
+    assert sr.page_count() > 350u32
+    assert samples == 20u64
+    // A row is 26 runs (a page holds 18 lines): no more than two rows' worth.
+    assert max_runs <= 52u64
+    assert max_extras <= 20u64
+}

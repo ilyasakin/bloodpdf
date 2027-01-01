@@ -17076,6 +17076,65 @@ priv fn sess_keep_pools(mut sess: StreamingPaginatorSession) -> () {
     sess.table_extras_mark = sess.p.extras.len()
 }
 
+// Moves the text runs and extras that page `pg`'s boxes use above the marks down to them, and
+// drops the rest above the marks (what the pages already written used).
+priv fn compact_page_pools(mut p: Paginator, pg: u64, run_mark: TextRunPoolMark, extras_mark: u64) -> () {
+    let runs: Vec<TextRun> = []
+    let extras: Vec<LayoutExtra> = []
+    let boxes = std.mem.take(mut p.pages[pg].boxes)
+    let notes = std.mem.take(mut p.pages[pg].footnotes)
+    for b in mut boxes {
+        collect_box_pools_above(mut b, p.run_pool, p.extras.view_of(), run_mark.run_count, extras_mark, mut runs, mut extras, 0u32)
+    }
+    for b in mut notes {
+        collect_box_pools_above(mut b, p.run_pool, p.extras.view_of(), run_mark.run_count, extras_mark, mut runs, mut extras, 0u32)
+    }
+    p.run_pool.rewind(run_mark)
+    p.extras.truncate(extras_mark)
+    for r in runs {
+        let keeps_text = p.run_pool.retain_all_text || r.font_id < 14u32 || r.actual_text
+        let idx = p.run_pool.push_text_run(r)
+        if !keeps_text && !r.text.is_empty() {
+            p.run_pool.record_text_span(idx, r.text)
+        }
+    }
+    p.extras.append_move(move extras)
+    p.pages[pg].boxes = move boxes
+    p.pages[pg].footnotes = move notes
+}
+
+// Copies the runs and extras of `b`'s tree at or above `run_base` / `extras_base` to `out_runs` /
+// `out_extras` and points the boxes at where they will be once appended at the bases.
+priv fn collect_box_pools_above(
+    mut b: LayoutBox,
+    pool: TextRunPool,
+    extras: [LayoutExtra],
+    run_base: u64,
+    extras_base: u64,
+    mut out_runs: Vec<TextRun>,
+    mut out_extras: Vec<LayoutExtra>,
+    depth: u32,
+) -> () {
+    if b.run_len > 0u16 && b.run_start.to_u64() >= run_base {
+        let ns = run_base + out_runs.len()
+        let rs = b.run_start.to_u64()
+        for ri in 0..b.run_len.to_u64() {
+            out_runs.push(pool.materialize(rs + ri))
+        }
+        b.run_start = ns.to_u32()
+    }
+    if b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() >= extras_base && b.extra_id.to_u64() < extras.len() {
+        let ne = extras_base + out_extras.len()
+        out_extras.push(extras[b.extra_id.to_u64()].clone())
+        b.extra_id = ne.to_u32()
+    }
+    if depth < MAX_PAGINATE_DEPTH {
+        for c in mut b.children {
+            collect_box_pools_above(mut c, pool, extras, run_base, extras_base, mut out_runs, mut out_extras, depth + 1u32)
+        }
+    }
+}
+
 priv fn sess_advance_table_page(
     mut sess: StreamingPaginatorSession,
     brk_side: BreakValue,
@@ -17351,10 +17410,25 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
                 sess.emitted_table_h = sess.emitted_table_h + row.rect.h + sess.spacing_v
                 if sess.row_dx != 0.0 { shift_box_tree_pools(mut row, sess.row_dx, 0.0, mut sess.p.run_pool, mut sess.p.extras) }
                 let old_cw = sess.p.pages[sess.p.cur_page.to_u64()].content_w
+                let split_page = sess.p.cur_page
                 sess_place_split_row(mut sess, move row, mut fonts, images.view_of())
                 // The next rows need the width of the page that this one ends on.
                 let has_rows = if sess.p.lazy_ctx is .Some(lazy) { lazy_table_has_rows_from(lazy, sess.sec_idx, cur_ri + 1u64) } else { false }
                 lay_out_rest = has_rows && !batch_had_late && sess.p.pages[sess.p.cur_page.to_u64()].content_w != old_cw
+                // The row's last part is on a new page and the pages before it are written: keep only
+                // what that page draws, as a page break between rows does (else, when every page ends
+                // in a split row, the pools hold every row of the table). The rest of this batch was
+                // laid out above the marks too, so it is laid out again, which needs its cells.
+                let rest_again = has_rows && !batch_had_late
+                if sess.p.cur_page != split_page
+                    && (bi + 1u64 >= batch_n || rest_again)
+                    && sess.p.stream_active
+                    && sess.p.stream_defer_depth == 0u32
+                    && sess.p.stream_flushed_up_to == sess.p.cur_page.to_u64()
+                {
+                    compact_page_pools(mut sess.p, sess.p.cur_page.to_u64(), sess.table_run_mark, sess.table_extras_mark)
+                    lay_out_rest = bi + 1u64 < batch_n
+                }
             } else if !is_collapsed_row {
                 place_table_restore_cont_border(
                     mut sess.p, mut row, sess.is_first_table_page, sess.rows_on_page, sess.table_bdr_collapse, sess.thead_h,
