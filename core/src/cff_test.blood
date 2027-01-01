@@ -112,3 +112,16 @@ test "a cut or scrambled CFF font never traps, and a glyph it cannot read is rep
     }
     assert reported
 }
+
+test "fallback text takes the regular face, whatever weight the text asks for" {
+    let reg = FontRegistry.new()
+    let data = try { decode_base64(CJK_OTF)? } catch { PdfError { .. } => { assert false; return } }
+    let ids: Vec<u32> = []
+    for weight in [700u16, 400u16] {
+        let id = try { reg.register_ttf(FontInput { family: "CJK", weight, style: FontStyle.Normal, data: data.clone() })? } catch { PdfError { .. } => { assert false; return } }
+        ids.push(id)
+    }
+    assert reg.resolve_for_codepoint_with_primary(0u32, ["Other"], 700u16, FontStyle.Normal, 0x738Bu32) == ids[1]
+    assert reg.needs_synthetic_bold(ids[1], 700u16)
+    assert reg.resolve_for_codepoint_with_primary(0u32, ["CJK"], 700u16, FontStyle.Normal, 0x738Bu32) == ids[0]
+}

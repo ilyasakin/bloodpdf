@@ -4344,8 +4344,9 @@ pub fn FontRegistry.resolve_for_codepoint_with_primary(
         }
     }
 
-    // Last-resort fallback across any registered TTF that contains `cp`
-    if font_find_best_ttf_slice(tv, "", 0, 0, 0u8, weight, style, cp) is .Some(id) {
+    // Last-resort fallback across any registered TTF that contains `cp`. Like Chrome on Linux it takes the
+    // regular face, which is then made bold or slanted.
+    if font_find_best_ttf_slice(tv, "", 0, 0, 0u8, 400u16, FontStyle.Normal, cp) is .Some(id) {
         return id
     }
     primary
