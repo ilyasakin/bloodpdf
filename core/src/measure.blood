@@ -1,0 +1,574 @@
+namespace bloodpdf
+
+// Measurements of the elements that carry the attribute `RenderOptions.measure_attr`: where the layout
+// places each one, and the CSSOM sizes that tell whether its content fits. The sizes come from the layout
+// before it is split into pages, the position from the page its first part is placed on.
+
+/// All lengths are in CSS px, before CSS transforms, and all sizes before print scaling. `page` is 0
+/// for a box that the layout leaves out. A clipped box that it keeps has a page, also when nothing of it shows.
+pub struct ElementMeasurement {
+    pub value: str
+    pub page: u32 = 0u32
+    pub rect: Rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pub client_w: f64 = 0.0
+    pub client_h: f64 = 0.0
+    pub scroll_w: f64 = 0.0
+    pub scroll_h: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct MeasuredSizes {
+    // Where it is on the paper, and its size before print scaling.
+    rect: Rect
+    client_w: f64 = 0.0
+    client_h: f64 = 0.0
+    scroll_w: f64 = 0.0
+    scroll_h: f64 = 0.0
+}
+
+priv struct MeasuredBox {
+    value: str
+    // From 1, or 0 as long as it isn't placed.
+    page: u32 = 0u32
+    fixed: bool = false
+    // The `measure_id` of the box that the sizes are from. The parts of a box in several columns share it.
+    from: u32 = BOX_EXTRA_NONE
+    m: MeasuredSizes
+}
+
+/// The elements to measure in document order, and where each node of the current DOM is in that list.
+/// Streaming gives the nodes of every batch the same numbers.
+@derive(std.Default)
+pub struct MeasuredBoxes {
+    all: Vec<MeasuredBox> = []
+    index: Map<u32, u32> = Map.new<u32, u32>()
+}
+
+// Bounds in layout coordinates.
+@derive(Copy)
+priv struct Extent {
+    left: f64
+    top: f64
+    right: f64
+    bottom: f64
+}
+
+priv fn Extent.of(r: Rect) -> Extent {
+    Extent { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }
+}
+
+priv fn Extent.join(a: Extent, b: Extent) -> Extent {
+    Extent {
+        left: f64_min(a.left, b.left)
+        top: f64_min(a.top, b.top)
+        right: f64_max(a.right, b.right)
+        bottom: f64_max(a.bottom, b.bottom)
+    }
+}
+
+/// The elements of the document that have the attribute.
+pub fn MeasuredBoxes.of(dom: DomTree, attr: str) -> MeasuredBoxes {
+    let out = MeasuredBoxes {}
+    out.add_batch(dom, attr, 0u32)
+    out
+}
+
+// Adds the elements of a new batch: the nodes from `min_id` on. Older nodes can still link to nodes
+// of an earlier batch, so this starts at every new node with an older parent.
+@inline(never)
+pub fn MeasuredBoxes.add_batch(mut m: MeasuredBoxes, dom: DomTree, attr: str, min_id: u32) -> () {
+    if attr.is_empty() { return }
+    let name = std.text.ascii_lower_str(attr)
+    for i in min_id..dom.nodes.len().to_u32() {
+        let parent = dom.nodes[i.to_u64()].parent
+        if i == 0u32 || (parent != DOM_NONE && parent < min_id) { m.add_subtree(dom, name, i) }
+    }
+}
+
+// In document order, which isn't the order of the nodes when the parser moves one out of a table.
+priv fn MeasuredBoxes.add_subtree(mut m: MeasuredBoxes, dom: DomTree, name: str, root: u32) -> () {
+    let id = root
+    while id != DOM_NONE {
+        if dom.nodes[id.to_u64()].kind == NodeKind.Element {
+            if dom.node_get_attr(id, name) is .Some(value) {
+                m.index.insert(id, m.all.len().to_u32())
+                m.all.push(MeasuredBox { value: value.clone(), m: MeasuredSizes { rect: Rect.zero() } })
+            }
+        }
+        let next = dom.first_child(id)
+        while next == DOM_NONE && id != DOM_NONE && id != root {
+            next = dom.next_sibling(id)
+            if next == DOM_NONE { id = dom.node_parent(id) ?? DOM_NONE }
+        }
+        id = next
+    }
+}
+
+pub fn MeasuredBoxes.results(m: MeasuredBoxes) -> Vec<ElementMeasurement> {
+    let out: Vec<ElementMeasurement> = Vec.with_capacity<ElementMeasurement>(m.all.len())
+    for b in m.all {
+        let e = ElementMeasurement { value: b.value.clone() }
+        let s = b.m
+        if b.page != 0u32 {
+            e.page = b.page
+            e.rect = Rect { x: measured_px(s.rect.x), y: measured_px(s.rect.y), w: measured_px(s.rect.w), h: measured_px(s.rect.h) }
+            e.client_w = measured_px(s.client_w)
+            e.client_h = measured_px(s.client_h)
+            e.scroll_w = measured_px(s.scroll_w)
+            e.scroll_h = measured_px(s.scroll_h)
+        }
+        out.push(move e)
+    }
+    out
+}
+
+/// Places a finished layout on its pages and returns the measurements, without writing a PDF.
+/// `measured` comes from `MeasuredBoxes.of`, before the DOM is laid out with the same attribute.
+pub fn measure_layout(
+    move out: LayoutOutput, move measured: MeasuredBoxes, sheet: Stylesheet, options: RenderOptions, mut fonts: FontRegistry,
+) -> Vec<ElementMeasurement> {
+    let built = paginate_into_builders_impl(
+        move out.root, out.fixed_boxes.view_of(), move out.style_pool, move out.edge_pool, move out.run_pool, move out.extras,
+        sheet, options, mut fonts, out.images.view_of(), false, false,
+        move out.relayout_ctx, move out.footnotes, move out.running_elements, move measured,
+    )
+    built.measured.results()
+}
+
+/// The measurements as a JSON array. `page` is null for a box that the layout leaves out.
+pub fn measurements_to_json(all: [ElementMeasurement]) -> str {
+    let names = ["x", "y", "width", "height", "clientWidth", "clientHeight", "scrollWidth", "scrollHeight"]
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    for m in all {
+        // Built in bytes, as adding to a `str` takes far more code.
+        if out.len() > 1u64 { out.push_byte(44u8) }
+        json_put(mut out, "{\"value\":\"")
+        for i in 0..m.value.len() {
+            let c = m.value.byte(i)
+            if c < 32u8 {
+                json_put(mut out, "\\u00")
+                out.push_byte(48u8 + (c >> 4u8))
+                let low = c & 15u8
+                out.push_byte(low + (if low < 10u8 { 48u8 } else { 87u8 }))
+            } else {
+                if c == 34u8 || c == 92u8 { out.push_byte(92u8) }
+                out.push_byte(c)
+            }
+        }
+        json_put(mut out, "\",\"page\":")
+        if m.page == 0u32 { json_put(mut out, "null") } else { out.push_u64(m.page.to_u64()) }
+        let values = [m.rect.x, m.rect.y, m.rect.w, m.rect.h, m.client_w, m.client_h, m.scroll_w, m.scroll_h]
+        for k in 0..8u64 {
+            json_put(mut out, ",\"")
+            json_put(mut out, names[k])
+            json_put(mut out, "\":")
+            push_num_prec(mut out, values[k], 10000.0, 10000u64, 1000u64, true)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@inline(never)
+priv fn json_put(mut out: std.bytes.Bytes, s: str) -> () {
+    out.push_str(s)
+}
+
+// CSS px without the noise of the conversion from pt, and always a number that JSON can hold.
+priv fn measured_px(pt: f64) -> f64 {
+    std.f64.round(f64_clamp(pt / 0.75, -1.0e12, 1.0e12) * 10000.0) / 10000.0
+}
+
+// Notes the sizes of every box to measure in the tree.
+priv fn measure_boxes(mut p: Paginator, b: LayoutBox, fonts: FontRegistry, depth: u32, fixed: bool) -> () {
+    if depth >= MAX_PAGINATE_DEPTH { return }
+    if b.measure_id != BOX_EXTRA_NONE {
+        let id = b.measure_id.to_u64()
+        let (node, slot) = (p.edge_pool.measures[id].node, p.edge_pool.measures[id].slot)
+        // The box can be placed in a later batch, when its node has gone.
+        if node != DOM_NONE && slot == DOM_NONE {
+            slot = p.measured.index.lookup(node) ?? DOM_NONE
+            p.edge_pool.measures[id].slot = slot
+        }
+        let i = slot.to_u64()
+        // A box that is laid out again for a page of another width gets its new sizes.
+        if i < p.measured.all.len() && p.measured.all[i].page == 0u32 {
+            let content = content_extent(b, p.style_pool, p.edge_pool, p.run_pool, p.extras.view_of(), fonts, depth)
+            let s = measured_sizes(b, content, p.style_pool, p.edge_pool)
+            let first = p.measured.all[i].m
+            if p.measured.all[i].from == b.measure_id {
+                s.rect = Rect { x: first.rect.x, y: first.rect.y, w: first.rect.w, h: first.rect.h + s.rect.h }
+                s.scroll_w = f64_max(first.scroll_w, s.scroll_w)
+                s.scroll_h = f64_max(first.scroll_h, first.client_h + s.scroll_h)
+                s.client_h += first.client_h
+            }
+            p.measured.all[i].fixed = fixed
+            p.measured.all[i].from = b.measure_id
+            p.measured.all[i].m = s
+        }
+    }
+    for ch in b.children { measure_boxes(mut p, ch, fonts, depth + 1u32, fixed) }
+}
+
+priv fn measured_sizes(b: LayoutBox, content: Extent, styles: StylePool, edges: EdgePool) -> MeasuredSizes {
+    let st = styles.styles[b.style_id.to_u64()]
+    let inner = measured_padding_box(b, edges)
+    // What sticks out at the start can't be scrolled to.
+    let (from_right, from_bottom) = scroll_origin(b, st)
+    let is_table = b.kind == BoxKind.Table
+    // As in Chrome, the client size of a table includes its borders. Collapsed borders only count in
+    // the scroll size at the end.
+    let client = if is_table { b.rect } else { inner }
+    let area = Extent.join(content, Extent.of(if is_table && st.border_collapse == BorderCollapse.Collapse { b.rect } else { inner }))
+    MeasuredSizes {
+        rect: b.rect
+        client_w: client.w
+        client_h: client.h
+        scroll_w: if from_right { inner.x + inner.w - area.left } else { area.right - inner.x }
+        scroll_h: if from_bottom { inner.y + inner.h - area.top } else { area.bottom - inner.y }
+    }
+}
+
+priv fn box_scrolls(st: ComputedStyle) -> bool {
+    st.overflow != Overflow.Visible && st.overflow != Overflow.Clip
+}
+
+// Whether scrolling starts at the right and at the bottom edge, as LayoutFlexibleBox::HasLeftOverflow
+// and HasTopOverflow decide in Blink.
+priv fn scroll_origin(b: LayoutBox, st: ComputedStyle) -> (bool, bool) {
+    let rtl = st.direction == Direction.Rtl
+    if b.kind != BoxKind.Flex || !box_scrolls(st) { return (rtl, false) }
+    match st.flex_direction {
+        FlexDirection.Row => (rtl, st.flex_wrap == FlexWrap.WrapReverse)
+        FlexDirection.RowReverse => (!rtl, st.flex_wrap == FlexWrap.WrapReverse)
+        FlexDirection.Column => (rtl != (st.flex_wrap == FlexWrap.WrapReverse), false)
+        FlexDirection.ColumnReverse => (rtl != (st.flex_wrap == FlexWrap.WrapReverse), true)
+    }
+}
+
+priv fn measured_padding_box(b: LayoutBox, edges: EdgePool) -> Rect {
+    let e = edges.edges[b.edges_id.to_u64()].border
+    Rect {
+        x: b.rect.x + e.left
+        y: b.rect.y + e.top
+        w: f64_max(0.0, b.rect.w - e.left - e.right)
+        h: f64_max(0.0, b.rect.h - e.top - e.bottom)
+    }
+}
+
+// The scrollable overflow area of the box, as Blink's ScrollableOverflowCalculator finds it.
+priv fn content_extent(
+    b: LayoutBox, styles: StylePool, edges: EdgePool, runs: TextRunPool, extras: [LayoutExtra],
+    fonts: FontRegistry, depth: u32,
+) -> Extent {
+    let st = styles.styles[b.style_id.to_u64()]
+    let area = Extent.of(measured_padding_box(b, edges))
+    // In a scroll container the end padding and the margins of the content count too.
+    let scrolls = box_scrolls(st)
+    let pad = edges.edges[b.edges_id.to_u64()].padding
+    let content_box = box_content_rect(b, edges, extras)
+    for i in b.run_start.to_u64()..(b.run_start.to_u64() + b.run_len.to_u64()) {
+        let style = runs.get_run_style(runs.run_chunks[i >> TEXT_RUN_CHUNK_SHIFT][i & TEXT_RUN_CHUNK_MASK].run_style_idx)
+        let ascent = fonts.ascent_pt(style.font_id.to_u32(), style.font_size.to_f64())
+        let x = runs.run_x(i)
+        let text = Extent {
+            left: x
+            top: runs.run_y(i) - ascent
+            right: x + runs.run_width(i)
+            bottom: runs.run_y(i) - fonts.descent_pt(style.font_id.to_u32(), style.font_size.to_f64())
+        }
+        area = Extent.join(area, text)
+        if i == b.run_start.to_u64() && is_line_in_box(b, x, content_box) {
+            let lh = resolve_line_height_for_font(fonts, style.font_id.to_u32(), st)
+            let (lead, _) = blink_leading_space(fonts.is_truetype(style.font_id.to_u32()), lh, ascent, text.bottom - runs.run_y(i))
+            let line = Extent.of(Rect { x, y: text.top - lead, w: runs.run_width(i), h: lh })
+            area = Extent.join(area, if scrolls { line.grow(pad) } else { line })
+        }
+    }
+    if depth >= MAX_PAGINATE_DEPTH { return area }
+    if b.measure_id != BOX_EXTRA_NONE && edges.measures[b.measure_id.to_u64()].content is .Some(r) {
+        let content = Extent.of(Rect { x: b.rect.x + r.x, y: b.rect.y + r.y, w: r.w, h: r.h })
+        if scrolls { area = Extent.join(area, content.grow(pad)) } else if b.kind != BoxKind.Grid { area = Extent.join(area, content) }
+    }
+    if b.measure_id != BOX_EXTRA_NONE && edges.measures[b.measure_id.to_u64()].culled is .Some(r) {
+        area = Extent.join(area, Extent.of(Rect { x: b.rect.x + r.x, y: b.rect.y + r.y, w: r.w, h: r.h }))
+    }
+    let has_lines = b.run_len > 0u16 || has_text_line(b)
+    for ch in b.children {
+        let reach = child_extent(ch, styles, edges, runs, extras, fonts, depth)
+        if child_area(b, ch, reach, has_lines, styles, edges, extras) is .Some(r) { area = Extent.join(area, r) }
+    }
+    area
+}
+
+priv fn has_text_line(b: LayoutBox) -> bool {
+    for ch in b.children {
+        if ch.kind == BoxKind.TextLine { return true }
+    }
+    false
+}
+
+// What a child adds to the overflow of its parent `b`: how far it reaches, and in a scroll container
+// the room it takes in the flow.
+priv fn child_area(
+    b: LayoutBox, ch: LayoutBox, reach: Option<Extent>, has_lines: bool, styles: StylePool, edges: EdgePool, extras: [LayoutExtra],
+) -> Option<Extent> {
+    let st = styles.styles[b.style_id.to_u64()]
+    let cst = styles.styles[ch.style_id.to_u64()]
+    // Next to text a float takes no room of its own. A grid takes the room of its tracks.
+    let in_flow = cst.position != Position.Absolute && cst.position != Position.Fixed
+        && (cst.float == FloatKind.None || !has_lines)
+    if !box_scrolls(st) || !in_flow || b.kind == BoxKind.Grid { return reach }
+    // Plain text in a row of flex items is as high as the row, not as its lines.
+    let fills_row = b.kind == BoxKind.Flex && st.flex_wrap == FlexWrap.Nowrap && (st.flex_direction == FlexDirection.Row || st.flex_direction == FlexDirection.RowReverse) && (st.align_items == AlignItems.Normal || st.align_items == AlignItems.Stretch)
+    let content_box = box_content_rect(b, edges, extras)
+    let is_line = ch.kind == BoxKind.TextLine
+    // The room it takes in the flow, before a relative offset.
+    let (dx, dy) = compute_relative_offset(cst, content_box.w, content_box.h, st.direction == Direction.Rtl)
+    let own = if is_line { line_text_rect(ch, edges, extras) } else { ch.rect }
+    if ch.kind == BoxKind.Anonymous && fills_row { own.h = f64_min(own.h, f64_max(0.0, content_box.y + content_box.h - own.y)) }
+    let room = Extent.of(Rect { x: own.x - dx, y: own.y - dy, w: own.w, h: own.h })
+    if !is_line { room = room.grow(edges.edges[ch.edges_id.to_u64()].margin) }
+    room = room.grow(edges.edges[b.edges_id.to_u64()].padding)
+    .Some(if reach is .Some(r) { Extent.join(r, room) } else { room })
+}
+
+// A single line of plain text is kept in the box itself, without a line box. List markers are too,
+// but next to the content.
+priv fn is_line_in_box(b: LayoutBox, x: f64, content: Rect) -> bool {
+    (b.kind == BoxKind.Block || b.kind == BoxKind.InlineBlock) && b.children.is_empty() && x > content.x - 0.01 && x < content.x + content.w + 0.01
+}
+
+priv fn line_text_rect(line: LayoutBox, edges: EdgePool, extras: [LayoutExtra]) -> Rect {
+    let text = box_content_rect(line, edges, extras)
+    Rect { x: text.x, y: line.rect.y, w: text.w, h: line.rect.h }
+}
+
+// What the child box adds to the overflow of its parent.
+priv fn child_extent(
+    ch: LayoutBox, styles: StylePool, edges: EdgePool, runs: TextRunPool, extras: [LayoutExtra],
+    fonts: FontRegistry, depth: u32,
+) -> Option<Extent> {
+    let is_line = ch.kind == BoxKind.TextLine
+    // An anonymous box has the style of its parent, but clips nothing.
+    let shows_all = is_line || ch.kind == BoxKind.Anonymous || styles.styles[ch.style_id.to_u64()].overflow == Overflow.Visible
+    let inside: Option<Extent> = if shows_all { .Some(content_extent(ch, styles, edges, runs, extras, fonts, depth + 1u32)) } else { .None }
+    extent_with_content(ch, inside, styles, edges, extras)
+}
+
+priv fn extent_with_content(
+    ch: LayoutBox, content: Option<Extent>, styles: StylePool, edges: EdgePool, extras: [LayoutExtra],
+) -> Option<Extent> {
+    let cst = styles.styles[ch.style_id.to_u64()]
+    let is_line = ch.kind == BoxKind.TextLine
+    let own = if is_line { line_text_rect(ch, edges, extras) } else { ch.rect }
+    let reach: Option<Extent> = if own.w > 0.0 && own.h > 0.0 { .Some(Extent.of(own)) } else { .None }
+    if content is .Some(inside) {
+        // An empty box has no overflow area of its own, but its content does.
+        if reach is .Some(r) { reach = .Some(Extent.join(r, inside)) }
+        else if inside.right > inside.left && inside.bottom > inside.top { reach = .Some(inside) }
+    }
+    if reach is .Some(r) {
+        if !is_line && cst.has_any_transform() { return .Some(transformed_extent(compose_style_transforms(cst, ch.rect), r)) }
+    }
+    reach
+}
+
+// The bounds with those of one more child box.
+priv fn join_child_bounds(
+    bounds: Option<Rect>, ch: LayoutBox, styles: StylePool, edges: EdgePool, runs: TextRunPool,
+    extras: [LayoutExtra], fonts: FontRegistry,
+) -> Option<Rect> {
+    let .Some(e) = child_extent(ch, styles, edges, runs, extras, fonts, 0u32) else { return bounds }
+    .Some(join_bounds(bounds, Rect { x: e.left, y: e.top, w: e.right - e.left, h: e.bottom - e.top }))
+}
+
+priv fn join_bounds(bounds: Option<Rect>, r: Rect) -> Rect {
+    let .Some(b) = bounds else { return r }
+    let all = Extent.join(Extent.of(b), Extent.of(r))
+    Rect { x: all.left, y: all.top, w: all.right - all.left, h: all.bottom - all.top }
+}
+
+priv fn Extent.grow(e: Extent, by: EdgeValues) -> Extent {
+    Extent { left: e.left - by.left, top: e.top - by.top, right: e.right + by.right, bottom: e.bottom + by.bottom }
+}
+
+priv fn transformed_extent(m: Matrix2D, e: Extent) -> Extent {
+    let tl = m.apply(Point { x: e.left, y: e.top })
+    let out = Extent { left: tl.x, top: tl.y, right: tl.x, bottom: tl.y }
+    for i in 1u32..4u32 {
+        let x = if i == 2u32 { e.left } else { e.right }
+        let y = if i == 1u32 { e.top } else { e.bottom }
+        let p = m.apply(Point { x, y })
+        out = Extent.join(out, Extent { left: p.x, top: p.y, right: p.x, bottom: p.y })
+    }
+    out
+}
+
+priv fn Extent.shift(e: Extent, dx: f64, dy: f64) -> Extent {
+    Extent { left: e.left + dx, top: e.top + dy, right: e.right + dx, bottom: e.bottom + dy }
+}
+
+// A box that is still open when its page is written: `<body>`, a table that is streamed, and the boxes
+// around that table. Its size and the reach of its content are added up from the parts that go by.
+priv struct GrowingBox {
+    // As the first batch laid it out, without its children.
+    shell: LayoutBox
+    has_lines: bool
+    avail_h: f64
+    // Its own bottom margin. The one in its edges can hold that of the child that was last so far.
+    margin_bottom: f64
+    content: Extent
+    // Where the last child in the flow ends, and the margins that follow it.
+    end_y: f64
+    margin_pos: f64
+    margin_neg: f64
+}
+
+// `open_child` is the child that is still growing too.
+priv fn growing_start(
+    b: LayoutBox, open_child: Option<u64>, avail_w: f64, avail_h: f64, p: Paginator, fonts: FontRegistry,
+) -> GrowingBox {
+    let shell = empty_box_sid(b.kind, b.style_id)
+    shell.rect = Rect { x: b.rect.x, y: b.rect.y, w: b.rect.w, h: 0.0 }
+    shell.edges_id = b.edges_id
+    shell.extra_id = b.extra_id
+    shell.measure_id = b.measure_id
+    shell.run_start = b.run_start
+    shell.run_len = b.run_len
+    let content = content_extent(shell, p.style_pool, p.edge_pool, p.run_pool, p.extras.view_of(), fonts, 0u32)
+    let e = p.edge_pool.edges[b.edges_id.to_u64()]
+    let g = GrowingBox {
+        shell: move shell
+        has_lines: b.run_len > 0u16 || has_text_line(b)
+        avail_h
+        margin_bottom: resolve_margin(p.style_pool.styles[b.style_id.to_u64()], avail_w).bottom
+        content
+        end_y: b.rect.y + e.border.top + e.padding.top
+        margin_pos: 0.0
+        margin_neg: 0.0
+    }
+    for i in 0..b.children.len() {
+        let ch = b.children[i]
+        // What follows the rows of a table moves with them.
+        if open_child is .Some(o) { if i == o || (b.kind == BoxKind.Table && i > o) { continue } }
+        growing_join(mut g, ch, 0.0, 0.0, p, fonts)
+        if child_in_flow(ch, p) {
+            g.flow(ch, ch.rect.y - relative_dy(ch, p), p)
+        }
+    }
+    g
+}
+
+priv fn child_in_flow(ch: LayoutBox, p: Paginator) -> bool {
+    let position = p.style_pool.styles[ch.style_id.to_u64()].position
+    position != Position.Absolute && position != Position.Fixed
+}
+
+priv fn relative_dy(ch: LayoutBox, p: Paginator) -> f64 {
+    let (_, dy) = compute_relative_offset(p.style_pool.styles[ch.style_id.to_u64()], 0.0, -1.0, false)
+    dy
+}
+
+priv fn growing_join(
+    mut g: GrowingBox, ch: LayoutBox, dx: f64, dy: f64, p: Paginator, fonts: FontRegistry,
+) -> () {
+    let reach = child_extent(ch, p.style_pool, p.edge_pool, p.run_pool, p.extras.view_of(), fonts, 0u32)
+    g.join(ch, reach, dx, dy, p)
+}
+
+priv fn GrowingBox.join(mut g: GrowingBox, ch: LayoutBox, reach: Option<Extent>, dx: f64, dy: f64, p: Paginator) -> () {
+    if child_area(g.shell, ch, reach, g.has_lines, p.style_pool, p.edge_pool, p.extras.view_of()) is .Some(r) {
+        g.content = Extent.join(g.content, r.shift(dx, dy))
+    }
+}
+
+priv fn GrowingBox.end_at(mut g: GrowingBox, y: f64) -> () {
+    g.end_y = y
+    g.margin_pos = 0.0
+    g.margin_neg = 0.0
+}
+
+// One more margin that collapses with those since `end_y`.
+priv fn GrowingBox.follow_margin(mut g: GrowingBox, m: f64) -> () {
+    g.margin_pos = f64_max(g.margin_pos, m)
+    g.margin_neg = f64_min(g.margin_neg, m)
+}
+
+// Goes on after a child in the flow whose border box starts at `y`.
+priv fn GrowingBox.flow(mut g: GrowingBox, ch: LayoutBox, y: f64, p: Paginator) -> () {
+    let m = if ch.kind == BoxKind.TextLine || ch.kind == BoxKind.Anonymous { EdgeValues.zero() } else { box_margin(ch, p.edge_pool) }
+    if ch.rect.h <= 0.0001 && ch.children.is_empty() && ch.run_len == 0u16 {
+        g.follow_margin(m.top)
+        g.follow_margin(m.bottom)
+    } else {
+        g.end_at(y + ch.rect.h)
+        g.follow_margin(m.bottom)
+    }
+}
+
+// Adds the next child of a block container. It is laid out from the left edge of the content.
+priv fn growing_add(mut g: GrowingBox, ch: LayoutBox, p: Paginator, fonts: FontRegistry) -> () {
+    if !child_in_flow(ch, p) {
+        growing_join(mut g, ch, 0.0, 0.0, p, fonts)
+        return
+    }
+    let top = box_margin(ch, p.edge_pool).top
+    let y = g.end_y + f64_max(g.margin_pos, top) + f64_min(g.margin_neg, top)
+    let e = p.edge_pool.edges[g.shell.edges_id.to_u64()]
+    let x = g.shell.rect.x + e.border.left + e.padding.left
+    growing_join(mut g, ch, x, y - ch.rect.y + relative_dy(ch, p), p, fonts)
+    g.flow(ch, y, p)
+}
+
+// The end of a block container: its height follows from its content.
+priv fn growing_finish_block(mut g: GrowingBox, is_body: bool, p: Paginator) -> () {
+    let st = p.style_pool.styles[g.shell.style_id.to_u64()]
+    let e = p.edge_pool.edges[g.shell.edges_id.to_u64()]
+    let keeps_margin = is_body || e.padding.bottom > 0.0 || e.border.bottom > 0.0 || st.display == Display.FlowRoot
+        || st.overflow != Overflow.Visible || st.float != FloatKind.None
+    if keeps_margin { g.end_at(g.end_y + g.margin_pos + g.margin_neg) }
+    g.follow_margin(g.margin_bottom)
+    let above = e.border.top + e.padding.top
+    let insets = above + e.border.bottom + e.padding.bottom
+    let cw = g.shell.rect.w - e.border.left - e.border.right - e.padding.left - e.padding.right
+    let auto_ch = f64_max(0.0, g.end_y - g.shell.rect.y - above)
+    g.shell.rect.h = insets + resolve_block_final_ch(false, st, auto_ch, cw, g.avail_h, e.padding, e.border, false)
+}
+
+// What the content reaches, once all of it is added.
+priv fn growing_reach(g: GrowingBox, edges: EdgePool) -> Extent {
+    Extent.join(g.content, Extent.of(measured_padding_box(g.shell, edges)))
+}
+
+// Goes on after `g`, an open child that has its final height now.
+priv fn growing_add_closed(mut outer: GrowingBox, g: GrowingBox, p: Paginator) -> () {
+    let shown = p.style_pool.styles[g.shell.style_id.to_u64()].overflow == Overflow.Visible
+    let inside: Option<Extent> = if shown { .Some(growing_reach(g, p.edge_pool)) } else { .None }
+    let reach = extent_with_content(g.shell, inside, p.style_pool, p.edge_pool, p.extras.view_of())
+    outer.join(g.shell, reach, 0.0, 0.0, p)
+    outer.end_y = g.shell.rect.y - relative_dy(g.shell, p) + g.shell.rect.h
+    outer.margin_pos = g.margin_pos
+    outer.margin_neg = g.margin_neg
+}
+
+priv fn grow_open_boxes(
+    b: LayoutBox, avail_w: f64, avail_h: f64, p: Paginator, fonts: FontRegistry, mut out: Vec<GrowingBox>,
+) -> () {
+    let open_child: Option<u64> = for i in 0..b.children.len() {
+        let ch = b.children[i]
+        if ch.flags == BOX_FLAG_LAZY_TABLE || box_subtree_has_lazy_table(ch, 0u32) { break .Some(i) }
+    } else { .None }
+    out.push(growing_start(b, open_child, avail_w, avail_h, p, fonts))
+    let .Some(i) = open_child else { return }
+    if b.kind == BoxKind.Table { return }
+    let st = p.style_pool.styles[b.style_id.to_u64()]
+    let e = p.edge_pool.edges[b.edges_id.to_u64()]
+    let inner_h = if st.height.resolve_opt(avail_h) is .Some(h) {
+        clamp_content_height(st, to_content_h(st, h, e.padding, e.border), avail_h, e.padding, e.border)
+    } else { -1.0 }
+    let inner_w = b.rect.w - e.border.left - e.border.right - e.padding.left - e.padding.right
+    grow_open_boxes(b.children[i], inner_w, inner_h, p, fonts, mut out)
+}

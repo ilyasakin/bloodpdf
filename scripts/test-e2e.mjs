@@ -13,7 +13,7 @@
  *       - Strict PDF 1.7 structural + exact byte-offset `xref` table validation
  *       - Expected page counts, `/Outlines`, `/Annots`, `/ToUnicode` CMaps
  *       - Clean UTF-8 `pdftotext` extraction (Turkish `ğüşiöçĞÜŞİÖÇ`, `₺`, `€`, 0 `U+FFFD`) when `pdftotext` is on PATH
- *  3. Security & repo hygiene invariants (`caps: []`, 0 `unsafe`/`std.Unsafe`, `toolchain: "0.0.29"`,
+ *  3. Security & repo hygiene invariants (`caps: []`, 0 `unsafe`/`std.Unsafe`, `toolchain: "0.0.30"`,
  *     0 Wasm host imports, 0 tracked `.wasm`/`.pdf` binaries in git)
  */
 import assert from 'node:assert/strict';
@@ -1080,6 +1080,17 @@ async function main() {
       const allScriptFonts = [...bundledFonts, ...scriptFonts];
       const allScriptCliFontArgs = allScriptFonts.flatMap((f) => ['--font', `${f.family}=${f.path}`]);
 
+      await test('measureAttr: every preset prints the same bytes with all, some or one of its elements measured', () => {
+        for (const p of PRESETS) {
+          for (const step of [1, 3, Infinity]) {
+            let i = 0;
+            const html = p.html.replace(/<([a-z][a-z0-9]*)(?=[\s>/])/gi, (tag) => (i++ % step === 0 ? `${tag} data-m=""` : tag));
+            const { pdf, measurements } = wasmEngine.renderDetailed(html, { measureAttr: 'data-m' });
+            assert.ok(measurements.length > 0 && Buffer.compare(pdf, wasmEngine.renderDetailed(html).pdf) === 0, `${p.id}, 1 in ${step}`);
+          }
+        }
+      });
+
       await test('Studio: PDF settings match the SDK and stay scoped to one render', async () => {
         const { BrowserBloodPdfEngine } = await import('../web/wasm-client.js');
         const bytes = readFileSync(distWasmPath);
@@ -2143,9 +2154,9 @@ async function main() {
       scanDir(join(repoRoot, 'wasm'));
     });
 
-    await test('Hygiene: workspace.blood pins toolchain "0.0.29"', async () => {
+    await test('Hygiene: workspace.blood pins toolchain "0.0.30"', async () => {
       const ws = readFileSync(join(repoRoot, 'workspace.blood'), 'utf8');
-      assert.ok(/toolchain\s*:\s*"0\.0\.29"/.test(ws), 'workspace.blood must pin toolchain: "0.0.29"');
+      assert.ok(/toolchain\s*:\s*"0\.0\.30"/.test(ws), 'workspace.blood must pin toolchain: "0.0.30"');
     });
 
     await test('Security: dist/bloodpdf.wasm (and sdk/js/bloodpdf.wasm) have 0 Wasm host imports & < 2,000,000 B raw size', async () => {
