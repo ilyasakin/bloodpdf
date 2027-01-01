@@ -3329,6 +3329,435 @@ priv fn strip_slice_style_and_edges(
     (new_style_id, new_edges_id)
 }
 
+// ----------------------------------------------------------------------------
+// Tables in multi-column containers: break between body rows (CSS Fragmentation 3)
+// ----------------------------------------------------------------------------
+
+// Whether a table box laid out in a multi-column container can break between its rows:
+// its body rows sit in row groups and it does not avoid breaks inside.
+priv fn mc_table_can_split(t: LayoutBox, style_pool: StylePool) -> bool {
+    if t.kind != BoxKind.Table {
+        return false
+    }
+    let st = style_pool.styles[t.style_id.to_u64()]
+    if !st.filters.is_empty() || st.opacity < 0.999 {
+        return false
+    }
+    mc_table_can_split_styles(t, style_pool.styles.view_of())
+}
+
+// The header and footer groups (child indexes) a table repeats in each column fragment: like Blink,
+// a <thead> / <tfoot> repeats when it is at most a quarter of the fragmentainer height
+// (measured in Chrome: a 30px header repeats in a 120px column, not in a 119px one).
+priv fn mc_table_repeats(t: LayoutBox, col_h: f64) -> (Option<u64>, Option<u64>) {
+    let head_i: Option<u64> = .None
+    let foot_i: Option<u64> = .None
+    for ci in 0..t.children.len() {
+        let g = t.children[ci]
+        if g.kind == BoxKind.TableHeaderGroup && head_i.is_none() && g.rect.h <= col_h * 0.25 + 0.001 {
+            head_i = .Some(ci)
+        }
+        if g.kind == BoxKind.TableFooterGroup && foot_i.is_none() && g.rect.h <= col_h * 0.25 + 0.001 {
+            foot_i = .Some(ci)
+        }
+    }
+    (head_i, foot_i)
+}
+
+// The bottoms (in the table's coordinates) of the body rows after which the table may break:
+// not inside a row span and not where a row avoids a break on either side.
+priv fn mc_table_break_rows(t: LayoutBox, style_pool: StylePool) -> Vec<(u64, u64, f64)> {
+    mc_table_break_rows_styles(t, style_pool.styles.view_of())
+}
+
+// The tallest piece of a table that cannot break: its top edge with the header and first row,
+// or any row (with the header it repeats above it).
+priv fn mc_table_min_unit_h(t: LayoutBox, style_pool: StylePool) -> f64 {
+    let brks = mc_table_break_rows(t, style_pool)
+    let prev = t.rect.y
+    let m = 0.0
+    for bi in 0..brks.len() {
+        let (_, _, bot) = brks[bi]
+        m = std.f64.max(m, bot - prev)
+        prev = bot
+    }
+    std.f64.max(m, (t.rect.y + t.rect.h) - prev)
+}
+
+// Column balancing for a table that does not fit the rest of the column (`base` already
+// used): fill columns breaking between rows, each continued part starting with the header it
+// repeats. Counts the extra columns in `cols`, keeps the least overflow in `min_over`, and
+// returns the height used in the last column.
+priv fn mc_table_fill_cols(
+    b: LayoutBox,
+    styles: [ComputedStyle],
+    base_in: f64,
+    target_h: f64,
+    mut cols: u64,
+    mut min_over: f64,
+) -> f64 {
+    let (head_rep, _) = mc_table_repeats(b, target_h)
+    let tst = styles[b.style_id.to_u64()]
+    let spacing = if tst.border_collapse == BorderCollapse.Collapse { 0.0 } else { tst.border_spacing_v }
+    // A continued part starts with the repeated header and the spacing after it, and has no
+    // spacing above its first row (each step below counts the spacing above its row).
+    let rep_h = if head_rep is .Some(hi) { b.children[hi].rect.h } else { 0.0 - spacing }
+    let brks = mc_table_break_rows_styles(b, styles)
+    let piece_top = b.rect.y
+    let base = base_in
+    let k_n = brks.len()
+    for bk in 0..k_n {
+        let (_, _, bot) = brks[bk]
+        let next_bot = if bk + 1u64 < k_n { let (_, _, nb) = brks[bk + 1u64]; nb } else { b.rect.y + b.rect.h }
+        if base + (next_bot - piece_top) > target_h + FIT_SLACK {
+            let over = base + (next_bot - piece_top) - target_h
+            if min_over < 0.0 || over < min_over { min_over = over }
+            cols += 1u64
+            base = rep_h
+            piece_top = bot
+        }
+    }
+    base + ((b.rect.y + b.rect.h) - piece_top)
+}
+
+// mc_table_can_split without the paint checks, over a plain style slice (for the balancer).
+priv fn mc_table_can_split_styles(t: LayoutBox, styles: [ComputedStyle]) -> bool {
+    if t.kind != BoxKind.Table {
+        return false
+    }
+    let st = styles[t.style_id.to_u64()]
+    if st.break_inside == BreakValue.Avoid || st.has_any_transform() || st.overflow != Overflow.Visible {
+        return false
+    }
+    let rows: u64 = 0u64
+    for ci in 0..t.children.len() {
+        if t.children[ci].kind == BoxKind.TableRow { return false }
+        if t.children[ci].kind == BoxKind.TableBodyGroup { rows += t.children[ci].children.len() }
+    }
+    rows >= 2u64
+}
+
+priv fn mc_table_break_rows_styles(t: LayoutBox, styles: [ComputedStyle]) -> Vec<(u64, u64, f64)> {
+    let out: Vec<(u64, u64, f64)> = []
+    let span_bottom = -1.0e18
+    let prev: Option<(u64, u64, f64, BreakValue)> = .None
+    for ci in 0..t.children.len() {
+        let g = t.children[ci]
+        if g.kind != BoxKind.TableBodyGroup {
+            continue
+        }
+        for ri in 0..g.children.len() {
+            let r = g.children[ri]
+            let rst = styles[r.style_id.to_u64()]
+            if prev is .Some((pci, pri, pbot, pba)) {
+                if span_bottom <= pbot + 0.01
+                    && pba != BreakValue.Avoid
+                    && rst.break_before != BreakValue.Avoid
+                    && rst.break_inside != BreakValue.Avoid
+                {
+                    out.push((pci, pri, pbot))
+                }
+            }
+            let rbot = r.rect.y + r.rect.h
+            for k in 0..r.children.len() {
+                span_bottom = std.f64.max(span_bottom, r.children[k].rect.y + r.children[k].rect.h)
+            }
+            prev = .Some((ci, ri, rbot, rst.break_after))
+        }
+    }
+    out
+}
+
+// Split a table box between two body rows so that the first part is at most `avail_h` tall.
+// The first part keeps the table's top edge and, when it repeats, a copy of the <tfoot> at its
+// end; the second part starts with a copy of the <thead> when it repeats and keeps the bottom
+// edge. The border-spacing at the break is cut. With collapsed borders the rows at the break
+// draw half of the shared border, as at a page break. (.None, whole) when no row fits.
+priv fn mc_split_table(
+    move t: LayoutBox,
+    avail_h: f64,
+    must_progress: bool,
+    col_h: f64,
+    mut style_pool: StylePool,
+    mut edge_pool: EdgePool,
+    mut run_pool: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+) -> (Option<LayoutBox>, Option<LayoutBox>) {
+    if t.rect.h <= avail_h + FIT_SLACK {
+        return (.Some(move t), .None)
+    }
+    let tst = style_pool.styles[t.style_id.to_u64()]
+    let collapse = tst.border_collapse == BorderCollapse.Collapse
+    let spacing = if collapse { 0.0 } else { tst.border_spacing_v }
+    let te = edge_pool.edges[t.edges_id.to_u64()]
+    let cr = box_content_rect(t, edge_pool, extras.view_of())
+    let (head_rep, foot_rep) = mc_table_repeats(t, col_h)
+    let foot_h = if foot_rep is .Some(fi) { spacing + t.children[fi].rect.h } else { 0.0 }
+    let breaks = mc_table_break_rows(t, style_pool)
+    if breaks.is_empty() {
+        return (.None, .Some(move t))
+    }
+    let pick: Option<u64> = .None
+    for bi in 0..breaks.len() {
+        let (_, _, bot) = breaks[bi]
+        if (bot - t.rect.y) + foot_h <= avail_h + FIT_SLACK {
+            pick = .Some(bi)
+        }
+    }
+    if pick.is_none() {
+        if !must_progress {
+            return (.None, .Some(move t))
+        }
+        pick = .Some(0u64)
+    }
+    let .Some(bi) = pick else { return (.None, .Some(move t)) }
+    let (bci, bri, bbot) = breaks[bi]
+    let tail_rows_start_y = {
+        let g = t.children[bci]
+        if bri + 1u64 < g.children.len() {
+            g.children[bri + 1u64].rect.y
+        } else {
+            let ny = t.rect.y + t.rect.h
+            for cj in (bci + 1u64)..t.children.len() {
+                let gj = t.children[cj]
+                if gj.kind == BoxKind.TableBodyGroup && !gj.children.is_empty() {
+                    ny = gj.children[0].rect.y
+                    break
+                }
+            }
+            ny
+        }
+    }
+    // Where the tail's first row goes: after the repeated header, or at the top. Like Blink,
+    // a continued part has no border-spacing above its first row (or repeated header).
+    let tail_top = t.rect.y
+    let rep_head_y = tail_top
+    let rep_head_h = if head_rep is .Some(hi) { t.children[hi].rect.h + spacing } else { 0.0 }
+    let tail_first_y = tail_top + rep_head_h
+    let dy = tail_first_y - tail_rows_start_y
+
+    let kids = std.mem.take(mut t.children)
+    let head_kids: Vec<LayoutBox> = []
+    let tail_kids: Vec<LayoutBox> = []
+    if head_rep is .Some(hi) {
+        let hc = clone_box_tree_pools(kids[hi], mut run_pool, mut extras)
+        hc.flags |= BOX_FLAG_MC_REPEAT
+        shift_box_tree_pools(mut hc, 0.0, rep_head_y - hc.rect.y, mut run_pool, mut extras)
+        tail_kids.push(move hc)
+    }
+    let foot_copy: Option<LayoutBox> = if foot_rep is .Some(fi) {
+        let fc = clone_box_tree_pools(kids[fi], mut run_pool, mut extras)
+        fc.flags |= BOX_FLAG_MC_REPEAT
+        shift_box_tree_pools(mut fc, 0.0, (bbot + spacing) - fc.rect.y, mut run_pool, mut extras)
+        .Some(move fc)
+    } else {
+        .None
+    }
+    let ci: u64 = 0u64
+    for g in move kids {
+        let k = ci
+        ci += 1u64
+        let in_head = k < bci
+        if g.kind == BoxKind.TableBodyGroup && k == bci {
+            let rows = std.mem.take(mut g.children)
+            let hr: Vec<LayoutBox> = []
+            let tr: Vec<LayoutBox> = []
+            let ri: u64 = 0u64
+            for r in move rows {
+                if ri <= bri { hr.push(move r) } else { tr.push(move r) }
+                ri += 1u64
+            }
+            let h_rect = Rect { x: g.rect.x, y: g.rect.y, w: g.rect.w, h: std.f64.max(0.0, bbot - g.rect.y) }
+            let hg = clone_shell_box(g, h_rect, h_rect, true, true, move hr, mut style_pool, mut edge_pool, mut extras)
+            head_kids.push(move hg)
+            if !tr.is_empty() {
+                let t_y0 = tr[0].rect.y
+                let t_rect = Rect { x: g.rect.x, y: t_y0 + dy, w: g.rect.w, h: std.f64.max(0.0, (g.rect.y + g.rect.h) - t_y0) }
+                for r in mut tr {
+                    shift_box_tree_pools(mut r, 0.0, dy, mut run_pool, mut extras)
+                }
+                let tg = clone_shell_box(g, t_rect, t_rect, true, true, move tr, mut style_pool, mut edge_pool, mut extras)
+                tail_kids.push(move tg)
+            }
+            continue
+        }
+        let is_header = g.kind == BoxKind.TableHeaderGroup
+        let goes_head = if g.kind == BoxKind.TableBodyGroup {
+            in_head
+        } else if g.kind == BoxKind.TableFooterGroup {
+            false
+        } else {
+            // Header groups and top captions come before the break; anything else after it.
+            g.rect.y + g.rect.h <= bbot + 0.01
+        }
+        if is_header || goes_head {
+            head_kids.push(move g)
+        } else {
+            shift_box_tree_pools(mut g, 0.0, dy, mut run_pool, mut extras)
+            tail_kids.push(move g)
+        }
+    }
+    let head_end = if foot_copy is .Some(fc) { fc.rect.y + fc.rect.h } else { bbot }
+    if foot_copy is .Some(fc) {
+        head_kids.push(move fc)
+    }
+    // Collapsed borders: the rows at the break draw half of the shared border.
+    if collapse {
+        if foot_rep.is_none() {
+            mc_table_mark_frag_edge(mut head_kids, mut extras, false)
+        }
+        if head_rep.is_none() {
+            mc_table_mark_frag_edge(mut tail_kids, mut extras, true)
+        }
+    }
+    let head_h = head_end - t.rect.y
+    let head_rect = Rect { x: t.rect.x, y: t.rect.y, w: t.rect.w, h: head_h }
+    let head_cr = Rect { x: cr.x, y: cr.y, w: cr.w, h: std.f64.max(0.0, head_end - cr.y) }
+    let head_box = clone_shell_box(t, head_rect, head_cr, true, false, move head_kids, mut style_pool, mut edge_pool, mut extras)
+    head_box.edges_id = mc_pag_set_slice_margin(mut edge_pool, head_box.edges_id, te.margin, true, false)
+    head_box.flags |= BOX_FLAG_MC_CONT
+
+    let orig_tail_gap = (t.rect.y + t.rect.h) - (cr.y + cr.h)
+    let tail_content_end = (cr.y + cr.h) + dy
+    let tail_h = std.f64.max(0.0, tail_content_end + orig_tail_gap - tail_top)
+    let tail_rect = Rect { x: t.rect.x, y: tail_top, w: t.rect.w, h: tail_h }
+    let tail_cr = Rect { x: cr.x, y: tail_top, w: cr.w, h: std.f64.max(0.0, tail_content_end - tail_top) }
+    let tail_box = clone_shell_box(t, tail_rect, tail_cr, false, true, move tail_kids, mut style_pool, mut edge_pool, mut extras)
+    tail_box.edges_id = mc_pag_set_slice_margin(mut edge_pool, tail_box.edges_id, te.margin, false, true)
+    tail_box.flags |= t.flags & BOX_FLAG_MC_CONT
+    (.Some(move head_box), .Some(move tail_box))
+}
+
+// Join the table fragments of an earlier multi-column split back into one table (their
+// repeated <thead> / <tfoot> copies dropped), so that the paginator can break it again at
+// the column heights of each page.
+priv fn mc_merge_table_pieces(
+    move items: Vec<LayoutBox>,
+    mut style_pool: StylePool,
+    mut edge_pool: EdgePool,
+    mut run_pool: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+) -> Vec<LayoutBox> {
+    let has_cont = for i in 0..items.len() {
+        if items[i].kind == BoxKind.Table && (items[i].flags & BOX_FLAG_MC_CONT) != 0u16 { break true }
+    } else {
+        false
+    }
+    if !has_cont {
+        return move items
+    }
+    let out: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(items.len())
+    for b in move items {
+        let joins = if out.is_empty() {
+            false
+        } else {
+            let last = out[out.len() - 1u64]
+            last.kind == BoxKind.Table && (last.flags & BOX_FLAG_MC_CONT) != 0u16 && b.kind == BoxKind.Table
+        }
+        if !joins {
+            out.push(move b)
+            continue
+        }
+        let head = out.pop() ?? empty_box_sid(BoxKind.Block, 0u32)
+        out.push(mc_join_table_pair(move head, move b, mut style_pool, mut edge_pool, mut run_pool, mut extras))
+    }
+    out
+}
+
+priv fn mc_join_table_pair(
+    move head: LayoutBox,
+    move tail: LayoutBox,
+    mut style_pool: StylePool,
+    mut edge_pool: EdgePool,
+    mut run_pool: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+) -> LayoutBox {
+    let tst = style_pool.styles[head.style_id.to_u64()]
+    let spacing = if tst.border_collapse == BorderCollapse.Collapse { 0.0 } else { tst.border_spacing_v }
+    let hcr = box_content_rect(head, edge_pool, extras.view_of())
+    let kids: Vec<LayoutBox> = []
+    let head_bot = head.rect.y
+    let head_src = std.mem.take(mut head.children)
+    for g in move head_src {
+        if (g.flags & BOX_FLAG_MC_REPEAT) != 0u16 && g.kind == BoxKind.TableFooterGroup {
+            continue
+        }
+        if g.kind == BoxKind.TableBodyGroup && !g.children.is_empty() {
+            let lr = g.children[g.children.len() - 1u64]
+            head_bot = std.f64.max(head_bot, lr.rect.y + lr.rect.h)
+        }
+        kids.push(move g)
+    }
+    mc_table_mark_frag_edge_to(mut kids, mut extras, false, false)
+    let tail_kids: Vec<LayoutBox> = []
+    let first_row_y: Option<f64> = .None
+    let tail_src = std.mem.take(mut tail.children)
+    for g in move tail_src {
+        if (g.flags & BOX_FLAG_MC_REPEAT) != 0u16 && g.kind == BoxKind.TableHeaderGroup {
+            continue
+        }
+        if first_row_y.is_none() && g.kind == BoxKind.TableBodyGroup && !g.children.is_empty() {
+            first_row_y = .Some(g.children[0].rect.y)
+        }
+        tail_kids.push(move g)
+    }
+    mc_table_mark_frag_edge_to(mut tail_kids, mut extras, true, false)
+    let dy = (head_bot + spacing) - (first_row_y ?? (tail.rect.y + spacing))
+    let dx = head.rect.x - tail.rect.x
+    for g in move tail_kids {
+        shift_box_tree_pools(mut g, dx, dy, mut run_pool, mut extras)
+        kids.push(move g)
+    }
+    let he = edge_pool.edges[head.edges_id.to_u64()]
+    let tee = edge_pool.edges[tail.edges_id.to_u64()]
+    let hs = style_pool.get(head.style_id)
+    let ts = style_pool.styles[tail.style_id.to_u64()]
+    hs.border_bottom = ts.border_bottom
+    hs.border_radius.bl = ts.border_radius.bl
+    hs.border_radius.br = ts.border_radius.br
+    let merged_sid = style_pool.intern(move hs)
+    let merged_e = BoxEdges {
+        margin: EdgeValues { top: he.margin.top, right: he.margin.right, bottom: tee.margin.bottom, left: he.margin.left }
+        padding: EdgeValues { top: he.padding.top, right: he.padding.right, bottom: tee.padding.bottom, left: he.padding.left }
+        border: EdgeValues { top: he.border.top, right: he.border.right, bottom: tee.border.bottom, left: he.border.left }
+    }
+    let merged_eid = edge_pool.intern(merged_e)
+    let bottom = tail.rect.y + tail.rect.h + dy
+    let rect = Rect { x: head.rect.x, y: head.rect.y, w: head.rect.w, h: bottom - head.rect.y }
+    let cr = Rect { x: hcr.x, y: hcr.y, w: hcr.w, h: std.f64.max(0.0, bottom - merged_e.padding.bottom - merged_e.border.bottom - hcr.y) }
+    let out = clone_shell_box(head, rect, cr, true, true, move kids, mut style_pool, mut edge_pool, mut extras)
+    out.style_id = merged_sid
+    out.edges_id = merged_eid
+    out.flags |= tail.flags & BOX_FLAG_MC_CONT
+    out
+}
+
+// Mark the last row of the last body group (or the first row of the first one) as a
+// fragmentation edge for collapsed borders.
+priv fn mc_table_mark_frag_edge(mut groups: Vec<LayoutBox>, mut extras: Vec<LayoutExtra>, first: bool) -> () {
+    mc_table_mark_frag_edge_to(mut groups, mut extras, first, true)
+}
+
+priv fn mc_table_mark_frag_edge_to(mut groups: Vec<LayoutBox>, mut extras: Vec<LayoutExtra>, first: bool, on: bool) -> () {
+    let n = groups.len()
+    for k in 0..n {
+        let gi = if first { k } else { n - 1u64 - k }
+        if groups[gi].kind != BoxKind.TableBodyGroup || groups[gi].children.is_empty() {
+            continue
+        }
+        let ri = if first { 0u64 } else { groups[gi].children.len() - 1u64 }
+        let eid = groups[gi].children[ri].extra_id
+        if eid != BOX_EXTRA_NONE && eid.to_u64() < extras.len() {
+            let eu = eid.to_u64()
+            if std.mem.take(mut extras[eu].collapsed_row_edges) is .Some(cre) {
+                if first { cre.frag_top_half = on } else { cre.frag_bot_half = on }
+                extras[eu].collapsed_row_edges = .Some(move cre)
+            }
+        }
+        return
+    }
+}
+
 priv fn clone_shell_box(
     b: LayoutBox,
     rect: Rect,
@@ -5728,12 +6157,7 @@ priv fn mc_pag_can_split_box(b: LayoutBox, style_pool: StylePool, edge_pool: Edg
         return false
     }
     if b.kind == BoxKind.Table {
-        let rows: u64 = 0u64
-        for ch in b.children {
-            if ch.kind == BoxKind.TableBodyGroup { rows += ch.children.len() }
-            else if ch.kind == BoxKind.TableRow { rows += 1u64 }
-        }
-        return rows >= 2u64
+        return mc_table_can_split(b, style_pool)
     }
     if is_atomic_kind(b.kind) || b.kind != BoxKind.Block {
         return false
@@ -5782,63 +6206,6 @@ priv fn mc_pag_make_slice(
     let b = clone_shell_box(item, rect, cr, keep_top, keep_bot, move kids, mut p.style_pool, mut p.edge_pool, mut p.extras)
     b.edges_id = mc_pag_set_slice_margin(mut p.edge_pool, b.edges_id, orig_margin, keep_top, keep_bot)
     b
-}
-
-priv fn mc_pag_reassemble_table(
-    mut item: LayoutBox,
-    move theads: Vec<LayoutBox>,
-    move body_rows: Vec<LayoutBox>,
-    move tfoots: Vec<LayoutBox>,
-    body_sid: u32,
-    body_eid: u32,
-    top_inset: f64,
-    thead_h: f64,
-) -> () {
-    box_append(mut item.children, move theads)
-    let bg = make_layout_box(
-        BoxKind.TableBodyGroup,
-        Rect { x: item.rect.x, y: item.rect.y + top_inset + thead_h, w: item.rect.w, h: f64_max(0.0, item.rect.h - top_inset - thead_h) },
-        body_sid, body_eid, 0u32, 0u16, move body_rows,
-    )
-    box_push(mut item.children, move bg)
-    box_append(mut item.children, move tfoots)
-}
-
-priv fn mc_pag_build_table_frag(
-    mut p: Paginator,
-    item: LayoutBox,
-    orig_margin: EdgeValues,
-    move theads: Vec<LayoutBox>,
-    move rows: Vec<LayoutBox>,
-    move tfoots: Vec<LayoutBox>,
-    body_sid: u32,
-    body_eid: u32,
-    top_off: f64,
-    bot_off: f64,
-    keep_top: bool,
-    keep_bot: bool,
-) -> LayoutBox {
-    let kids: Vec<LayoutBox> = []
-    let cy = item.rect.y + top_off
-    for th in move theads {
-        shift_box_tree_pools(mut th, 0.0, cy - th.rect.y, mut p.run_pool, mut p.extras)
-        cy += th.rect.h
-        box_push(mut kids, move th)
-    }
-    let body_y0 = cy
-    for r in mut rows {
-        shift_box_tree_pools(mut r, 0.0, cy - r.rect.y, mut p.run_pool, mut p.extras)
-        cy += r.rect.h
-    }
-    let body = make_layout_box(BoxKind.TableBodyGroup, Rect { x: item.rect.x, y: body_y0, w: item.rect.w, h: cy - body_y0 }, body_sid, body_eid, 0u32, 0u16, move rows)
-    box_push(mut kids, move body)
-    for tf in move tfoots {
-        shift_box_tree_pools(mut tf, 0.0, cy - tf.rect.y, mut p.run_pool, mut p.extras)
-        cy += tf.rect.h
-        box_push(mut kids, move tf)
-    }
-    let r = Rect { x: item.rect.x, y: item.rect.y, w: item.rect.w, h: (cy - item.rect.y) + bot_off }
-    mc_pag_make_slice(mut p, item, r, r, keep_top, keep_bot, move kids, orig_margin)
 }
 
 // Compute how many children fit in `content_limit` respecting orphans/widows.
@@ -5898,6 +6265,7 @@ priv fn mc_pag_split_box_vertical(
     move item: LayoutBox,
     avail_h: f64,
     must_progress: bool,
+    col_h: f64,
 ) -> (Option<LayoutBox>, Option<LayoutBox>) {
     if avail_h <= 0.5 && !must_progress {
         return (.None, .Some(move item))
@@ -5905,114 +6273,17 @@ priv fn mc_pag_split_box_vertical(
     if item.rect.h <= avail_h + FIT_SLACK {
         return (.Some(move item), .None)
     }
+    if item.kind == BoxKind.Table {
+        return mc_split_table(
+            move item, avail_h, must_progress, col_h,
+            mut p.style_pool, mut p.edge_pool, mut p.run_pool, mut p.extras,
+        )
+    }
     let st = p.style_pool.styles[item.style_id.to_u64()]
     let be = p.edge_pool.edges[item.edges_id.to_u64()]
     let top_inset = be.border.top + be.padding.top
     let bot_inset = be.border.bottom + be.padding.bottom
     let cr = box_content_rect(item, p.edge_pool, p.extras.view_of())
-
-    // Case T (F-MC-2): Split Table rows across multicol columns/pages (repeating <thead>).
-    if item.kind == BoxKind.Table {
-        let all_kids = std.mem.take(mut item.children)
-        let top_caps: Vec<LayoutBox> = []
-        let bot_caps: Vec<LayoutBox> = []
-        let theads: Vec<LayoutBox> = []
-        let tfoots: Vec<LayoutBox> = []
-        let body_rows: Vec<LayoutBox> = []
-        let body_sid = item.style_id
-        let body_eid = item.edges_id
-        let body_extra_id = BOX_EXTRA_NONE
-        let thead_h = 0.0
-        for ch in move all_kids {
-            if ch.kind == BoxKind.TableHeaderGroup {
-                thead_h += ch.rect.h
-                box_push(mut theads, move ch)
-            } else if ch.kind == BoxKind.TableFooterGroup {
-                box_push(mut tfoots, move ch)
-            } else if ch.kind == BoxKind.TableBodyGroup {
-                body_sid = ch.style_id
-                body_eid = ch.edges_id
-                if body_extra_id == BOX_EXTRA_NONE { body_extra_id = ch.extra_id }
-                box_append(mut body_rows, std.mem.take(mut ch.children))
-            } else if ch.kind == BoxKind.TableRow {
-                box_push(mut body_rows, move ch)
-            } else {
-                if p.style_pool.styles[ch.style_id.to_u64()].caption_side == CaptionSide.Bottom {
-                    box_push(mut bot_caps, move ch)
-                } else {
-                    box_push(mut top_caps, move ch)
-                }
-            }
-        }
-        let nr = body_rows.len()
-        if nr < 2u64 {
-            box_append(mut item.children, move top_caps)
-            box_append(mut item.children, move theads)
-            box_append(mut item.children, move body_rows)
-            box_append(mut item.children, move tfoots)
-            box_append(mut item.children, move bot_caps)
-            return (.Some(move item), .None)
-        }
-        let used = top_inset + thead_h
-        let fit: u64 = 0u64
-        while fit < nr {
-            if used + body_rows[fit].rect.h <= avail_h + FIT_SLACK {
-                used += body_rows[fit].rect.h
-                fit += 1u64
-            } else {
-                break
-            }
-        }
-        if fit == 0u64 {
-            if !must_progress {
-                box_append(mut item.children, move top_caps)
-                mc_pag_reassemble_table(mut item, move theads, move body_rows, move tfoots, body_sid, body_eid, top_inset, thead_h)
-                box_append(mut item.children, move bot_caps)
-                return (.None, .Some(move item))
-            }
-            fit = 1u64
-        }
-        if fit >= nr {
-            box_append(mut item.children, move top_caps)
-            mc_pag_reassemble_table(mut item, move theads, move body_rows, move tfoots, body_sid, body_eid, top_inset, thead_h)
-            box_append(mut item.children, move bot_caps)
-            return (.Some(move item), .None)
-        }
-        let head_rows: Vec<LayoutBox> = []
-        let tail_rows: Vec<LayoutBox> = []
-        let ri: u64 = 0u64
-        for r in move body_rows {
-            if ri < fit { box_push(mut head_rows, move r) } else { box_push(mut tail_rows, move r) }
-            ri += 1u64
-        }
-        let tail_theads: Vec<LayoutBox> = []
-        for th in theads {
-            box_push(mut tail_theads, clone_box_tree_pools(th, mut p.run_pool, mut p.extras))
-        }
-        let head_box = mc_pag_build_table_frag(mut p, item, be.margin, move theads, move head_rows, [], body_sid, body_eid, top_inset, 0.0, true, false)
-        if body_extra_id != BOX_EXTRA_NONE {
-            for hc in mut head_box.children {
-                if hc.kind == BoxKind.TableBodyGroup { hc.extra_id = body_extra_id }
-            }
-        }
-        if !top_caps.is_empty() {
-            let hkids = std.mem.take(mut head_box.children)
-            box_append(mut head_box.children, move top_caps)
-            box_append(mut head_box.children, move hkids)
-        }
-        let tail_box = mc_pag_build_table_frag(mut p, item, be.margin, move tail_theads, move tail_rows, move tfoots, body_sid, body_eid, 0.0, bot_inset, false, true)
-        if body_extra_id != BOX_EXTRA_NONE && body_extra_id.to_u64() < p.extras.len() {
-            let te_id = p.extras.len().to_u32()
-            p.extras.push(p.extras[body_extra_id.to_u64()].clone())
-            for tc in mut tail_box.children {
-                if tc.kind == BoxKind.TableBodyGroup { tc.extra_id = te_id }
-            }
-        }
-        if !bot_caps.is_empty() {
-            box_append(mut tail_box.children, move bot_caps)
-        }
-        return (.Some(move head_box), .Some(move tail_box))
-    }
 
     // Case A: Leaf / empty explicit-height block (e.g. .b { height: 65px })
     if item.children.is_empty() {
@@ -6157,6 +6428,13 @@ priv fn mc_pag_greedy_fill(
             0.0
         }
         let splittable = mc_pag_can_split_box(b, style_pool, edges) && avoid_extra <= 0.0
+        if splittable && b.kind == BoxKind.Table && col_h + gap_y + ih > target_h + FIT_SLACK {
+            col_h = mc_table_fill_cols(b, style_pool.styles.view_of(), col_h + gap_y, target_h, mut cols, mut min_over)
+            has_item = true
+            prev_mb = im.bottom
+            prev_ba = st_ba
+            continue
+        }
         if has_item && col_h + gap_y + ih + avoid_extra > target_h + FIT_SLACK {
             if splittable {
                 let rem_here = target_h - col_h - gap_y
@@ -6252,7 +6530,9 @@ priv fn Paginator.place_multicol_container(
     let bot_inset = box_e.border.bottom + box_e.padding.bottom
     let box_cr = box_content_rect(box, p.edge_pool, p.extras.view_of())
 
-    let children = std.mem.take(mut box.children)
+    let children = mc_merge_table_pieces(
+        std.mem.take(mut box.children), mut p.style_pool, mut p.edge_pool, mut p.run_pool, mut p.extras,
+    )
     let n = children.len()
     let item_slots = wrap_box_slots(move children)
     let idx: u64 = 0u64
@@ -6366,6 +6646,8 @@ priv fn Paginator.place_multicol_container(
                     let im = box_margin(pb, p.edge_pool)
                     if !mc_pag_can_split_box(pb, p.style_pool, p.edge_pool) {
                         max_ih = f64_max(max_ih, pb.rect.h)
+                    } else if pb.kind == BoxKind.Table {
+                        max_ih = f64_max(max_ih, mc_table_min_unit_h(pb, p.style_pool))
                     }
                     total_h = total_h + f64_max(0.0, im.top) + pb.rect.h
                     prev_m = im.bottom
@@ -6376,6 +6658,8 @@ priv fn Paginator.place_multicol_container(
                     let im = box_margin(cb, p.edge_pool)
                     if !mc_pag_can_split_box(cb, p.style_pool, p.edge_pool) {
                         max_ih = f64_max(max_ih, cb.rect.h)
+                    } else if cb.kind == BoxKind.Table {
+                        max_ih = f64_max(max_ih, mc_table_min_unit_h(cb, p.style_pool))
                     }
                     total_h = total_h + (if first_in_bal { f64_max(0.0, im.top) } else { mc_pag_collapse_margins(prev_m, im.top) }) + cb.rect.h
                     prev_m = im.bottom
@@ -6487,7 +6771,7 @@ priv fn Paginator.place_multicol_container(
                         move cb
                     }
                     let must_prog = !col_has_item && !placed_anything && p.page_is_empty && col_idx == 0u64
-                    let (head_opt, tail_opt) = mc_pag_split_box_vertical(mut p, move item, col_rem, must_prog)
+                    let (head_opt, tail_opt) = mc_pag_split_box_vertical(mut p, move item, col_rem, must_prog, target_h)
                     if head_opt is .Some(head) {
                         mc_pag_place_in_col(
                             mut p, move head, gap_y, im.left, is_rtl, mc_cols, col_idx, col_base_x, mc_col_w, mc_gap,
@@ -6649,7 +6933,7 @@ priv fn extract_block_container_info(
         let st = p.style_pool.styles[box.style_id.to_u64()]
         let top_inset = box_e.border.top + box_e.padding.top
         let bot_inset = box_e.border.bottom + box_e.padding.bottom
-        let wrap_children = box_needs_fragment_wrapper(box, p.style_pool, p.extras.view_of()) || (p.wraps_items && (box.flags & BOX_FLAG_ITEM) != 0u8)
+        let wrap_children = box_needs_fragment_wrapper(box, p.style_pool, p.extras.view_of()) || (p.wraps_items && (box.flags & BOX_FLAG_ITEM) != 0u16)
         let draw_chrome = has_visible_chrome(box, p.style_pool, p.edge_pool, p.extras.view_of()) || wrap_children
         let has_own_svg = box.extra_id != BOX_EXTRA_NONE
             && box.extra_id.to_u64() < p.extras.len()
@@ -11315,7 +11599,7 @@ priv fn is_inline_foreground_box(b: LayoutBox, st: ComputedStyle) -> bool {
 
 // Boxes that paint as one unit along with the text: inline-level boxes, and flex and grid items.
 priv fn paints_with_text(b: LayoutBox, st: ComputedStyle) -> bool {
-    (b.flags & BOX_FLAG_ITEM) != 0u8 || is_inline_foreground_box(b, st)
+    (b.flags & BOX_FLAG_ITEM) != 0u16 || is_inline_foreground_box(b, st)
 }
 
 // An empty overflow clip hides the whole subtree.
@@ -11326,7 +11610,7 @@ priv fn is_clipped_away(b: LayoutBox, st: ComputedStyle) -> bool {
 
 // The area a box's own background, borders and shadows can paint, if any.
 priv fn decoration_area(b: LayoutBox, st: ComputedStyle, extras: [LayoutExtra]) -> Option<Rect> {
-    if st.visibility != Visibility.Visible || (b.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8 || b.rect.w <= 0.0 || b.rect.h <= 0.0 {
+    if st.visibility != Visibility.Visible || (b.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u16 || b.rect.w <= 0.0 || b.rect.h <= 0.0 {
         return .None
     }
     let border = f64_max(
@@ -11970,7 +12254,7 @@ priv fn paint_table_part_layer_into_cells(
             continue
         }
         if ch.kind != BoxKind.TableCell { continue }
-        if (ch.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8 { continue }
+        if (ch.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u16 { continue }
         let cs = style_pool.styles[ch.style_id.to_u64()]
         if cs.visibility != Visibility.Visible { continue }
         if filter_cols {
@@ -13101,7 +13385,7 @@ priv fn can_decorate_cell(c: LayoutBox, style_pool: StylePool, extras: [LayoutEx
     let st = style_pool.styles[c.style_id.to_u64()]
     let paint_r = snap_rect_px(c.rect)
     c.kind == BoxKind.TableCell && st.visibility == Visibility.Visible
-        && (c.flags & (BOX_FLAG_EMPTY_CELL_HIDDEN | BOX_FLAG_RUNS_ONLY)) == 0u8
+        && (c.flags & (BOX_FLAG_EMPTY_CELL_HIDDEN | BOX_FLAG_RUNS_ONLY)) == 0u16
         && paint_r.w > 0.0 && paint_r.h > 0.0
         && st.box_shadows.is_empty() && st.background_clip != BackgroundClip.Text
         && !is_positioned_box(st) && !is_paint_barrier_style(st, box_z_index(c, extras))
@@ -13309,7 +13593,7 @@ priv fn run_paint_stack(
                     cmd_begin_opacity(mut cmds, alpha)
                 }
 
-                let is_empty_cell_hidden = (b.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8
+                let is_empty_cell_hidden = (b.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u16
                 let visible = style_pool.styles[sid].visibility == Visibility.Visible && !is_empty_cell_hidden
                 let is_collapsed_cell = b.kind == BoxKind.TableCell
                     && style_pool.styles[sid].border_collapse == BorderCollapse.Collapse
@@ -13447,8 +13731,8 @@ priv fn run_paint_stack(
                     }
                 }
 
-                let runs_only = (b.flags & BOX_FLAG_RUNS_ONLY) != 0u8
-                let is_split = (b.flags & BOX_FLAG_SPLIT) != 0u8
+                let runs_only = (b.flags & BOX_FLAG_RUNS_ONLY) != 0u16
+                let is_split = (b.flags & BOX_FLAG_SPLIT) != 0u16
                 let own_decorations = visible && !decorated && !runs_only
                 if own_decorations && paint_r.w > 0.0 && paint_r.h > 0.0 {
                     let edges = edge_pool.edges[b.edges_id.to_u64()]
@@ -13682,7 +13966,7 @@ priv fn run_paint_stack(
                 if visible {
                     if has_extra && (runs_only || !is_split) {
                         let eidx = b.extra_id.to_u64()
-                        let is_replaced_img = b.kind == BoxKind.Image || (b.flags & BOX_FLAG_SVG_IMG) != 0u8
+                        let is_replaced_img = b.kind == BoxKind.Image || (b.flags & BOX_FLAG_SVG_IMG) != 0u16
                         let img_edges = edge_pool.edges[b.edges_id.to_u64()]
                         if extras[eidx].image_id is .Some(img_id) {
                             let cr = box_content_rect(b, edge_pool, extras.view_of())
@@ -13726,7 +14010,7 @@ priv fn run_paint_stack(
                         if !extras[eidx].svg_commands.is_empty() {
                             let cr = box_content_rect(b, edge_pool, extras.view_of())
                             let svg_cmds = std.mem.take(mut extras[eidx].svg_commands)
-                            let text_only = (b.flags & BOX_FLAG_SVG_TEXT) != 0u8
+                            let text_only = (b.flags & BOX_FLAG_SVG_TEXT) != 0u16
                             if is_replaced_img {
                                 let cbox_r = inset_background_rect(inset_background_rect(paint_r, img_edges.border), img_edges.padding)
                                 let cbox_rad = inset_radii(inset_radii(radii, img_edges.border), img_edges.padding)
@@ -14870,7 +15154,7 @@ priv fn paginate_into_builders_impl(
         let kept_kids: Vec<LayoutBox> = []
         let orig_kids = std.mem.take(mut root_box.children)
         for ch in move orig_kids {
-            if (ch.flags & BOX_FLAG_ICB_ABS) != 0u8 {
+            if (ch.flags & BOX_FLAG_ICB_ABS) != 0u16 {
                 box_push(mut icb_abs, move ch)
             } else {
                 box_push(mut kept_kids, move ch)
@@ -14903,7 +15187,7 @@ priv fn paginate_into_builders_impl(
             let c_float = cst.float
             let c_clear = cst.clear
             let c_eff_bb = cf.brk_before[i]
-            let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u8
+            let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u16
 
             // R2-PAG-03: Paginate top-level floated children in a parallel sub-flow
             if c_pos != Position.Absolute && c_pos != Position.Fixed && c_float != FloatKind.None {
@@ -16198,7 +16482,7 @@ priv fn sess_place_flow_boxes(
     let bi: u64 = 0u64
     for tb in move boxes {
         if sess.p.page_limit_hit { break }
-        let is_icb_abs = (tb.flags & BOX_FLAG_ICB_ABS) != 0u8
+        let is_icb_abs = (tb.flags & BOX_FLAG_ICB_ABS) != 0u16
         let tb_st = sess.p.style_pool.styles[tb.style_id.to_u64()]
         let tb_pos = tb_st.position
         let tb_ba = tb_st.break_after
@@ -16324,7 +16608,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
             if p.page_limit_hit { break }
             if lazy_tbl_opt.is_some() || next_wrapper_opt.is_some() {
                 if p.style_pool.styles[child.style_id.to_u64()].position == Position.Absolute {
-                    let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u8
+                    let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u16
                     p.place_box(move child, if is_icb_abs { 0.0 } else { root_x }, fixed_boxes.view_of(), mut fonts, images.view_of())
                 } else if !open_wrappers.is_empty() {
                     let top_w = open_wrappers.len() - 1u64
@@ -16369,7 +16653,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
                     p.advance_page()
                 }
             }
-            let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u8
+            let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u16
             p.place_box(move child, if is_icb_abs { 0.0 } else { root_x }, fixed_boxes.view_of(), mut fonts, images.view_of())
             flush_ready_pages(mut p, fixed_boxes.view_of(), mut fonts, images.view_of(), p.cur_page.to_u64())
             i = i + 1u64
@@ -16750,7 +17034,7 @@ pub fn StreamingPaginatorSession.begin_blocks_with_registries(
                 p.advance_page()
             }
         }
-        let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u8
+        let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u16
         p.place_box(move child, if is_icb_abs { 0.0 } else { root_x }, fixed_boxes.view_of(), mut fonts, images.view_of())
         flush_ready_pages(mut p, fixed_boxes.view_of(), mut fonts, images.view_of(), p.cur_page.to_u64())
         i += 1u64
