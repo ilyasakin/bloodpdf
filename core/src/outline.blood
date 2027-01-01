@@ -80,6 +80,10 @@ priv fn ttf_glyph_outline_into(
     }
     let stride: u64 = if ttf.index_to_loc_format == 0 { 2 } else { 4 }
     let raw = ttf.raw_bytes.view_of()
+    if ttf.cff is .Some(cff) {
+        let .Some(glyph) = cff_glyf(cff, raw, gid) else { return false }
+        return glyph.is_empty() || ttf_simple_outline_into(glyph.view_of(), x, baseline_y, scale, m00, m01, m10, m11, mut ops)
+    }
     if (gid.to_u64() + 2) * stride > ttf.loca_length.to_u64()
         || ttf.loca_offset.to_u64() + ttf.loca_length.to_u64() > raw.len()
         || ttf.glyf_offset.to_u64() + ttf.glyf_length.to_u64() > raw.len() {
@@ -155,8 +159,22 @@ priv fn ttf_glyph_outline_into(
         }
         return true
     }
+    ttf_simple_outline_into(b, x, baseline_y, scale, m00, m01, m10, m11, mut ops)
+}
 
-    let n = contours.to_u64()
+// The same for the bytes of a simple glyph with at least one contour.
+priv fn ttf_simple_outline_into(
+    b: [u8],
+    x: f64,
+    baseline_y: f64,
+    scale: f64,
+    m00: f64,
+    m01: f64,
+    m10: f64,
+    m11: f64,
+    mut ops: Vec<PathOp>,
+) -> bool {
+    let n = font_i16_be(b, 0).to_u64()
     let pos = 10 + 2 * n
     if n > OUTLINE_MAX_POINTS || pos + 2 > b.len() { return false }
     let count = 0u64

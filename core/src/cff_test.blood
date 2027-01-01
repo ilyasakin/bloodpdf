@@ -1,0 +1,114 @@
+namespace bloodpdf
+
+// Noto Sans CJK JP Regular (SIL Open Font License 1.1), cut down to three characters, and the same
+// font twice in a collection file.
+priv const CJK_OTF: str = "T1RUTwAJAIAAAwAQQ0ZGIAYOD1QAAACkAAADwk9TLzJiVTo+AAAE1AAAAGBjbWFwc5/WBwAABbgAAABEaGVhZB//YJQAAARoAAAANmhoZWEMEQh2AAAEsAAAACRobXR4DcgA0AAABKAAAAAQbWF4cAAEUAAAAACcAAAABm5hbWUIUBRyAAAFNAAAAIJwb3N0/4YAMgAABfwAAAAgAABQAAAEAAABAAQCAAEBARZOb3RvU2Fuc0NKS2pwLVJlZ3VsYXIAAQEBQPgb+ByLDB74HQH4HgL4HwP4GAT7KgwD/n7+rBwLcBwHEAUeKgA5mZ8MHx0AAP//DCL4HQ/4JAwl+U8MJPgpEQAJAgABAAYADgBjAHsAiwCoAMQA5AEGQWRvYmVJZGVudGl0eUNvcHlyaWdodCAyMDE0LTIwMjEgQWRvYmUgKGh0dHA6Ly93d3cuYWRvYmUuY29tLykuIE5vdG8gaXMgYSB0cmFkZW1hcmsgb2YgR29vZ2xlIEluYy5Ob3RvIFNhbnMgQ0pLIEpQIFJlZ3VsYXJOb3RvIFNhbnMgQ0pLIEpQTm90b1NhbnNDSktqcC1SZWd1bGFyLUdlbmVyaWNOb3RvU2Fuc0NKS2pwLVJlZ3VsYXItSGFuZ3VsTm90b1NhbnNDSktqcC1SZWd1bGFyLUlkZW9ncmFwaHNOb3RvU2Fuc0NKS2pwLVJlZ3VsYXItUHJvcG9ydGlvbmFsAAEBAQfOSPdFEgsAACJm0+NXAAADAgEABAIAAQBUAFcAiQEa+wy9+e/mWb0S7735UL0TuO/7DBX5tPp8/bQG+CT8XxX70vgtBfkQBvuy/FYVE9j30vgtBf3GB/0wYhX30vgt99L8LQX9MPnvFffS/C370vwtBQ6CIQpo1ffJ1fep1QH4YNkDv7IVQfoV1fwv98n32dX72fep9/vV/a5B9/n7qfvNQffN+8kHDlHP95HM9xjQkcy8IB3x25LdkiAK92wT2WD30/jsFRPaYPsVM0glJeNJ9xX3FOPN8R8T2WDxM877FB4T1mBKBN3CYkxMVGM5OVSzysrCtN0f9/L3txX9Ot4HE+lg98wHE+lQ9xnQBhPk4PsZ970G/G4WE9jg+wIhChPU4PcCBxPZYPtA/QQV+5j478/8nfdUBw4ABAEBCREZIfggDCan+XcS+CEMJqv5kxL4Igwmp/nLEvgjDCau+ecS+46LHAVGiwazCrMLs9sMDLPbDA2MDBH6fBT2FfuOixwFRosGzArWC7KWmgwMvJaaDA2MDBH6LBT2FasTAAIBAQkT3ura9xreOAv7dkj4qs77dQcL+46LHAVGiwbFCsoLxZKeDAzKlZsMDYwMEfp8FH6Y+LOZ90SZBvuOoAfQCuAL0JWUDAzglZsMDfl6FPj9Fa4TAAMBAQoVRqB293TU9/3WCyAKAY/47AOPFiIK6AbS93QF96AG0ft0Be0G+435cQUkBk78SBWv9wWl3qPaouEZjwajNqI7pjiu+wUYDgAAAAEAAAACAQarb+k5Xw889QADA+gAAAAA3LCN2wAAAADcsI3b/Bb76AtwBxAAAAADAAIAAAAAAAAD6ABkAmAABAPoADQDmAA0AAEAAASI/uAAAAu4/Bb92QtwAAEAAAAAAAAAAAAAAAAAAAAEAAMD0wGQAAUAAAKKAlgAAABLAooCWAAAAV4AMgFFAAACCwUAAAAAAAAAAAAAAQkAAAAAAAAAAAAAAEdPT0cAQABB1VwDcP+IAAAEiAEgAAAAAQAAAAACHwLdAAAAIAAGAAAAAwAqAAMAAQQJAAEAIAAAAAMAAQQJAAIADgAgAAMAAQQJAAYAKgAuAE4AbwB0AG8AIABTAGEAbgBzACAAQwBKAEsAIABKAFAAUgBlAGcAdQBsAGEAcgBOAG8AdABvAFMAYQBuAHMAQwBKAEsAagBwAC0AUgBlAGcAdQBsAGEAcgAAAAAAAgAAAAMAAAAUAAMAAQAAABQABAAwAAAACAAIAAIAAABBc4vVXP//AAAAQXOL1Vz////AjHcqpwABAAAAAAAAAAAAAwAAAAAAAP+DADIAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+priv const CJK_TTC: str = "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"
+
+priv fn cff_test_font(base64: str) -> Option<ParsedTrueType> {
+    try { .Some(parse_truetype(decode_base64(base64)?)?) } catch { PdfError { .. } => .None }
+}
+
+// The area inside the outline, holes subtracted.
+priv fn cff_test_area(ops: [PathOp]) -> f64 {
+    let total = 0.0
+    let sx = 0.0
+    let sy = 0.0
+    let x0 = 0.0
+    let y0 = 0.0
+    for op in ops {
+        match op {
+            PathOp.MoveTo { x, y } => {
+                x0 = x
+                y0 = y
+                sx = x
+                sy = y
+            }
+            PathOp.LineTo { x, y } => {
+                total += x0 * y - x * y0
+                x0 = x
+                y0 = y
+            }
+            PathOp.CurveTo { x1, y1, x2, y2, x, y } => {
+                // Green's theorem for a cubic.
+                total += (x0 * (6.0 * y1 + 3.0 * y2 + y) + x1 * (-6.0 * y0 + 3.0 * y2 + 3.0 * y)
+                    + x2 * (-3.0 * y0 - 3.0 * y1 + 6.0 * y) + x * (-y0 - 3.0 * y1 - 6.0 * y2)) / 10.0
+                x0 = x
+                y0 = y
+            }
+            PathOp.Close => {
+                total += x0 * sy - sx * y0
+                x0 = sx
+                y0 = sy
+            }
+        }
+    }
+    std.f64.abs(total) / 2.0
+}
+
+test "CFF outlines keep the bounds and area fontTools measures" {
+    for source in [CJK_OTF, CJK_TTC] {
+        let .Some(ttf) = cff_test_font(source) else { assert false; return }
+        // Lines only, curves through subroutines, curves in another font dict.
+        let glyphs: Vec<(u32, f64, f64, f64, f64, f64)> = [
+            (0x738Bu32, 52.0, -35.0, 949.0, 773.0, 223826.0),
+            (0x41u32, 4.0, 0.0, 604.0, 733.0, 141993.0),
+            (0xD55Cu32, 52.0, -58.0, 885.0, 826.0, 238884.6),
+        ]
+        for (cp, x0, y0, x1, y1, area) in glyphs {
+            let gid = ttf_cmap_lookup(ttf, cp)
+            assert gid != 0
+            let .Some((bx0, by0, bx1, by1)) = ttf_glyph_bbox_1000(ttf, gid) else { assert false; return }
+            assert std.f64.abs(bx0 - x0) <= 1.0 && std.f64.abs(by0 - y0) <= 1.0
+            assert std.f64.abs(bx1 - x1) <= 1.0 && std.f64.abs(by1 - y1) <= 1.0
+            let .Some(ops) = ttf_glyph_path_1000(ttf, gid) else { assert false; return }
+            assert std.f64.abs(cff_test_area(ops.view_of()) - area) < area * 0.002
+        }
+    }
+}
+
+test "a CFF font is embedded as a TrueType subset that reads back the same" {
+    let .Some(ttf) = cff_test_font(CJK_OTF) else { assert false; return }
+    let sub = try { subset_truetype(ttf, [0x738Bu32, 0xD55Cu32])? } catch { PdfError { .. } => { assert false; return } }
+    let back = try { parse_truetype(sub.ttf_bytes)? } catch { PdfError { .. } => { assert false; return } }
+    assert back.num_glyphs == 3
+    for cp in [0x738Bu32, 0xD55Cu32] {
+        let old_gid = ttf_cmap_lookup(ttf, cp)
+        let new_gid = ttf_cmap_lookup(back, cp)
+        assert new_gid != 0
+        assert ttf_glyph_bbox_1000(ttf, old_gid) == ttf_glyph_bbox_1000(back, new_gid)
+        assert ttf_glyph_advance_1000(ttf, old_gid) == ttf_glyph_advance_1000(back, new_gid)
+    }
+    let .Some(maxp) = font_find_table(back.tables.view_of(), 0x6D617870u32) else { assert false; return }
+    assert maxp.length == 32
+}
+
+test "CJK text from a CFF font renders without warnings and stays searchable" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let data = try { decode_base64(CJK_OTF)? } catch { PdfError { .. } => { assert false; return } }
+    add_font_option(mut opts, "CJK", 400, FontStyle.Normal, data)
+    let res = render_html_to_pdf("<p style='font-family:CJK'>王한</p>", opts)
+    assert res.warnings.is_empty()
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "738B")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "D55C")
+}
+
+test "a cut or scrambled CFF font never traps, and a glyph it cannot read is reported" {
+    let bytes = try { decode_base64(CJK_OTF)? } catch { PdfError { .. } => { assert false; return } }
+    let .Some(whole) = cff_test_font(CJK_OTF) else { assert false; return }
+    let .Some(cff) = font_find_table(whole.tables.view_of(), 0x43464620u32) else { assert false; return }
+    let reported = false
+    for i in 0..cff.length.to_u64() {
+        for junk in [0u8, 14u8, 29u8, 255u8] {
+            let bad = bytes.clone()
+            bad[cff.offset.to_u64() + i] = junk
+            let ttf = try { parse_truetype(bad)? } catch { PdfError { .. } => continue }
+            for gid in 0u16..4u16 {
+                let _ = ttf_glyph_bbox_1000(ttf, gid)
+                if ttf_glyph_path_1000(ttf, gid).is_none() { reported = true }
+            }
+        }
+    }
+    assert reported
+}

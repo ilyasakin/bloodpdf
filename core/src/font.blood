@@ -389,6 +389,8 @@ pub struct ParsedTrueType {
     pub ascii_calt_lo: u64 = 0u64
     pub ascii_calt_hi: u64 = 0u64
     pub has_non_ascii_calt: bool = false
+    /// Set for a font with CFF outlines, which has no `glyf` and `loca`
+    pub cff: Option<CffFont> = .None
 }
 
 priv fn font_tag(a: u8, b: u8, c: u8, d: u8) -> u32 {
@@ -1747,19 +1749,24 @@ priv fn parse_truetype_owned_bounded(move bytes: Vec<u8>, max_bytes: u64) -> Par
     if b.len() < 12 {
         fail PdfError { message: "TTF data too short" }
     }
-    let sfnt = font_u32_be(b, 0)
-    // TrueType (0x00010000 or 'true'), OpenType CFF ('OTTO' rejected for glyf subsetting unless TrueType)
-    if sfnt != 0x0001_0000u32 && sfnt != 0x7472_7565u32 {
-        fail PdfError { message: "unsupported SFNT version (expected TrueType .ttf)" }
+    // A collection ('ttcf') lists its fonts after a 12-byte header. The first one is read.
+    let dir: u64 = if font_u32_be(b, 0) == 0x7474_6366u32 && b.len() >= 16 { font_u32_be(b, 12).to_u64() } else { 0 }
+    if dir + 12 > b.len() {
+        fail PdfError { message: "truncated font collection" }
     }
-    let num_tables = font_u16_be(b, 4).to_u64()
-    if 12 + num_tables * 16 > b.len() {
+    let sfnt = font_u32_be(b, dir)
+    // TrueType (0x00010000 or 'true') or OpenType with CFF outlines ('OTTO')
+    if sfnt != 0x0001_0000u32 && sfnt != 0x7472_7565u32 && sfnt != 0x4F54_544Fu32 {
+        fail PdfError { message: "unsupported SFNT version (expected a TrueType or OpenType font)" }
+    }
+    let num_tables = font_u16_be(b, dir + 4).to_u64()
+    if dir + 12 + num_tables * 16 > b.len() {
         fail PdfError { message: "truncated TTF table directory" }
     }
 
     let tables: Vec<TtfTableRecord> = Vec.with_capacity<TtfTableRecord>(num_tables)
     for i in 0..num_tables {
-        let toff = 12 + i * 16
+        let toff = dir + 12 + i * 16
         let tag = font_u32_be(b, toff)
         let checksum = font_u32_be(b, toff + 4)
         let offset = font_u32_be(b, toff + 8)
@@ -1776,8 +1783,10 @@ priv fn parse_truetype_owned_bounded(move bytes: Vec<u8>, max_bytes: u64) -> Par
     let maxp = font_req_table(tv, font_tag(109, 97, 120, 112))?
     let hmtx = font_req_table(tv, font_tag(104, 109, 116, 120))?
     let cmap = font_req_table(tv, font_tag(99, 109, 97, 112))?
-    let loca = font_req_table(tv, font_tag(108, 111, 99, 97))?
-    let glyf = font_req_table(tv, font_tag(103, 108, 121, 102))?
+    let cff_rec = font_find_table(tv, font_tag(67, 70, 70, 32)) // CFF
+    let no_outlines = TtfTableRecord { tag: 0, checksum: 0, offset: 0, length: 0 }
+    let loca = if cff_rec.is_some() { no_outlines } else { font_req_table(tv, font_tag(108, 111, 99, 97))? }
+    let glyf = if cff_rec.is_some() { no_outlines } else { font_req_table(tv, font_tag(103, 108, 121, 102))? }
 
     // Parse head (54 bytes)
     let ho = head.offset.to_u64()
@@ -1890,11 +1899,12 @@ priv fn parse_truetype_owned_bounded(move bytes: Vec<u8>, max_bytes: u64) -> Par
     let lo = loca.offset.to_u64()
     let loca_entry_size: u64 = if index_to_loc_format == 0 { 2 } else { 4 }
     let loca_needed = (ng + 1) * loca_entry_size
-    if loca.length.to_u64() < loca_needed || lo + loca_needed > b.len() {
+    let cff: Option<CffFont> = if cff_rec is .Some(rec) { .Some(parse_cff(b, rec, ng)?) } else { .None }
+    if cff.is_none() && (loca.length.to_u64() < loca_needed || lo + loca_needed > b.len()) {
         fail PdfError { message: "truncated TTF 'loca' table" }
     }
     let prev_goff: u32 = 0
-    for i in 0..(ng + 1) {
+    for i in 0..(if cff.is_some() { 0 } else { ng + 1 }) {
         let goff = if index_to_loc_format == 0 {
             font_u16_be(b, lo + i * 2).to_u32() * 2
         } else {
@@ -2018,6 +2028,7 @@ priv fn parse_truetype_owned_bounded(move bytes: Vec<u8>, max_bytes: u64) -> Par
         has_kern: false
         has_space_in_gsub: false
         is_variable
+        cff: move cff
     }
     font_init_ascii_caches(mut ttf)
     ttf
@@ -2759,7 +2770,7 @@ pub struct SubsetTrueTypeResult {
 priv fn font_composite_components(ttf: ParsedTrueType, orig_gid: u16) -> Vec<u16> {
     let comps: Vec<u16> = []
     let idx = orig_gid.to_u64()
-    if idx >= ttf.num_glyphs.to_u64() {
+    if idx >= ttf.num_glyphs.to_u64() || ttf.cff.is_some() {
         return comps
     }
     let g_start = ttf_glyph_offset(ttf, idx).to_u64()
@@ -2819,6 +2830,12 @@ priv fn font_rewrite_glyph_bytes(
     }
     let idx = orig_gid.to_u64()
     if idx >= ttf.num_glyphs.to_u64() {
+        return
+    }
+    if ttf.cff is .Some(cff) {
+        // A glyph that cannot be read stays blank; collect_missing_glyph_warnings reports it.
+        if cff_glyf(cff, ttf.raw_bytes.view_of(), orig_gid) is .Some(glyph) { out.push_bytes(glyph.view_of()) }
+        while (out.len() & 3u64) != 0 { b_byte(mut out, 0) }
         return
     }
     let g_start = ttf_glyph_offset(ttf, idx).to_u64()
@@ -3133,9 +3150,18 @@ priv fn font_build_subset_from_mapping(
     // 1. glyf + loca (format 1 long offsets)
     let glyf_buf = std.bytes.Bytes.new()
     let loca_buf = std.bytes.Bytes.with_capacity((k + 1) * 4)
+    let max_points = 0u16
+    let max_contours = 0u16
     for new_gid in 0..k {
-        loca_buf.push_u32_be(glyf_buf.len().to_u32())
+        let start = glyf_buf.len()
+        loca_buf.push_u32_be(start.to_u32())
         font_rewrite_glyph_bytes(ttf, new_to_orig[new_gid], old_to_new, mut glyf_buf)
+        if ttf.cff.is_some() && glyf_buf.len() > start {
+            let contours = font_u16_be(glyf_buf.view_of(), start)
+            let points = font_u16_be(glyf_buf.view_of(), start + 8 + contours.to_u64() * 2) + 1
+            if contours > max_contours { max_contours = contours }
+            if points > max_points { max_points = points }
+        }
     }
     loca_buf.push_u32_be(glyf_buf.len().to_u32())
     if glyf_buf.is_empty() {
@@ -3175,7 +3201,14 @@ priv fn font_build_subset_from_mapping(
     let maxp_rec = font_req_table(tv, font_tag(109, 97, 120, 112))?
     let maxp_len = maxp_rec.length.to_u64()
     let maxp_buf = std.bytes.Bytes.with_capacity(maxp_len)
-    maxp_buf.push_bytes(b[maxp_rec.offset.to_u64()..maxp_rec.offset.to_u64() + maxp_len])
+    if ttf.cff.is_some() {
+        // CFF fonts have the short version, TrueType outlines need version 1.
+        for v in [1u16, 0u16, 0u16, max_points, max_contours, 0u16, 0u16, 2u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16] {
+            maxp_buf.push_u16_be(v)
+        }
+    } else {
+        maxp_buf.push_bytes(b[maxp_rec.offset.to_u64()..maxp_rec.offset.to_u64() + maxp_len])
+    }
     maxp_buf.put_u16_be(4, k.to_u16())
 
     // 6. cmap, name, post, optional OS/2, cvt, fpgm, prep
@@ -3500,6 +3533,15 @@ pub fn FontRegistry.collect_missing_glyph_warnings(reg: FontRegistry, mut warnin
         b_str(mut out, "no glyph for U+")
         font_push_hex_u32(mut out, reg.missing_cps[i])
         warnings.push(out.into_str_lossy())
+    }
+    for e in reg.ttfs {
+        let .Some(cff) = e.ttf.cff else { continue }
+        for gid in e.new_to_orig {
+            if gid != 0xFFFFu16 && cff_glyf(cff, e.ttf.raw_bytes.view_of(), gid).is_none() {
+                warnings.push("font '${e.family_orig}': a glyph outline could not be read")
+                break
+            }
+        }
     }
 }
 
@@ -7047,10 +7089,16 @@ priv fn gpos_apply_marks(
 
 // glyf header bounding box (xMin, yMin, xMax, yMax) in 1000-unit em space; None for glyphs
 // without an outline (space) or out-of-range ids.
-priv fn ttf_glyph_bbox_1000(ttf: ParsedTrueType, orig_gid: u16) -> Option<(f64, f64, f64, f64)> {
+// xMin, yMin, xMax, yMax of an outline in font units
+priv fn ttf_glyph_bounds(ttf: ParsedTrueType, orig_gid: u16) -> Option<(i16, i16, i16, i16)> {
     let g = orig_gid.to_u64()
     if g >= ttf.num_glyphs.to_u64() || ttf.units_per_em == 0 {
         return .None
+    }
+    if ttf.cff is .Some(cff) {
+        let .Some(glyph) = cff_glyf(cff, ttf.raw_bytes.view_of(), orig_gid) else { return .None }
+        if glyph.len() < 10 { return .None }
+        return .Some(font_bounds_at(glyph.view_of(), 0))
     }
     let b = ttf.raw_bytes.view_of()
     let lo = ttf.loca_offset.to_u64()
@@ -7068,13 +7116,17 @@ priv fn ttf_glyph_bbox_1000(ttf: ParsedTrueType, orig_gid: u16) -> Option<(f64, 
     if off + 10 > b.len() {
         return .None
     }
+    .Some(font_bounds_at(b, off))
+}
+
+priv fn font_bounds_at(b: [u8], off: u64) -> (i16, i16, i16, i16) {
+    (font_i16_be(b, off + 2), font_i16_be(b, off + 4), font_i16_be(b, off + 6), font_i16_be(b, off + 8))
+}
+
+priv fn ttf_glyph_bbox_1000(ttf: ParsedTrueType, orig_gid: u16) -> Option<(f64, f64, f64, f64)> {
+    let .Some((x0, y0, x1, y1)) = ttf_glyph_bounds(ttf, orig_gid) else { return .None }
     let k = 1000.0 / ttf.units_per_em.to_f64()
-    .Some((
-        font_i16_be(b, off + 2).to_f64() * k,
-        font_i16_be(b, off + 4).to_f64() * k,
-        font_i16_be(b, off + 6).to_f64() * k,
-        font_i16_be(b, off + 8).to_f64() * k,
-    ))
+    .Some((x0.to_f64() * k, y0.to_f64() * k, x1.to_f64() * k, y1.to_f64() * k))
 }
 
 // Advance and ink box of one glyph of a shaped TrueType run, in 1000-unit em space (y up).
@@ -7262,29 +7314,8 @@ pub fn FontRegistry.run_underline_intercepts(
 
 // Zero-copy glyf bounding-box horizontal center in 1000-unit space for fallback mark centering
 priv fn ttf_glyph_bbox_x_center_1000(ttf: ParsedTrueType, orig_gid: u16) -> Option<f64> {
-    let g = orig_gid.to_u64()
-    if g >= ttf.num_glyphs.to_u64() || ttf.units_per_em == 0 {
-        return .None
-    }
-    let b = ttf.raw_bytes.view_of()
-    let lo = ttf.loca_offset.to_u64()
-    let (g0, g1): (u64, u64) = if ttf.index_to_loc_format == 0 {
-        if lo + (g + 2) * 2 > b.len() { return .None }
-        (font_u16_be(b, lo + g * 2).to_u64() * 2, font_u16_be(b, lo + (g + 1) * 2).to_u64() * 2)
-    } else {
-        if lo + (g + 2) * 4 > b.len() { return .None }
-        (font_u32_be(b, lo + g * 4).to_u64(), font_u32_be(b, lo + (g + 1) * 4).to_u64())
-    }
-    if g1 <= g0 || g1 - g0 < 10 {
-        return .None
-    }
-    let off = ttf.glyf_offset.to_u64() + g0
-    if off + 10 > b.len() {
-        return .None
-    }
-    let xmin = font_i16_be(b, off + 2).to_f64()
-    let xmax = font_i16_be(b, off + 6).to_f64()
-    .Some(((xmin + xmax) * 0.5) * 1000.0 / ttf.units_per_em.to_f64())
+    let .Some((xmin, _, xmax, _)) = ttf_glyph_bounds(ttf, orig_gid) else { return .None }
+    .Some(((xmin.to_f64() + xmax.to_f64()) * 0.5) * 1000.0 / ttf.units_per_em.to_f64())
 }
 
 // Shape complex text (Arabic/Persian/Hebrew RTL + Devanagari dev2 + Thai + GPOS marks/abvm/blwm)
