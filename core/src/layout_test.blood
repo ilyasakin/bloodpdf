@@ -6949,6 +6949,16 @@ test "an image in a format that can't be decoded gives one warning without its c
     ]
 }
 
+test "a long <img src> data URI read in place still warns about its format" {
+    // Longer than the 256 bytes kept whole as an image cache key, with spaces around it.
+    let pad = ""
+    for _ in 0..80 { pad.push("AAAA") }
+    let webp = "data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA$pad"
+    assert webp.len() > 256u64
+    let lo = lt_run_layout("<!DOCTYPE html><img src='  $webp '><img src='$webp'><table><tr><td><img src='$webp'></td></tr></table>", 300.0, 300.0)
+    assert lo.warnings == ["img format not supported: image/webp (use PNG or JPEG)"]
+}
+
 test "image data with a generic type is recognised by its content" {
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
     let lo = lt_run_layout("<!DOCTYPE html><img src='data:application/octet-stream;base64,$png'>", 300.0, 300.0)
