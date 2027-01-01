@@ -1784,9 +1784,10 @@ priv fn parse_truetype_owned_bounded(move bytes: Vec<u8>, max_bytes: u64) -> Par
     let hmtx = font_req_table(tv, font_tag(104, 109, 116, 120))?
     let cmap = font_req_table(tv, font_tag(99, 109, 97, 112))?
     let cff_rec = font_find_table(tv, font_tag(67, 70, 70, 32)) // CFF
+    let has_outlines = cff_rec.is_none() && font_find_table(tv, font_tag(67, 66, 68, 84)).is_none() // CBDT: pictures
     let no_outlines = TtfTableRecord { tag: 0, checksum: 0, offset: 0, length: 0 }
-    let loca = if cff_rec.is_some() { no_outlines } else { font_req_table(tv, font_tag(108, 111, 99, 97))? }
-    let glyf = if cff_rec.is_some() { no_outlines } else { font_req_table(tv, font_tag(103, 108, 121, 102))? }
+    let loca = if !has_outlines { no_outlines } else { font_req_table(tv, font_tag(108, 111, 99, 97))? }
+    let glyf = if !has_outlines { no_outlines } else { font_req_table(tv, font_tag(103, 108, 121, 102))? }
 
     // Parse head (54 bytes)
     let ho = head.offset.to_u64()
@@ -1900,11 +1901,11 @@ priv fn parse_truetype_owned_bounded(move bytes: Vec<u8>, max_bytes: u64) -> Par
     let loca_entry_size: u64 = if index_to_loc_format == 0 { 2 } else { 4 }
     let loca_needed = (ng + 1) * loca_entry_size
     let cff: Option<CffFont> = if cff_rec is .Some(rec) { .Some(parse_cff(b, rec, ng)?) } else { .None }
-    if cff.is_none() && (loca.length.to_u64() < loca_needed || lo + loca_needed > b.len()) {
+    if has_outlines && (loca.length.to_u64() < loca_needed || lo + loca_needed > b.len()) {
         fail PdfError { message: "truncated TTF 'loca' table" }
     }
     let prev_goff: u32 = 0
-    for i in 0..(if cff.is_some() { 0 } else { ng + 1 }) {
+    for i in 0..(if has_outlines { ng + 1 } else { 0 }) {
         let goff = if index_to_loc_format == 0 {
             font_u16_be(b, lo + i * 2).to_u32() * 2
         } else {
@@ -2569,6 +2570,7 @@ pub fn ttf_raw_lsb(ttf: ParsedTrueType, orig_gid: u16) -> i16 {
 }
 
 priv fn ttf_glyph_offset(ttf: ParsedTrueType, gid: u64) -> u32 {
+    if ttf.loca_length == 0 { return 0 } // a font of pictures
     let lo = ttf.loca_offset.to_u64()
     let b = ttf.raw_bytes.view_of()
     if ttf.index_to_loc_format == 0 {
@@ -4265,7 +4267,7 @@ pub fn FontRegistry.text_all_in_font(reg: FontRegistry, font_id: u32, text: str)
                 pos += 1
             } else {
                 let (cp, next_pos) = font_next_utf8_cp(text, pos)
-                if emoji_sequence_part(text, cp, next_pos) { return false }
+                if emoji_sequence_part(text, cp, next_pos) || reg.emoji_picture_font(cp).is_some() { return false }
                 if !is_format_ignorable_cp(cp) && ttf_cmap_lookup(reg.ttfs[idx].ttf, cp) == 0u16 {
                     return false
                 }
@@ -4280,7 +4282,7 @@ pub fn FontRegistry.text_all_in_font(reg: FontRegistry, font_id: u32, text: str)
             pos += 1
         } else {
             let (cp, next_pos) = font_next_utf8_cp(text, pos)
-            if emoji_sequence_part(text, cp, next_pos) { return false }
+            if emoji_sequence_part(text, cp, next_pos) || reg.emoji_picture_font(cp).is_some() { return false }
             if cp >= 32 && !is_format_ignorable_cp(cp) && !reg.has_glyph(font_id, cp) {
                 return false
             }
@@ -4299,6 +4301,7 @@ pub fn FontRegistry.resolve_for_codepoint_with_primary(
     style: FontStyle,
     cp: u32,
 ) -> u32 {
+    if reg.emoji_picture_font(cp) is .Some(id) { return id }
     if cp < 32 || is_format_ignorable_cp(cp) || reg.has_glyph(primary, cp) {
         return primary
     }
@@ -7100,6 +7103,7 @@ priv fn ttf_glyph_bounds(ttf: ParsedTrueType, orig_gid: u16) -> Option<(i16, i16
         if glyph.len() < 10 { return .None }
         return .Some(font_bounds_at(glyph.view_of(), 0))
     }
+    if ttf.loca_length == 0 { return .None }
     let b = ttf.raw_bytes.view_of()
     let lo = ttf.loca_offset.to_u64()
     let (g0, g1): (u64, u64) = if ttf.index_to_loc_format == 0 {

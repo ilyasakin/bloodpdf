@@ -4209,18 +4209,37 @@ priv fn emit_text_run(
     }
     // Paths cannot appear inside BT/ET. Flush them with the current text
     // object to keep relative Td positions and their rounding unchanged.
-    if !run.color_layers.is_empty() {
+    if !run.color_layers.is_empty() || !run.color_pictures.is_empty() {
         let decorative = tr.tagged && !tr.in_figure
         if decorative { b_str(mut st.glyph_paint, "/Artifact BMC\n") }
         for i in 0..run.color_layers.len() {
             emit_vector_path(mut w, mut tr, mut st.glyph_paint, run.color_layers[i], page_h)
         }
+        for (image_id, rect) in run.color_pictures { push_image(mut tr, mut st.glyph_paint, image_id, rect, page_h) }
         if decorative { b_str(mut st.glyph_paint, "EMC\n") }
         if !st.in_text {
             s.push_bytes(st.glyph_paint.view_of())
             st.glyph_paint.clear()
         }
     }
+}
+
+priv fn push_image(mut tr: PageResourceTracker, mut s: std.bytes.Bytes, image_id: u32, rect: Rect, page_h: f64) -> () {
+    if tr.shared_font_dict_id != 0u32 {
+        let seen = for uid in tr.used_img_ids { if uid == image_id { break true } } else { false }
+        if !seen { tr.used_img_ids.push(image_id) }
+    }
+    b_str(mut s, "q\n")
+    push_num_6(mut s, rect.w)
+    b_str(mut s, " 0 0 ")
+    push_num_6(mut s, rect.h)
+    b_byte(mut s, 32u8)
+    push_num_6(mut s, rect.x)
+    b_byte(mut s, 32u8)
+    push_num_6(mut s, page_h - rect.y - rect.h)
+    b_str(mut s, " cm\n/Im")
+    s.push_u64(image_id.to_u64())
+    b_str(mut s, " Do\nQ\n")
 }
 
 priv fn push_stroke_style(mut s: std.bytes.Bytes, path: VectorPath) -> () {
@@ -5295,22 +5314,8 @@ priv fn emit_draw_commands_range(
             }
             DrawCommand.DrawImage { image_id, rect } => {
                 if rect.w > 0.0 && rect.h > 0.0 {
-                    if tr.shared_font_dict_id != 0u32 {
-                        let seen = for uid in tr.used_img_ids { if uid == image_id { break true } } else { false }
-                        if !seen { tr.used_img_ids.push(image_id) }
-                    }
                     end_text_if_open(mut st, mut s)
-                    b_str(mut s, "q\n")
-                    push_num_6(mut s, rect.w)
-                    b_str(mut s, " 0 0 ")
-                    push_num_6(mut s, rect.h)
-                    b_byte(mut s, 32u8)
-                    push_num_6(mut s, rect.x)
-                    b_byte(mut s, 32u8)
-                    push_num_6(mut s, page_h - rect.y - rect.h)
-                    b_str(mut s, " cm\n/Im")
-                    s.push_u64(image_id.to_u64())
-                    b_str(mut s, " Do\nQ\n")
+                    push_image(mut tr, mut s, image_id, rect, page_h)
                 }
             }
         }

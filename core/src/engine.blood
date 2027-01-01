@@ -429,6 +429,7 @@ priv fn render_dom_impl(
     sheet.page_rules = []
     let page_count = paged.pages.len().to_u32()
 
+    fonts.collect_emoji_pictures(mut layout_out.images, mut warnings)
     let font_resources = fonts.finalize_resources_ex(!std_cfg.standard.requires_embedded_fonts())
     warn_if_unembedded_fonts_used(fonts, std_cfg.standard, mut warnings)
     warn_accessibility_issues(tags, meta, std_cfg, mut warnings)
@@ -944,6 +945,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
 
     // finish_stage == 2u8: finalize fonts, drop raw TTFs on CLI owned path, emit trailer + xref + %%EOF
     let std_cfg = build_standard_config(mut r.options, mut r.warnings)
+    fonts.collect_emoji_pictures(mut r.images, mut r.warnings)
     let font_resources = fonts.finalize_resources_ex(!std_cfg.standard.requires_embedded_fonts())
     warn_if_unembedded_fonts_used(fonts, std_cfg.standard, mut r.warnings)
     warn_accessibility_issues(r.tags, r.meta, std_cfg, mut r.warnings)
