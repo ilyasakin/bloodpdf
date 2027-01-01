@@ -125,3 +125,32 @@ test "fallback text takes the regular face, whatever weight the text asks for" {
     assert reg.needs_synthetic_bold(ids[1], 700u16)
     assert reg.resolve_for_codepoint_with_primary(0u32, ["CJK"], 700u16, FontStyle.Normal, 0x738Bu32) == ids[0]
 }
+
+test "a generic family also falls back to the regular face" {
+    let reg = FontRegistry.new()
+    let data = try { decode_base64(CJK_OTF)? } catch { PdfError { .. } => { assert false; return } }
+    let ids: Vec<u32> = []
+    for weight in [700u16, 400u16] {
+        let id = try { reg.register_ttf(FontInput { family: "Some Sans", weight, style: FontStyle.Normal, data: data.clone() })? } catch { PdfError { .. } => { assert false; return } }
+        ids.push(id)
+    }
+    assert reg.resolve_for_codepoint_with_primary(0u32, ["Other", "sans-serif"], 700u16, FontStyle.Normal, 0x738Bu32) == ids[1]
+}
+
+// と and な of Noto Sans CJK JP (SIL Open Font License 1.1), which move closer together by 3% of the font size.
+priv const KANA_OTF: str = "T1RUTwAKAIAAAwAgQ0ZGIHiBN/MAAAIYAAACjkdQT1M8OD8gAAAEqAAAAHRPUy8yknqMTgAAARAAAABgY21hcDB+MMMAAAG8AAAAPGhlYWQf/2CUAAAArAAAADZoaGVhDBEIcwAAAOQAAAAkaG10eASxAMIAAAUcAAAACG1heHAAA1AAAAABCAAAAAZuYW1lA/cMbQAAAXAAAABMcG9zdP+GADIAAAH4AAAAIAABAAAAAgEGR6KR/l8PPPUAAwPoAAAAANywjdsAAAAA3LCN2/wW++gLcAcQAAAAAwACAAAAAAAAAAEAAASI/uAAAAu4/Bb92QtwAAEAAAAAAAAAAAAAAAAAAAABAABQAAADAAAAAwPTAZAABQAAAooCWAAAAEsCigJYAAABXgAyAUUAAAILBQAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAR09PRwBAMGgwagNw/4gAAASIASAAAAABAAAAAAIfAt0AAAAgAAYAAAACAB4AAwABBAkAAQAgAAAAAwABBAkAAgAOACAATgBvAHQAbwAgAFMAYQBuAHMAIABDAEoASwAgAEoAUABSAGUAZwB1AGwAYQByAAAAAgAAAAMAAAAUAAMAAQAAABQABAAoAAAABgAEAAEAAjBoMGr//wAAMGgwav//z5nPmAABAAAAAAAAAAMAAAAAAAD/gwAyAAAAAAAAAAAAAAAAAAAAAAAAAAABAAQCAAEBARZOb3RvU2Fuc0NKS2pwLVJlZ3VsYXIAAQEBQPgb+ByLDB74HQH4HgL4HwP4GAT7KgwD/n7+rBwLcBwHEAUeKgA5mZ8MHx0AAP//DCL3xA/3yQwl+QQMJPfNEQAHAQEGDmN7i6jCQWRvYmVJZGVudGl0eUNvcHlyaWdodCAyMDE0LTIwMjEgQWRvYmUgKGh0dHA6Ly93d3cuYWRvYmUuY29tLykuIE5vdG8gaXMgYSB0cmFkZW1hcmsgb2YgR29vZ2xlIEluYy5Ob3RvIFNhbnMgQ0pLIEpQIFJlZ3VsYXJOb3RvIFNhbnMgQ0pLIEpQTm90b1NhbnNDSktqcC1SZWd1bGFyLUdlbmVyaWNOb3RvU2Fuc0NKS2pwLVJlZ3VsYXItS2FuYQAAAAXbBd0AAAEBAAMCAAEAAgBjAS0O98j5nhU8arn7AcD7Cbk5GSBASTokGvsq9xxT91D3EfcHl5jXHuQHdz37GX37ARv7Mjy/3tfDzejHH+3M9x7Nz66omqSYoplf0hh2enZ+bnpUbfsAVi1SX9pZ9wBj9wIIDvoL+F4VuM1cr/sGzEOrGWJOzm33AE3BXRn7nfu5FYxeBVRvXzg9Zau6ub2t1K+uhoGrHsz31BU9Bo1EkCiPOQiSbGqOaRv7BTRRLyjlXvcCH/cQvszbH4q1zGvBXrZlGbbPBVe3Rbw1qoT3OBiKr4uqjbQI+4D3yRUzkwWJVX1MfFMIiGRliWcbYWCNkGYfkEAFibG1irAbqKmMjakfXfsJNvs0OCrYYxjb9wDk90G89yHNlMqYwJqJ1hhYelV/V4MIm8WZyJSvCA4AAgEBCRH4IAwmkPkaEvghDCaO+R8S+nwU9hX6fBQAAAABAAAACgBCAFAAB0RGTFQALGN5cmwALGdyZWsALGhhbmcALGhhbmkALGthbmEALGxhdG4ALAAEAAAAAP//AAEAAAABa2VybgAIAAAAAQAAAAEABAACAAAAAQAIAAEADAAEAAAAAQASAAEAAQABAAEAAv/iA+gAZADJAF4="
+
+test "a line that only fits because of the kerning between kana is not broken" {
+    let lines: Vec<u32> = []
+    for width in ["400px", "158.8px", "156px"] {
+        let opts = RenderOptions.default()
+        opts.compress = false
+        let data = try { decode_base64(KANA_OTF)? } catch { PdfError { .. } => { assert false; return } }
+        add_font_option(mut opts, "Kana", 400, FontStyle.Normal, data)
+        let res = render_html_to_pdf("<div style='font-family:Kana;font-size:20px;width:${width}'>となとなとなとなとなとなとなとな</div>", opts)
+        lines.push(engine_test_count_ascii(res.pdf_bytes.view_of(), " Td\n"))
+    }
+    assert lines[0] == 0
+    assert lines[1] == 1
+    assert lines[2] == 2
+}

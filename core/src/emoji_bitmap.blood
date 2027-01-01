@@ -40,6 +40,7 @@ priv struct EmojiPicture {
     height: u8
     bearing_x: i32
     bearing_y: i32
+    advance: u8
 }
 
 // The font's strike with the largest pictures, as the offset of its CBLC record.
@@ -99,10 +100,31 @@ priv fn emoji_picture(ttf: ParsedTrueType, face: ColorFace, gid: u16) -> Option<
         if length == 0 || length > to - from - metrics - 4 { return .None }
         return .Some(EmojiPicture {
             start: p + metrics + 4, end: p + metrics + 4 + length, width: b[p + 1], height: b[p],
-            bearing_x: emoji_signed(b[p + 2]), bearing_y: emoji_signed(b[p + 3])
+            bearing_x: emoji_signed(b[p + 2]), bearing_y: emoji_signed(b[p + 3]),
+            advance: b[p + 4]
         })
     }
     .None
+}
+
+// Chrome spaces emoji by the advance stored with each picture, which the hmtx table only approximates.
+priv fn emoji_use_picture_advances(mut ttf: ParsedTrueType, face: ColorFace) {
+    let ppem = ttf.raw_bytes[face.strike + 45].to_f64()
+    let hmtx = ttf.hmtx_offset.to_u64()
+    if ttf.number_of_hmetrics == 0 { return }
+    let last = ttf.number_of_hmetrics.to_u64() - 1
+    for g in 0..ttf.num_glyphs.to_u64() {
+        let .Some(picture) = emoji_picture(ttf, face, g.to_u16()) else { continue }
+        let exact = std.f64.floor(picture.advance.to_f64() * ttf.units_per_em.to_f64() / ppem + 0.5)
+        if exact > 65535.0 { continue }
+        let units = exact.to_u16()
+        // Glyphs past the last entry share it.
+        let slot = hmtx + (if g < last { g } else { last }) * 4
+        if slot + 2 > ttf.raw_bytes.len() { return }
+        ttf.raw_bytes[slot] = (units >> 8).to_u8()
+        ttf.raw_bytes[slot + 1] = (units & 0xFF).to_u8()
+        if g < ttf.gid_adv_raw.len() { ttf.gid_adv_raw[g] = units }
+    }
 }
 
 // Apart from the ids of the document's own pictures, which count up from 1.

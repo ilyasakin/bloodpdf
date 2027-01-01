@@ -3708,6 +3708,7 @@ priv fn font_register_ttf_internal(mut reg: FontRegistry, move input: FontInput,
     let other_kern = if parsed.has_kern { Vec.filled<(u32, i32)>(256, (0u32, 0i32)) } else { [] }
     let color = color_face(parsed, reg.ttfs.len())
     if color is .Some(face) {
+        if face.strike != 0 { emoji_use_picture_advances(mut parsed, face) }
         reg.color_faces.push(face)
     }
     let weight_max = if input.weight_max > weight { input.weight_max } else { weight }
@@ -4320,11 +4321,12 @@ pub fn FontRegistry.resolve_for_codepoint_with_primary(
             if font_find_best_ttf_slice(tv, raw, fs, fe, 0u8, weight, style, cp) is .Some(id) {
                 return id
             }
-            if font_find_best_ttf_slice(tv, "", 0, 0, gk, weight, style, cp) is .Some(id) {
+            // Like Chrome on Linux, a fallback takes the regular face, which is then made bold or slanted.
+            if font_find_best_ttf_slice(tv, "", 0, 0, gk, 400u16, FontStyle.Normal, cp) is .Some(id) {
                 return id
             }
             if gk == 2u8 {
-                if font_find_best_ttf_slice(tv, "", 0, 0, 3u8, weight, style, cp) is .Some(id) {
+                if font_find_best_ttf_slice(tv, "", 0, 0, 3u8, 400u16, FontStyle.Normal, cp) is .Some(id) {
                     return id
                 }
             }
@@ -4344,8 +4346,7 @@ pub fn FontRegistry.resolve_for_codepoint_with_primary(
         }
     }
 
-    // Last-resort fallback across any registered TTF that contains `cp`. Like Chrome on Linux it takes the
-    // regular face, which is then made bold or slanted.
+    // Last-resort fallback across any registered TTF that contains `cp`, also in the regular face
     if font_find_best_ttf_slice(tv, "", 0, 0, 0u8, 400u16, FontStyle.Normal, cp) is .Some(id) {
         return id
     }

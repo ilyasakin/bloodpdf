@@ -86,3 +86,15 @@ test "a scrambled bitmap font never traps, and a lost picture is reported" {
     }
     assert lost
 }
+
+test "text after an emoji starts where its picture's own advance ends" {
+    // The font's metrics table says 2550 units; its pictures say 136 pixels at 109 pixels per em, which Chrome uses.
+    let reg = FontRegistry.new()
+    let data = try { decode_base64(EMOJI_TTF)? } catch { PdfError { .. } => { assert false; return } }
+    let id = try { reg.register_ttf(FontInput { family: "Emoji", weight: 400, style: FontStyle.Normal, data })? } catch { PdfError { .. } => { assert false; return } }
+    let ttf = reg.ttfs[(id - 14).to_u64()].ttf
+    for cp in [0x1F600u32, 0x2705u32] {
+        assert ttf_raw_advance_width(ttf, ttf_cmap_lookup(ttf, cp)) == 2555
+        assert ttf_glyph_advance_raw(ttf, ttf_cmap_lookup(ttf, cp)) == 2555
+    }
+}
