@@ -273,6 +273,7 @@ priv fn render_dom_impl(
     let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(dom.styles.view_of(), options)
     dom.styles = []
     options.extra_css = ""
+    std_cfg.spots = std.mem.take(mut sheet.spots)
     register_doc_fonts(mut options, mut sheet, mut fonts, register_option_fonts, mut warnings)
     fonts.set_forbid_notdef(!std_cfg.standard.is_none())
     fonts.set_forbid_std14(std_cfg.standard.requires_embedded_fonts())

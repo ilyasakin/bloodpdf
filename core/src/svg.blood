@@ -3535,6 +3535,14 @@ priv fn svg_render_element(
     }
 
     if packed_str_has(";g;a;switch;", tag) {
+        // Inkscape's layers become PDF layers.
+        let layer = if tag == "g" && !st.is_measuring && svg_get_attr_ci(dom, node_id, "inkscape:groupmode") == .Some("layer") {
+            svg_get_attr_ci(dom, node_id, "inkscape:label") ?? ""
+        } else { "" }
+        if !layer.is_empty() {
+            let prints = svg_get_attr_ci(dom, node_id, "data-print") != .Some("false")
+            cmd_push(mut cmds, DrawCommand.BeginLayer { name: layer.clone(), prints })
+        }
         let group_start = cmds.len()
         let need_group = st.opacity < 1.0
         if need_group {
@@ -3549,6 +3557,7 @@ priv fn svg_render_element(
         if need_group {
             svg_end_opacity_group(mut cmds, group_start)
         }
+        if !layer.is_empty() { cmd_push(mut cmds, DrawCommand.EndLayer) }
     } else if tag == "svg" {
         let nx = svg_attr_len(dom, node_id, "x", vb_w, st.font_size)
         let ny = svg_attr_len(dom, node_id, "y", vb_h, st.font_size)

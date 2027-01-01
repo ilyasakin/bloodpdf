@@ -76,7 +76,46 @@ pub struct Color {
 }
 
 pub fn Color.is_cmyk(c: Color) -> bool {
-    c.ink != INK_NONE
+    (c.ink >> 48u64) <= 10000u64
+}
+
+// A spot color has this in the place of C, then its tint in 1/10000ths and the 32 bits of its name_id().
+priv const INK_SPOT: u64 = 0xFFFEu64
+
+pub fn Color.is_spot(c: Color) -> bool {
+    (c.ink >> 48u64) == INK_SPOT
+}
+
+pub fn Color.spot_id(c: Color) -> u32 {
+    (c.ink & 0xFFFF_FFFFu64).to_u32()
+}
+
+// How much of the ink, from 0 to 1.
+pub fn Color.spot_tint(c: Color) -> f64 {
+    c.ink_at(1u64).to_f64() / 10000.0
+}
+
+// The fallback is a gray: only the PDF writer knows the alternate color of the @color-profile rule.
+pub fn Color.spot(id: u32, tint: f64, a: u8) -> Color {
+    let t = f64_clamp(tint, 0.0, 1.0)
+    let g = ((1.0 - t) * 255.0 + 0.5).to_u8()
+    Color { r: g, g, b: g, a, ink: (INK_SPOT << 48) | ((t * 10000.0 + 0.5).to_u64() << 32) | id.to_u64() }
+}
+
+// A spot color that an @color-profile rule names.
+pub struct SpotInk {
+    pub id: u32
+    pub name: str
+    pub alternate: Color
+}
+
+@overflow(wrap)
+pub fn name_id(s: str) -> u32 {
+    let h: u32 = 0x811C9DC5u32
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u32()) * 0x01000193u32
+    }
+    h
 }
 
 // `i` is 0 for C to 3 for K.
@@ -1882,6 +1921,7 @@ pub struct Stylesheet {
     pub layer_order: Vec<str> = []
     pub property_defs: Vec<CssPropertyDef> = []
     pub counter_styles: Vec<CssCounterStyle> = []
+    pub spots: Vec<SpotInk> = []
     // Computed style of the root element (<html>), once styles are computed: the page
     // context, and through it the page-margin boxes, inherit from it (CSS Paged Media 3).
     // (a Vec of 0 or 1, so a Stylesheet stays small where it is copied)
@@ -3443,6 +3483,8 @@ pub enum BoxKind {
 pub enum DrawCommand {
     BeginFigure { tag_id: u32 }
     EndFigure
+    BeginLayer { name: str, prints: bool }
+    EndLayer
     SaveState
     RestoreState
     SetOpacity { fill_alpha: f64, stroke_alpha: f64 }
@@ -4592,6 +4634,7 @@ pub struct PdfStandardConfig {
     pub attachments: Vec<PdfAttachment> = []
     pub creation_date: str = ""
     pub lang: str = ""
+    pub spots: Vec<SpotInk> = []
 }
 
 pub fn PdfStandardConfig.default() -> PdfStandardConfig {

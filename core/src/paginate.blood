@@ -16072,6 +16072,7 @@ priv fn init_streaming_paginator_root(
     p.running_elements = move running_elements
     let growing = begin_measuring(mut p, move measured, root_box, fixed_boxes, fonts)
     let sw = StreamingPdfWriter.new(options.compress)
+    sw.w.spots = sheet.spots.clone()
     if !options.pdf_standard.is_none() {
         let init_cfg = PdfStandardConfig.default()
         init_cfg.standard = options.pdf_standard

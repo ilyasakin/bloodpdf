@@ -286,10 +286,22 @@ priv fn push_cmyk(mut b: std.bytes.Bytes, c: Color) -> () {
     }
 }
 
+priv fn push_spot(mut s: std.bytes.Bytes, c: Color, space_op: str, color_op: str) -> () {
+    b_str(mut s, "/S")
+    s.push_u64(c.spot_id().to_u64())
+    b_str(mut s, space_op)
+    push_num_prec(mut s, c.spot_tint(), 10000.0, 10000u64, 1000u64, false)
+    b_str(mut s, color_op)
+}
+
 priv fn push_fill_color(mut s: std.bytes.Bytes, c: Color) -> () {
     if c.is_cmyk() {
         push_cmyk(mut s, c)
         b_str(mut s, " k\n")
+        return
+    }
+    if c.is_spot() {
+        push_spot(mut s, c, " cs ", " scn\n")
         return
     }
     push_rgb_triplet(mut s, c)
@@ -300,6 +312,10 @@ priv fn push_stroke_color(mut s: std.bytes.Bytes, c: Color) -> () {
     if c.is_cmyk() {
         push_cmyk(mut s, c)
         b_str(mut s, " K\n")
+        return
+    }
+    if c.is_spot() {
+        push_spot(mut s, c, " CS ", " SCN\n")
         return
     }
     push_rgb_triplet(mut s, c)
@@ -579,6 +595,52 @@ priv struct PdfWriter {
     deflate: DeflateScratch
     is_pdfa: bool = false
     cmyk_icc_id: u32 = 0u32
+    spots: Vec<SpotInk> = []
+    // The objects of the spot colors and layers in use, by name_id().
+    spot_objs: Vec<(u32, u32)> = []
+    layer_objs: Vec<LayerObj> = []
+}
+
+priv struct PdfLayer {
+    name: str
+    prints: bool
+}
+
+@derive(Copy)
+priv struct LayerObj {
+    id: u32
+    obj_id: u32
+    prints: bool
+}
+
+// What a content stream uses of the color spaces and layers, which its /Resources then have to list.
+priv struct PrintUse {
+    // The name_id() of each spot color, and 0 for CMYK.
+    inks: Vec<u32> = []
+    layers: Vec<PdfLayer> = []
+}
+
+priv fn PrintUse.add_color(mut u: PrintUse, c: Color) -> () {
+    if c.ink == INK_NONE { return }
+    let id = if c.is_spot() { c.spot_id() } else { 0u32 }
+    for i in u.inks { if i == id { return } }
+    u.inks.push(id)
+}
+
+priv fn PrintUse.add_stops(mut u: PrintUse, stops: [GradientStop]) -> () {
+    for s in stops { u.add_color(s.color) }
+}
+
+priv fn PrintUse.add_layer(mut u: PrintUse, name: str, prints: bool) -> () {
+    for l in u.layers { if l.name == name { return } }
+    u.layers.push(PdfLayer { name: name.clone(), prints })
+}
+
+priv fn PrintUse.merge(mut u: PrintUse, other: PrintUse) -> () {
+    for id in other.inks {
+        if !u.inks.contains(id) { u.inks.push(id) }
+    }
+    for l in other.layers { u.add_layer(l.name, l.prints) }
 }
 
 priv fn pdf_writer_new() -> PdfWriter {
@@ -880,7 +942,7 @@ priv struct PageResourceTracker {
     t3_obj_ids: Vec<u32> = []
     defer_gs_objects: bool
     is_sub_tracker: bool = false
-    uses_cmyk: bool = false
+    print_use: PrintUse = PrintUse {}
     // When non-zero, Form XObjects reference this shared document /Font dict and pre-allocate
     // only the /Im* IDs they invoke (acyclic, PDF/A-2 valid, O(1) streaming RAM).
     shared_font_dict_id: u32 = 0u32
@@ -1037,11 +1099,14 @@ priv fn unify_gradient_color_space(mut stops: Vec<GradientStop>) -> () {
 }
 
 // Normalizes stops into [0, 1] and expands repeating gradients across [0, max_t] (renormalized to [0, 1])
-priv fn expand_gradient_stops_range(stops: [GradientStop], repeating: bool, line_length: f64, max_t_in: f64) -> Vec<GradientStop> {
+priv fn expand_gradient_stops_range(w: PdfWriter, stops: [GradientStop], repeating: bool, line_length: f64, max_t_in: f64) -> Vec<GradientStop> {
     let max_t = f64_max(1.0, max_t_in)
     let n = stops.len()
     let raw: Vec<GradientStop> = Vec.with_capacity<GradientStop>(n)
-    for i in 0..n { raw.push(stops[i]) }
+    for i in 0..n {
+        raw.push(stops[i])
+        raw[i].color = w.process_color(stops[i].color)
+    }
     if n < 2 { return raw }
     unify_gradient_color_space(mut raw)
     resolve_gradient_stops(mut raw, line_length)
@@ -1146,8 +1211,8 @@ priv fn expand_gradient_stops_range(stops: [GradientStop], repeating: bool, line
     out
 }
 
-priv fn expand_gradient_stops(stops: [GradientStop], repeating: bool, line_length: f64) -> Vec<GradientStop> {
-    expand_gradient_stops_range(stops, repeating, line_length, 1.0)
+priv fn expand_gradient_stops(w: PdfWriter, stops: [GradientStop], repeating: bool, line_length: f64) -> Vec<GradientStop> {
+    expand_gradient_stops_range(w, stops, repeating, line_length, 1.0)
 }
 
 priv fn emit_grad_fn2_obj(mut w: PdfWriter, c0_in: Color, c1_in: Color, is_alpha: bool) -> u32 {
@@ -1371,7 +1436,7 @@ priv fn emit_linear_gradient_shading(
         let k_max = f64_min(32.0, std.f64.ceil(max_t))
         let n_reps_f = k_max - k_min
         if n_reps_f > 1.0 && n_reps_f <= 64.0 && (k_min < 0.0 || k_max > 1.0) {
-            let base_stops = expand_gradient_stops(grad.stops.view_of(), false, line_length)
+            let base_stops = expand_gradient_stops(w, grad.stops.view_of(), false, line_length)
             let tiled: Vec<GradientStop> = Vec.with_capacity<GradientStop>(base_stops.len() * n_reps_f.to_u64() + 2u64)
             let n_reps = n_reps_f.to_u64()
             let prev_off = -1.0
@@ -1394,10 +1459,10 @@ priv fn emit_linear_gradient_shading(
             ]
             tiled
         } else {
-            expand_gradient_stops(grad.stops.view_of(), grad.repeating, line_length)
+            expand_gradient_stops(w, grad.stops.view_of(), grad.repeating, line_length)
         }
     } else {
-        expand_gradient_stops(grad.stops.view_of(), grad.repeating, line_length)
+        expand_gradient_stops(w, grad.stops.view_of(), grad.repeating, line_length)
     }
     if stops.len() < 2 { return .None }
     let fn_obj_id = emit_gradient_function(mut w, stops.view_of(), false)
@@ -1492,7 +1557,7 @@ priv fn emit_radial_gradient_shading(
         }
         let safe_r0 = if grad.r0 > 0.0 { grad.r0 } else { 0.0 }
         let reach = if grad.repeating { radial_repeat_reach(grad, m, safe_r0, rect, pad) } else { 1.0 }
-        let stops = expand_gradient_stops_range(grad.stops.view_of(), grad.repeating, grad.rx, reach)
+        let stops = expand_gradient_stops_range(w, grad.stops.view_of(), grad.repeating, grad.rx, reach)
         if stops.len() < 2 { return .None }
         let fn_obj_id = emit_gradient_function(mut w, stops.view_of(), false)
         let coords: [f64; 6] = [
@@ -1569,7 +1634,7 @@ priv fn emit_radial_gradient_shading(
     } else {
         1.0
     }
-    let stops = expand_gradient_stops_range(grad.stops.view_of(), grad.repeating, rx, max_t)
+    let stops = expand_gradient_stops_range(w, grad.stops.view_of(), grad.repeating, rx, max_t)
     if stops.len() < 2 { return .None }
     let cy_pdf = page_h - cy_td
     let fy_pdf = page_h - fy_td
@@ -1733,7 +1798,7 @@ priv fn emit_conic_gradient_shading(
     grad: ConicGradient,
 ) -> Option<ShadingResult> {
     if grad.stops.len() < 2 { return .None }
-    let stops = expand_gradient_stops(grad.stops.view_of(), grad.repeating, 1.0)
+    let stops = expand_gradient_stops(w, grad.stops.view_of(), grad.repeating, 1.0)
     if stops.len() < 2 { return .None }
     let cx_rel = if grad.cx_is_pct { grad.cx * rect.w } else { grad.cx }
     let cy_rel = if grad.cy_is_pct { grad.cy * rect.h } else { grad.cy }
@@ -1765,7 +1830,9 @@ priv fn emit_conic_gradient_shading(
     push_form_header(mut form_dict, rect.x, pdf_bottom, rect.x + rect.w, pdf_bottom + rect.h)
     push_key_ref(mut form_dict, " /Group << /Type /Group /S /Transparency /I true >> /Resources << /Shading << /SH0 ", sh_obj_id)
     b_str(mut form_dict, " >>")
-    push_default_cmyk(mut w, mut form_dict, stops[0].color.is_cmyk())
+    let print_use = PrintUse {}
+    print_use.add_color(stops[0].color)
+    push_print_resources(mut w, mut form_dict, print_use)
     b_str(mut form_dict, " >>")
     let form_body = std.bytes.of_str("/SH0 sh\n")
     let form_obj_id = pdf_add_stream_object(mut w, form_dict.view_of(), form_body.view_of(), false)
@@ -2405,7 +2472,8 @@ priv fn emit_gray_smask_image_rect(
     // Deduplicate identical masks across the document and always Flate-compress the 8-bit
     // binary SMask stream (matching PNG XObject behavior) so repeated shadows stay tiny.
     let (h1, h2) = hash_smask_bytes(mask_bytes)
-    let opaque = color.with_alpha(255u8)
+    let paint = w.process_color(color)
+    let opaque = paint.with_alpha(255u8)
     let cached_smask_id: u32 = 0u32
     let cached_img_id: u32 = 0u32
     for e in w.smask_cache {
@@ -2433,10 +2501,10 @@ priv fn emit_gray_smask_image_rect(
             pdf_add_stream_object(mut w, smask_dict.view_of(), mask_bytes, true)
         }
         let pixel: Vec<u8> = []
-        push_color_bytes(mut pixel, color)
+        push_color_bytes(mut pixel, paint)
         let img_dict = std.bytes.Bytes.with_capacity(160)
         push_img_header(mut img_dict, 1u64, 1u64)
-        b_str(mut img_dict, if color.is_cmyk() { " /ColorSpace /DeviceCMYK" } else { " /ColorSpace /DeviceRGB" })
+        b_str(mut img_dict, if paint.is_cmyk() { " /ColorSpace /DeviceCMYK" } else { " /ColorSpace /DeviceRGB" })
         push_key_ref(mut img_dict, " /BitsPerComponent 8 /SMask ", smask_id)
         let new_img_id = pdf_add_stream_object(mut w, img_dict.view_of(), pixel.view_of(), false)
         if w.smask_cache.len() < 512u64 {
@@ -4620,11 +4688,112 @@ priv fn get_or_emit_cmyk_icc(mut w: PdfWriter) -> u32 {
     w.cmyk_icc_id
 }
 
+priv fn PdfWriter.find_spot(w: PdfWriter, id: u32) -> Option<SpotInk> {
+    let i = w.spots.len()
+    // The last rule wins.
+    while i > 0u64 {
+        i -= 1u64
+        if w.spots[i].id == id { return .Some(w.spots[i].clone()) }
+    }
+    .None
+}
+
+// The color to paint a spot color with where only process colors can go (gradients, blurs).
+priv fn PdfWriter.process_color(w: PdfWriter, c: Color) -> Color {
+    if !c.is_spot() { return c }
+    let t = c.spot_tint()
+    let alt = if w.find_spot(c.spot_id()) is .Some(sp) { sp.alternate } else { Color.device_cmyk([0.0, 0.0, 0.0, 1.0], 255u8) }
+    if alt.is_cmyk() {
+        let ink: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        for i in 0..4u64 { ink[i] = alt.ink_at(i).to_f64() / 10000.0 * t }
+        return Color.device_cmyk(ink, c.a)
+    }
+    color_lerp_premul(Color.rgb(255u8, 255u8, 255u8), Color.rgb(alt.r, alt.g, alt.b), t).with_alpha(c.a)
+}
+
+// A color() without its @color-profile rule prints with the black ink.
+priv fn get_or_emit_spot(mut w: PdfWriter, id: u32) -> u32 {
+    for (spot_id, obj_id) in w.spot_objs {
+        if spot_id == id { return obj_id }
+    }
+    let sp = w.find_spot(id) ?? SpotInk { id, name: "Black", alternate: Color.device_cmyk([0.0, 0.0, 0.0, 1.0], 255u8) }
+    let b = std.bytes.Bytes.new()
+    b_str(mut b, "[/Separation ")
+    push_pdf_name(mut b, sp.name)
+    if !sp.alternate.is_cmyk() {
+        b_str(mut b, " /DeviceRGB << /FunctionType 2 /Domain [0 1] /N 1 /C0 [1 1 1] /C1 [")
+        push_rgb_triplet(mut b, sp.alternate)
+    } else {
+        if w.is_pdfa {
+            push_key_ref(mut b, " [/ICCBased ", get_or_emit_cmyk_icc(mut w))
+            b_str(mut b, "]")
+        } else {
+            b_str(mut b, " /DeviceCMYK")
+        }
+        b_str(mut b, " << /FunctionType 2 /Domain [0 1] /N 1 /C0 [0 0 0 0] /C1 [")
+        push_cmyk(mut b, sp.alternate)
+    }
+    b_str(mut b, "] >>]")
+    let obj_id = pdf_add_object(mut w, std.bytes.Bytes.into_vec(move b))
+    w.spot_objs.push((id, obj_id))
+    obj_id
+}
+
+priv fn get_or_emit_layer(mut w: PdfWriter, layer: PdfLayer) -> u32 {
+    let id = name_id(layer.name)
+    for l in w.layer_objs {
+        if l.id == id { return l.obj_id }
+    }
+    let b = std.bytes.Bytes.new()
+    b_str(mut b, "<< /Type /OCG /Name ")
+    push_pdf_text_string(mut b, layer.name)
+    if !layer.prints { b_str(mut b, " /Usage << /Print << /PrintState /OFF >> >>") }
+    b_str(mut b, " >>")
+    let obj_id = pdf_add_object(mut w, std.bytes.Bytes.into_vec(move b))
+    w.layer_objs.push(LayerObj { id, obj_id, prints: layer.prints })
+    obj_id
+}
+
+// Layers that don't print also start hidden: many print systems read only that state. PDF/A forbids /AS.
+priv fn push_layer_list(mut b: std.bytes.Bytes, w: PdfWriter) -> () {
+    if w.layer_objs.is_empty() { return }
+    let all: Vec<u32> = []
+    let off: Vec<u32> = []
+    for l in w.layer_objs {
+        all.push(l.obj_id)
+        if !l.prints { off.push(l.obj_id) }
+    }
+    push_obj_ref_array(mut b, " /OCProperties << /OCGs [", all.view_of())
+    push_obj_ref_array(mut b, " /D << /Name (Layers) /Order [", all.view_of())
+    if !off.is_empty() {
+        push_obj_ref_array(mut b, " /OFF [", off.view_of())
+        if !w.is_pdfa {
+            push_obj_ref_array(mut b, " /AS [<< /Event /Print /Category [/Print] /OCGs [", off.view_of())
+            b_str(mut b, " >>]")
+        }
+    }
+    b_str(mut b, " >> >>")
+}
+
 // PDF/A allows DeviceCMYK next to an sRGB output intent only if /DefaultCMYK gives it a profile.
-priv fn push_default_cmyk(mut w: PdfWriter, mut b: std.bytes.Bytes, uses_cmyk: bool) -> () {
-    if uses_cmyk && w.is_pdfa {
-        push_key_ref(mut b, " /ColorSpace << /DefaultCMYK [/ICCBased ", get_or_emit_cmyk_icc(mut w))
-        b_str(mut b, "] >>")
+priv fn push_print_resources(mut w: PdfWriter, mut b: std.bytes.Bytes, u: PrintUse) -> () {
+    if !u.inks.is_empty() && (w.is_pdfa || u.inks.len() > 1u64 || u.inks[0] != 0u32) {
+        b_str(mut b, " /ColorSpace <<")
+        if w.is_pdfa {
+            push_key_ref(mut b, " /DefaultCMYK [/ICCBased ", get_or_emit_cmyk_icc(mut w))
+            b_str(mut b, "]")
+        }
+        for id in u.inks {
+            if id != 0u32 { push_res_ref(mut b, " /S", id.to_u64(), get_or_emit_spot(mut w, id)) }
+        }
+        b_str(mut b, " >>")
+    }
+    if !u.layers.is_empty() {
+        b_str(mut b, " /Properties <<")
+        for l in u.layers {
+            push_res_ref(mut b, " /L", name_id(l.name).to_u64(), get_or_emit_layer(mut w, l))
+        }
+        b_str(mut b, " >>")
     }
 }
 
@@ -4638,7 +4807,7 @@ priv fn push_resources_dict(
     tr: PageResourceTracker,
 ) -> () {
     b_str(mut b, "<<")
-    push_default_cmyk(mut w, mut b, tr.uses_cmyk)
+    push_print_resources(mut w, mut b, tr.print_use)
     if tr.shared_font_dict_id != 0u32 {
         push_key_ref(mut b, " /Font ", tr.shared_font_dict_id)
     } else if !font_obj_ids.is_empty() || !tr.t3_obj_ids.is_empty() {
@@ -5033,32 +5202,29 @@ priv fn find_group_end(cmds: [DrawCommand], start_after: u64, end_idx: u64, is_b
     j
 }
 
-priv fn is_cmyk_paint(color: Option<Color>, linear: Option<LinearGradient>, radial: Option<RadialGradient>) -> bool {
-    if color is .Some(c) && c.is_cmyk() { return true }
-    if linear is .Some(g) && stops_use_cmyk(g.stops.view_of()) { return true }
-    radial is .Some(g) && stops_use_cmyk(g.stops.view_of())
-}
-
-priv fn stops_use_cmyk(stops: [GradientStop]) -> bool {
-    for s in stops {
-        if s.color.is_cmyk() { return true }
-    }
-    false
-}
-
 // Groups and masks have a tracker of their own, which sees the commands inside them.
-priv fn cmd_uses_cmyk(cmd: DrawCommand) -> bool {
+priv fn PrintUse.add_command(mut u: PrintUse, cmd: DrawCommand) -> () {
     match cmd {
         DrawCommand.FillRect { color, .. } | DrawCommand.FillBlurredRect { color, .. }
         | DrawCommand.FillBlurredInsetRect { color, .. } | DrawCommand.StrokeRect { color, .. }
-        | DrawCommand.DrawLine { color, .. } | DrawCommand.DrawTextDecoration { color, .. } => color.is_cmyk()
-        DrawCommand.FillLinearGradient { gradient, .. } => stops_use_cmyk(gradient.stops.view_of())
-        DrawCommand.FillRadialGradient { gradient, .. } => stops_use_cmyk(gradient.stops.view_of())
-        DrawCommand.FillConicGradient { gradient, .. } => stops_use_cmyk(gradient.stops.view_of())
-        DrawCommand.DrawText { run } => run.color.is_cmyk() || is_cmyk_paint(run.stroke_color, .None, .None)
-        DrawCommand.DrawPath { path } => is_cmyk_paint(path.fill_color, path.fill_gradient, path.fill_radial_gradient)
-            || is_cmyk_paint(path.stroke_color, path.stroke_gradient, path.stroke_radial_gradient)
-        _ => false
+        | DrawCommand.DrawLine { color, .. } | DrawCommand.DrawTextDecoration { color, .. } => u.add_color(color)
+        DrawCommand.FillLinearGradient { gradient, .. } => u.add_stops(gradient.stops.view_of())
+        DrawCommand.FillRadialGradient { gradient, .. } => u.add_stops(gradient.stops.view_of())
+        DrawCommand.FillConicGradient { gradient, .. } => u.add_stops(gradient.stops.view_of())
+        DrawCommand.DrawText { run } => {
+            u.add_color(run.color)
+            if run.stroke_color is .Some(c) { u.add_color(c) }
+        }
+        DrawCommand.DrawPath { path } => {
+            if path.fill_color is .Some(c) { u.add_color(c) }
+            if path.stroke_color is .Some(c) { u.add_color(c) }
+            if path.fill_gradient is .Some(g) { u.add_stops(g.stops.view_of()) }
+            if path.stroke_gradient is .Some(g) { u.add_stops(g.stops.view_of()) }
+            if path.fill_radial_gradient is .Some(g) { u.add_stops(g.stops.view_of()) }
+            if path.stroke_radial_gradient is .Some(g) { u.add_stops(g.stops.view_of()) }
+        }
+        DrawCommand.BeginLayer { name, prints } => u.add_layer(name, prints)
+        _ => {}
     }
 }
 
@@ -5083,7 +5249,7 @@ priv fn emit_draw_commands_range(
 ) -> () {
     let i = start_idx
     while i < end_idx {
-        if !tr.uses_cmyk && cmd_uses_cmyk(cmds[i]) { tr.uses_cmyk = true }
+        tr.print_use.add_command(cmds[i])
         let artifact = tr.tagged && !tr.in_figure && match cmds[i] {
             DrawCommand.FillRect { .. } | DrawCommand.FillBlurredRect { .. }
             | DrawCommand.FillBlurredInsetRect { .. } | DrawCommand.StrokeRect { .. }
@@ -5111,6 +5277,15 @@ priv fn emit_draw_commands_range(
                     b_str(mut s, "EMC\n")
                     tr.in_figure = false
                 }
+            }
+            DrawCommand.BeginLayer { name, .. } => {
+                end_text_if_open(mut st, mut s)
+                push_key_u64(mut s, "/OC /L", name_id(name).to_u64())
+                b_str(mut s, " BDC\n")
+            }
+            DrawCommand.EndLayer => {
+                end_text_if_open(mut st, mut s)
+                b_str(mut s, "EMC\n")
             }
             DrawCommand.SaveState => {
                 tr.ctm_stack.push(tr.ctm)
@@ -5467,7 +5642,7 @@ pub struct CompressedPage {
     pub stream_compressed: bool
     pub partial_zlib: PartialZlibState
     pub gs_alphas: Vec<(u16, u16)>
-    pub uses_cmyk: bool = false
+    print_use: PrintUse = PrintUse {}
     pub fallback_commands: Vec<DrawCommand>
     pub links: Vec<LinkAnnotation>
 }
@@ -5517,7 +5692,7 @@ pub fn PageStreamEncoder.begin_page(mut enc: PageStreamEncoder, fonts_reg: FontR
     enc.tr.ctm = Matrix2D.identity()
     enc.tr.ctm_stack.truncate(0u64)
     enc.tr.defer_gs_objects = true
-    enc.tr.uses_cmyk = false
+    enc.tr.print_use = PrintUse {}
     enc.stream_state = PdfStreamState.unknown()
     enc.raw_buf.clear()
 }
@@ -5553,7 +5728,7 @@ priv fn emit_fill_rect_fast_impl(
         end_text_if_open(mut stream_state, mut raw_buf)
         b_str(mut raw_buf, "/Artifact BMC\n")
     }
-    if color.is_cmyk() { tr.uses_cmyk = true }
+    tr.print_use.add_color(color)
     emit_fill_rect_solid(
         mut w,
         mut tr,
@@ -5615,7 +5790,7 @@ priv fn emit_pool_run_fast_impl(
         push_num_8(mut raw_buf, sk_f)
         b_str(mut raw_buf, " cm\n")
     }
-    if rs.color.is_cmyk() { tr.uses_cmyk = true }
+    tr.print_use.add_color(rs.color)
     set_fill_color_tracked(mut stream_state, mut raw_buf, rs.color)
     ensure_text_font(mut stream_state, mut raw_buf, fid, rs.font_size.to_f64())
     if tr.tagged { begin_mark(mut tr, mut raw_buf, r.tag_id) }
@@ -5758,7 +5933,7 @@ pub fn PageStreamEncoder.finish_into_sw(
     } else {
         []
     }
-    if enc.tr.uses_cmyk { sw.res_tr.uses_cmyk = true }
+    sw.res_tr.print_use.merge(enc.tr.print_use)
     if enc.tr.tagged {
         sw.page_owners = std.mem.take(mut enc.tr.owners)
         sw.tagged = true
@@ -5810,7 +5985,7 @@ priv fn finish_page_impl(
         stream_compressed: compress
         partial_zlib: partial
         gs_alphas: move gs_alphas
-        uses_cmyk: enc.tr.uses_cmyk
+        print_use: std.mem.replace(mut enc.tr.print_use, PrintUse {})
         fallback_commands: []
         links
     }
@@ -5849,7 +6024,7 @@ pub fn PageStreamEncoder.append_overlay_and_close(
     }
     if !cmds.is_empty() {
         enc_emit_cmds_simple(mut enc, page.width, page.height, mut cmds, page.stream_compressed, true)
-        if enc.tr.uses_cmyk { page.uses_cmyk = true }
+        page.print_use.merge(enc.tr.print_use)
         let prev_gs = page.gs_alphas.len()
         for gi in prev_gs..enc.tr.gs_list.len() {
             page.gs_alphas.push((enc.tr.gs_list[gi].ca_milli, enc.tr.gs_list[gi].cap_milli))
@@ -6373,6 +6548,7 @@ priv fn build_catalog_dict_bytes(
     output_intent_icc_id: u32,
     names_id: Option<u32>,
     af_ids: [u32],
+    w: PdfWriter,
 ) -> Vec<u8> {
     let cat_b = std.bytes.Bytes.new()
     push_key_ref(mut cat_b, "<< /Type /Catalog /Pages ", pages_id)
@@ -6391,6 +6567,7 @@ priv fn build_catalog_dict_bytes(
         tag_ref(mut cat_b, root)
         b_str(mut cat_b, " /ViewerPreferences << /DisplayDocTitle true >>")
     }
+    push_layer_list(mut cat_b, w)
     push_opt_info_field(mut cat_b, " /Lang ", lang)
     b_str(mut cat_b, " >>")
     std.bytes.Bytes.into_vec(move cat_b)
@@ -6719,6 +6896,7 @@ pub fn StreamingPdfWriter.set_tags(mut sw: StreamingPdfWriter, move tags: TagTre
 
 pub fn StreamingPdfWriter.set_standard_config(mut sw: StreamingPdfWriter, move cfg: PdfStandardConfig) -> () {
     sw.w.is_pdfa = cfg.standard.is_pdfa()
+    if !cfg.spots.is_empty() { sw.w.spots = cfg.spots.clone() }
     sw.std_cfg = move cfg
 }
 
@@ -6845,7 +7023,7 @@ priv fn sw_write_page_impl(
         push_key_ref(mut sw.out, " /Resources << /Font ", sw.font_dict_id)
         push_key_ref(mut sw.out, " /XObject ", sw.xobj_dict_id)
         push_res_section(mut sw.out, " /ExtGState <<", " /GS", page_gs_ids.view_of())
-        push_default_cmyk(mut sw.w, mut sw.out, sw.res_tr.uses_cmyk)
+        push_print_resources(mut sw.w, mut sw.out, sw.res_tr.print_use)
         b_str(mut sw.out, " >>")
     }
     if sw.std_cfg.standard.is_pdfa() {
@@ -7141,7 +7319,7 @@ priv fn sw_emit_fonts_and_images(
     push_res_section(mut rb, " /ExtGState <<", " /GS", sw.res_tr.gs_obj_ids.view_of())
     push_res_section(mut rb, " /Shading <<", " /SH", sw.res_tr.shading_obj_ids.view_of())
     push_res_section(mut rb, " /Pattern <<", " /P", sw.res_tr.pattern_obj_ids.view_of())
-    push_default_cmyk(mut sw.w, mut rb, sw.res_tr.uses_cmyk)
+    push_print_resources(mut sw.w, mut rb, sw.res_tr.print_use)
     b_str(mut rb, " >>")
     pdf_set_object(mut sw.w, sw.resources_id, std.bytes.Bytes.into_vec(move rb))
     sw_flush_objs(mut sw)
@@ -7228,6 +7406,7 @@ pub fn StreamingPdfWriter.write_trailer_and_eof_with_named(
             output_intent_icc_id,
             names_id,
             af_ids.view_of(),
+            sw.w,
         ),
     )
     sw_flush_objs(mut sw)
@@ -7329,7 +7508,7 @@ priv fn write_pdf_with_tags(
     sw.set_tags(move tags)
     sw.set_standard_config(move std_cfg)
     for page in pages {
-        if page.uses_cmyk { sw.res_tr.uses_cmyk = true }
+        sw.res_tr.print_use.merge(page.print_use)
     }
     let (font_res_ids, font_obj_ids, img_res_ids, img_obj_ids) = sw_emit_fonts_and_images(
         mut sw,

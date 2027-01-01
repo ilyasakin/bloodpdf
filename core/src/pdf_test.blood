@@ -2837,3 +2837,62 @@ test "PDF/A gives device-cmyk() a profile through /DefaultCMYK" {
     let rgb = render_uncompressed("<div style='background:red;height:20pt'></div>", PdfStandard.PdfA2b)
     assert !bytes_contains_ascii(rgb.view_of(), "/DefaultCMYK")
 }
+
+const CUT_RULE: str = "<style>@color-profile --cut { separation: 'CutContour 1'; alternate: device-cmyk(0 1 0 0) } @color-profile --gold { separation: 'Gold'; alternate: #c80 }</style>"
+
+test "color(--name) paints a spot color as a Separation" {
+    let html = """
+    <svg width="40" height="40"><rect width="30" height="30" fill="none" stroke="color(--cut 1)"/></svg>
+    <p style="color:color(--Gold 50%)">Text</p>
+    <div style="background:color(--cut 25% / 50%);height:20pt"></div>
+    """
+    let pdf = render_uncompressed("$CUT_RULE$html")
+    let cut = name_id("--cut")
+    let gold = name_id("--gold")
+    assert bytes_contains_ascii(pdf.view_of(), "/S$cut CS 1 SCN\n")
+    assert bytes_contains_ascii(pdf.view_of(), "/S$gold cs 0.5 scn\n")
+    assert bytes_contains_ascii(pdf.view_of(), "/S$cut cs 0.25 scn\n")
+    assert bytes_contains_ascii(pdf.view_of(), "[/Separation /CutContour#201 /DeviceCMYK << /FunctionType 2 /Domain [0 1] /N 1 /C0 [0 0 0 0] /C1 [0 1 0 0] >>]")
+    assert bytes_contains_ascii(pdf.view_of(), "[/Separation /Gold /DeviceRGB << /FunctionType 2 /Domain [0 1] /N 1 /C0 [1 1 1] /C1 [")
+    assert bytes_contains_ascii(pdf.view_of(), "/ColorSpace << /S")
+}
+
+test "a spot color without its rule prints with the black ink" {
+    let pdf = render_uncompressed("<p style='color:color(--nope 1)'>Text</p>")
+    assert bytes_contains_ascii(pdf.view_of(), "[/Separation /Black /DeviceCMYK")
+}
+
+test "a gradient of a spot color uses its alternate color" {
+    let pdf = render_uncompressed("$CUT_RULE<div style='height:40pt;background:linear-gradient(color(--cut 1), color(--cut 0))'></div>")
+    assert bytes_contains_ascii(pdf.view_of(), "/ColorSpace /DeviceCMYK")
+    assert bytes_contains_ascii(pdf.view_of(), "/C0 [0 1 0 0] /C1 [0 0 0 0]")
+}
+
+test "PDF/A gives the alternate color of a spot color a profile" {
+    let pdf = render_uncompressed("$CUT_RULE<div style='height:40pt;background:color(--cut 1)'></div>", PdfStandard.PdfA2b)
+    assert bytes_contains_ascii(pdf.view_of(), "[/Separation /CutContour#201 [/ICCBased ")
+}
+
+test "Inkscape layers become PDF layers" {
+    let svg = """
+    <svg width="40" height="40" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape">
+      <g inkscape:groupmode="layer" inkscape:label="Art"><rect width="9" height="9"/></g>
+      <g inkscape:groupmode="layer" inkscape:label="Guides" data-print="false" opacity="0.5"><rect width="9" height="9"/></g>
+      <g inkscape:label="Plain group"><rect width="9" height="9"/></g>
+    </svg>
+    """
+    let pdf = render_uncompressed("$svg$svg")
+    let art = name_id("Art")
+    let guides = name_id("Guides")
+    assert bytes_contains_ascii(pdf.view_of(), "/OC /L$art BDC\n")
+    assert bytes_contains_ascii(pdf.view_of(), "/OC /L$guides BDC\n")
+    assert bytes_contains_ascii(pdf.view_of(), "/Properties << /L")
+    assert bytes_contains_ascii(pdf.view_of(), "<< /Type /OCG /Name (Art) >>")
+    assert bytes_contains_ascii(pdf.view_of(), "<< /Type /OCG /Name (Guides) /Usage << /Print << /PrintState /OFF >> >> >>")
+    assert bytes_contains_ascii(pdf.view_of(), "/AS [<< /Event /Print")
+    assert !bytes_contains_ascii(pdf.view_of(), "Plain group")
+    let pdfa = render_uncompressed(svg, PdfStandard.PdfA2b)
+    assert bytes_contains_ascii(pdfa.view_of(), "/OFF [")
+    assert !bytes_contains_ascii(pdfa.view_of(), "/AS [")
+    assert !bytes_contains_ascii(render_uncompressed("<p>Text</p>").view_of(), "/OCProperties")
+}

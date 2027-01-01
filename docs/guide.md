@@ -12,10 +12,12 @@ For **PDF/A-2**, **PDF/A-3 (Factur-X / ZUGFeRD / XRechnung)**, **PDF/UA-1**, and
 2. [Headers & Footers on Every Page](#headers--footers-on-every-page)
 3. [Print Scale (`--scale`)](#print-scale---scale)
 4. [CMYK Colours (`device-cmyk()`)](#cmyk-colours-device-cmyk)
-5. [Colour Emoji (COLR v0 / CPAL & `ccmp`)](#colour-emoji-colr-v0--cpal--ccmp)
-6. [Presentation MathML (`<math>`)](#presentation-mathml-math)
-7. [Tagged PDFs](#tagged-pdfs)
-8. [Performance & Memory Tuning](#performance--memory-tuning)
+5. [Spot Colours (`@color-profile`)](#spot-colours-color-profile)
+6. [PDF Layers](#pdf-layers)
+7. [Colour Emoji (COLR v0 / CPAL & `ccmp`)](#colour-emoji-colr-v0--cpal--ccmp)
+8. [Presentation MathML (`<math>`)](#presentation-mathml-math)
+9. [Tagged PDFs](#tagged-pdfs)
+10. [Performance & Memory Tuning](#performance--memory-tuning)
 
 ---
 
@@ -133,6 +135,44 @@ h1 { color: device-cmyk(0 0 0 1); }                     /* black ink only */
 - **Gradients:** a gradient is painted in CMYK if all its visible stops are `device-cmyk()`, otherwise in RGB.
 - **RGB fallback:** `color-mix()`, `filter` and the shades of `groove`, `ridge`, `inset` and `outset` borders are computed in sRGB, from the naive conversion that CSS Color 5 defines.
 - **PDF/A:** the output intent stays sRGB, and a generic CMYK profile (`/DefaultCMYK`) says how to show the inks. The ink amounts don't change.
+
+---
+
+## Spot Colours (`@color-profile`)
+
+Cutting, foil and white ink often need a named ink of their own. Name it in an `@color-profile` rule, then use it with `color()` wherever CSS or SVG takes a colour. It goes into the PDF as a `/Separation`:
+
+```html
+<style>
+  @color-profile --cut {
+    separation: "CutContour";            /* the name that the printer or cutter looks for */
+    alternate: device-cmyk(0 1 0 0);     /* how a screen or a proof shows it */
+  }
+</style>
+<svg width="200" height="100">
+  <rect x="5" y="5" width="190" height="90" fill="none" stroke="color(--cut 1)" stroke-width="0.25" />
+</svg>
+```
+
+- **Tint:** the number is the amount of ink, from `0` to `1` or in percent, with an optional alpha: `color(--cut 50% / 0.5)`.
+- **Not in the CSS standard:** the `separation` and `alternate` descriptors are specific to bloodpdf. `alternate` takes any RGB or CMYK colour, and is black without it.
+- **Gradients and blurred shadows** use the alternate colour. `color-mix()`, `filter` and the shades of 3D borders use a grey.
+- **Missing rule:** a `color(--name)` without its `@color-profile` rule prints with the black ink. Names ignore case.
+
+---
+
+## PDF Layers
+
+The layers of an Inkscape drawing become PDF layers (optional content groups) that a viewer or a print system can switch on and off. In any inline `<svg>`, mark a group the same way:
+
+```html
+<g inkscape:groupmode="layer" inkscape:label="Artwork">...</g>
+<g inkscape:groupmode="layer" inkscape:label="Guides" data-print="false">...</g>
+```
+
+- **`data-print="false"`** makes a layer that doesn't print. It also starts hidden, because many print systems read only that state.
+- **Same name, same layer:** groups with the same label share one layer across the document. The first one decides if it prints.
+- HTML elements can't be layers, but an `<svg>` can cover the page.
 
 ---
 
