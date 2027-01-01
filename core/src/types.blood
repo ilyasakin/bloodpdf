@@ -1743,6 +1743,7 @@ pub struct PageMarginBox {
     pub white_space: WhiteSpace = WhiteSpace.Normal
     pub text_transform: TextTransform = TextTransform.None
     pub border_radius: CornerRadii = CornerRadii.zero()
+    pub direction: Direction = Direction.Ltr
 }
 
 pub struct PageFootnoteArea {

@@ -5118,3 +5118,23 @@ test "test_reg182_painted_body_large_top_margin_not_clipped_off_page" {
         assert pos.len() == 1u64 && pos[0].1 > 0.0 && pos[0].1 < 300.0
     }
 }
+
+test "engine margin box text draws each character with the first font of the family that has it" {
+    // "MbSans" is a Latin face and an Arabic face registered under one family name, the way
+    // hosts register a script fallback. A margin box used to shape its whole text with the
+    // first face: "no glyph for U+0628 / U+0644 / U+0627".
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    let ok = try {
+        let _ = fonts.register_ttf_owned(FontInput { family: "MbSans", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf() })?
+        let _ = fonts.register_ttf_owned(FontInput { family: "MbSans", weight: 400, style: FontStyle.Normal, data: font_test_build_arabic_ot_ttf() })?
+        true
+    } catch { PdfError { .. } => false }
+    assert ok
+    let html = "<html><head><style>@page { margin: 15mm; @bottom-right { content: \"AV بلا\"; font-family: MbSans; font-size: 9px; } @top-left { content: \"AV بلا AV\"; font-family: MbSans; } }</style></head><body style=\"font-family: MbSans\"><p>AV</p></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf_with_registries(html, opts, mut fonts, mut imgs)
+    assert res.page_count == 1u32
+    assert res.warnings.is_empty()
+}

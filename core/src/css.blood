@@ -4312,6 +4312,7 @@ priv fn css_compute_margin_box(kind: MarginBoxKind, move decls: Vec<CssDeclarati
         word_spacing: s.word_spacing
         white_space: s.white_space
         text_transform: s.text_transform
+        direction: s.direction
         color: s.color
         text_align: match s.text_align {
             TextAlign.Start => if s.direction == Direction.Rtl { TextAlign.Right } else { TextAlign.Left }

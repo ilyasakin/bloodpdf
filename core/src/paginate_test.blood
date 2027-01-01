@@ -14,6 +14,11 @@ priv fn pt_approx(a: f64, b: f64, eps: f64) -> bool {
 }
 
 priv fn pt_run_paginate(html: str, options: RenderOptions) -> PaginationOutput {
+    let fonts = FontRegistry.new()
+    pt_run_paginate_with_fonts(html, options, mut fonts)
+}
+
+priv fn pt_run_paginate_with_fonts(html: str, options: RenderOptions, mut fonts: FontRegistry) -> PaginationOutput {
     let dom = parse_html(html)
     let init_vw = if options.landscape && options.page_width < options.page_height { options.page_height } else { options.page_width }
     let init_vh = if options.landscape && options.page_width < options.page_height { options.page_width } else { options.page_height }
@@ -43,7 +48,6 @@ priv fn pt_run_paginate(html: str, options: RenderOptions) -> PaginationOutput {
     }
     let styled = compute_styles(dom, sheet, viewport_w, viewport_h)
     let title = dom.meta.title.clone()
-    let fonts = FontRegistry.new()
     let lo = layout_document_with_pages(
         move dom,
         move styled,
@@ -6359,4 +6363,114 @@ test "test_ghsa2_merge_sort_grid_and_z_order" {
         move root, [], move sp, move ep, move rp, [], parse_stylesheet(""), opts, "", mut fonts, [],
     )
     assert out_g.pages.len() >= 120u64 && out_g.pages.len() <= 400u64
+}
+
+// Text runs on a page whose baseline lies in [y0, y1), in drawing order.
+priv fn pt_page_runs_in_band(page: PageDisplayList, y0: f64, y1: f64) -> Vec<TextRun> {
+    let out: Vec<TextRun> = []
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.DrawText { run } => {
+                if run.y >= y0 && run.y < y1 {
+                    out.push(run.clone())
+                }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+// "MbSans": a Latin face (A V space ...) and an Arabic face (U+0628 U+0644 U+0627) under one
+// family name, the way hosts register a script fallback.
+priv fn pt_mb_fonts(mut fonts: FontRegistry) -> bool {
+    try {
+        let _ = fonts.register_ttf_owned(FontInput { family: "MbSans", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf() })?
+        let _ = fonts.register_ttf_owned(FontInput { family: "MbSans", weight: 400, style: FontStyle.Normal, data: font_test_build_arabic_ot_ttf() })?
+        true
+    } catch { PdfError { .. } => false }
+}
+
+test "paginate margin box text is reordered by bidi" {
+    let fonts = FontRegistry.new()
+    assert pt_mb_fonts(mut fonts)
+    let html = """
+    <html><head><style>
+      @page {
+        size: 400pt 300pt;
+        margin: 30pt;
+        @bottom-left { content: "AV بل لا"; font-family: MbSans; font-size: 12pt; }
+      }
+    </style></head><body style="font-family: MbSans"><p>AV</p></body></html>
+    """
+    let out = pt_run_paginate_with_fonts(html, RenderOptions.default(), mut fonts)
+    assert out.pages.len() == 1u64
+    // "AV" then the two Arabic words as one right-to-left run: the second word (لا) is drawn
+    // first, then the space, then the first word (بل).
+    let foot = pt_page_runs_in_band(out.pages[0], 270.0, 300.0)
+    let texts: Vec<str> = []
+    for r in foot { texts.push(text_strip_format_ignorables(r.text)) }
+    assert texts.len() == 4u64
+    assert texts[0] == "AV "
+    assert texts[1] == "لا" && foot[1].font_id == 15u32
+    assert texts[2] == " "
+    assert texts[3] == "بل" && foot[3].font_id == 15u32
+    for k in 1..foot.len() {
+        assert pt_approx(foot[k].x, foot[k - 1].x + foot[k - 1].width, 0.01)
+        assert foot[k].y == foot[0].y
+    }
+}
+
+test "paginate margin box with direction rtl orders its runs right to left" {
+    let fonts = FontRegistry.new()
+    assert pt_mb_fonts(mut fonts)
+    let html = """
+    <html><head><style>
+      @page {
+        size: 400pt 300pt;
+        margin: 30pt;
+        @bottom-left { content: "AV بلا"; direction: rtl; text-align: start; font-family: MbSans; font-size: 12pt; }
+      }
+    </style></head><body style="font-family: MbSans"><p>AV</p></body></html>
+    """
+    let out = pt_run_paginate_with_fonts(html, RenderOptions.default(), mut fonts)
+    let foot = pt_page_runs_in_band(out.pages[0], 270.0, 300.0)
+    // RTL paragraph: "AV" (level 2) is the first logical run, so it sits at the right end;
+    // the space (level 1) and the Arabic run follow it to the left.
+    assert foot.len() == 3u64
+    assert foot[0].font_id == 15u32 && text_has_rtl_chars(foot[0].text)
+    assert foot[1].text == " " && foot[1].font_id == 14u32
+    assert foot[2].text == "AV" && foot[2].font_id == 14u32
+    assert pt_approx(foot[1].x, foot[0].x + foot[0].width, 0.01)
+    assert pt_approx(foot[2].x, foot[1].x + foot[1].width, 0.01)
+    // text-align: start in an RTL box is its right edge
+    assert foot[2].x + foot[2].width > 300.0
+}
+
+test "paginate margin box text keeps font-variant-numeric through bidi and font fallback" {
+    // "Digits" has 600-unit tnum forms of its proportional digits ("1111" is 14.4pt at 10pt,
+    // 24pt tabular). Margin box runs are shaped per bidi level and font run, and each run has
+    // to be shaped with the box's font-variant-numeric.
+    let fonts = FontRegistry.new()
+    let ok = try {
+        let _ = fonts.register_ttf_owned(FontInput { family: "Digits", weight: 400, style: FontStyle.Normal, data: font_test_build_digits_ttf(true) })?
+        true
+    } catch { PdfError { .. } => false }
+    assert ok
+    let html = """
+    <html><head><style>
+      @page {
+        size: 400pt 300pt;
+        margin: 30pt;
+        @bottom-left { content: "1111"; font-family: Digits; font-size: 10pt; font-variant-numeric: tabular-nums; }
+        @bottom-right { content: "1111"; font-family: Digits; font-size: 10pt; }
+      }
+    </style></head><body style="font-family: Digits"><p>A</p></body></html>
+    """
+    let out = pt_run_paginate_with_fonts(html, RenderOptions.default(), mut fonts)
+    let foot = pt_page_runs_in_band(out.pages[0], 270.0, 300.0)
+    assert foot.len() == 2u64
+    let (left, right) = if foot[0].x < foot[1].x { (foot[0].clone(), foot[1].clone()) } else { (foot[1].clone(), foot[0].clone()) }
+    assert pt_approx(left.width, 24.0, 0.01)
+    assert pt_approx(right.width, 14.4, 0.01)
 }
