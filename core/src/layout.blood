@@ -28180,6 +28180,40 @@ pub fn lazy_table_reload_block_batch(
     lazy.after_styles = move after_styles
 }
 
+// Whether element `id` is a table footer group (a <tfoot>, or display: table-footer-group) that
+// is not display: none.
+priv fn dom_is_footer_group(dom: DomTree, id: u32, node_style: [u32], styles: [ComputedStyle]) -> bool {
+    if dom.nodes[id.to_u64()].kind != NodeKind.Element {
+        return false
+    }
+    let sid = if id.to_u64() < node_style.len() { node_style[id.to_u64()].to_u64() } else { 0u64 }
+    let disp = if sid < styles.len() { styles[sid].display } else { Display.Block }
+    disp != Display.None && (dom.node_tag_is(id, "tfoot") || disp == Display.TableFooterGroup)
+}
+
+// A footer group after streamed <tbody> `tbody_id` that was parsed before the rows (node ids
+// below `min_node_id`) was put there by the parser (StreamingHtmlParser.inject_footer_group) and
+// is laid out and tagged with the table: its copy in the document, the first footer group after
+// the <tbody> parsed at the end, is left out. That copy's node id, or DOM_NONE.
+pub fn dom_skipped_tail_footer(dom: DomTree, tbody_id: u32, min_node_id: u32, node_style: [u32], styles: [ComputedStyle]) -> u32 {
+    if tbody_id.to_u64() >= dom.nodes.len() {
+        return DOM_NONE
+    }
+    let injected = false
+    let sib = dom.next_sibling(tbody_id)
+    while sib != DOM_NONE {
+        if sib < min_node_id {
+            if dom_is_footer_group(dom, sib, node_style, styles) {
+                injected = true
+            }
+        } else if injected && dom_is_footer_group(dom, sib, node_style, styles) {
+            return sib
+        }
+        sib = dom.next_sibling(sib)
+    }
+    DOM_NONE
+}
+
 // At EOF of a streaming table (possibly inside nested block wrappers), lay out trailing <tfoot>
 // and trailing siblings at every ancestor wrapper level from `table_id` up to `body`!
 pub fn lazy_table_layout_eof_tail_wrapped(
@@ -28210,17 +28244,22 @@ pub fn lazy_table_layout_eof_tail_wrapped(
     let num_cols = lazy.sections[sec_idx].col_w.len()
     let table_id = state.dom.node_parent(tbody_id) ?? DOM_NONE
     if table_id != DOM_NONE {
+        // The footer group's copy in the document, left out (dom_skipped_tail_footer).
+        let skip_id = dom_skipped_tail_footer(
+            state.dom, tbody_id, min_node_id, state.styled.node_style.view_of(), state.styled.pool.styles.view_of(),
+        )
         let sib = state.dom.next_sibling(tbody_id)
         while sib != DOM_NONE {
             if sib >= min_node_id && state.dom.nodes[sib.to_u64()].kind == NodeKind.Element {
                 let s_sid = state.styled.node_style_id(sib)
                 let s_st = state.styled.pool.styles[s_sid.to_u64()]
-                if s_st.display != Display.None && (
-                    state.dom.node_tag_is(sib, "tfoot")
-                    || s_st.display == Display.TableFooterGroup
-                    || state.dom.node_tag_is(sib, "tbody")
-                    || s_st.display == Display.TableRowGroup
-                ) {
+                let is_footer = s_st.display != Display.None
+                    && (state.dom.node_tag_is(sib, "tfoot") || s_st.display == Display.TableFooterGroup)
+                let is_body = s_st.display != Display.None
+                    && (state.dom.node_tag_is(sib, "tbody") || s_st.display == Display.TableRowGroup)
+                if sib == skip_id {
+                    // Laid out with the table already.
+                } else if is_footer || is_body {
                     let tr_ids: Vec<u32> = []
                     let rk = state.dom.first_child(sib)
                     while rk != DOM_NONE {

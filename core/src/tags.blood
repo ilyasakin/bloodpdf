@@ -331,6 +331,13 @@ priv fn tag_same_paint_layer(a: ComputedStyle, b: ComputedStyle) -> bool {
 pub fn TagTree.append_dom(
     mut tree: TagTree, mut dom: DomTree, start: u64, pool: StylePool, node_style: [u32],
 ) -> () {
+    tree.append_dom_skipping(mut dom, start, pool, node_style, DOM_NONE)
+}
+
+// Like append_dom, but element `skip` and its content are left out (an artifact).
+pub fn TagTree.append_dom_skipping(
+    mut tree: TagTree, mut dom: DomTree, start: u64, pool: StylePool, node_style: [u32], skip: u32,
+) -> () {
     let first_tag = tree.nodes.len()
     let open_spans = false
     let last_text = 0u32
@@ -350,7 +357,7 @@ pub fn TagTree.append_dom(
         }
         // The HTML builder appends parents before children. Zero propagates
         // through an entire artifact subtree, including across batch boundaries.
-        if n.kind == NodeKind.Comment || n.parent.to_u64() >= i { continue }
+        if n.kind == NodeKind.Comment || n.parent.to_u64() >= i || i == skip.to_u64() { continue }
         let parent = dom.nodes[n.parent.to_u64()].pdf_tag_id
         if parent == 0u32 || parent.to_u64() >= tree.nodes.len() { continue }
         if n.is_svg && dom.nodes[n.parent.to_u64()].is_svg { continue }

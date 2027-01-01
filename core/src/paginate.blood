@@ -17485,6 +17485,19 @@ pub fn StreamingPaginatorSession.tag_batch(
     }
 }
 
+// The last batch (from node `start`, the end of the document): tagged like tag_batch, without
+// the copy of a footer group the parser already put before the rows of <tbody> `tbody_id`
+// (dom_skipped_tail_footer), which is tagged with the table.
+pub fn StreamingPaginatorSession.tag_eof_batch(
+    sess: StreamingPaginatorSession, mut tags: TagTree, mut dom: DomTree,
+    start: u32, tbody_id: u32, css: CssStyleSession,
+) -> () {
+    if sess.p.options.tagged {
+        let skip = dom_skipped_tail_footer(dom, tbody_id, start, css.node_style.view_of(), sess.p.style_pool.styles.view_of())
+        tags.append_dom_skipping(mut dom, start.to_u64(), sess.p.style_pool, css.node_style.view_of(), skip)
+    }
+}
+
 pub fn StreamingPaginatorSession.load_batch(
     mut sess: StreamingPaginatorSession,
     move dom: DomTree,

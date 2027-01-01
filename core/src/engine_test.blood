@@ -5118,3 +5118,159 @@ test "test_reg182_painted_body_large_top_margin_not_clipped_off_page" {
         assert pos.len() == 1u64 && pos[0].1 > 0.0 && pos[0].1 < 300.0
     }
 }
+
+priv fn engine_test_streamed_tfoot_table(n_rows: u64, css: str, foot: str) -> str {
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<html><head><style>")
+    sb.push_str(css)
+    sb.push_str("</style></head><body><table><thead><tr><th>H</th><th>V</th></tr></thead><tbody>")
+    for i in 1..(n_rows + 1u64) {
+        sb.push_str("<tr><td>R")
+        sb.push_u64(i)
+        sb.push_str("</td><td>V</td></tr>")
+    }
+    sb.push_str("</tbody>")
+    sb.push_str(foot)
+    sb.push_str("</table><p>TAILMARKER</p></body></html>")
+    sb.into_str_lossy()
+}
+
+test "engine repeats a tfoot written after a long streamed tbody on every page" {
+    // From 128 rows a <tbody> streams, and a <tfoot> after it in the document is only parsed
+    // at the end: it was drawn once, after the last row. The parser now finds its source in the
+    // buffered input when the <tbody> starts to stream and parses it before the rows, so it
+    // ends every page like Chrome's.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let css_list = ["", "table{border-collapse:collapse}td,th{border:1px solid #000}tfoot td{border-top:3px solid red}"]
+    for css in css_list {
+        for n in [128u64, 300u64] {
+            let html = engine_test_streamed_tfoot_table(n, css, "<tfoot><tr><td>FOOTA</td><td>x</td></tr><tr><td>FOOTB &amp; &lt;b&gt;</td><td>y</td></tr></tfoot>")
+            let res = render_html_to_pdf(html, opts)
+            assert res.page_count >= 3u32
+            assert engine_test_count_ascii(res.pdf_bytes.view_of(), "FOOTA") == res.page_count
+            assert engine_test_count_ascii(res.pdf_bytes.view_of(), "FOOTB") == res.page_count
+            assert engine_test_count_ascii(res.pdf_bytes.view_of(), "TAILMARKER") == 1u32
+        }
+    }
+    // Only the first footer group is the table's footer: a second <tfoot> is drawn once.
+    let html2 = engine_test_streamed_tfoot_table(300u64, "", "<tfoot><tr><td>FOOTA</td><td>x</td></tr></tfoot><tfoot><tr><td>FOOTC</td><td>z</td></tr></tfoot>")
+    let res2 = render_html_to_pdf(html2, opts)
+    assert engine_test_count_ascii(res2.pdf_bytes.view_of(), "FOOTA") == res2.page_count
+    assert engine_test_count_ascii(res2.pdf_bytes.view_of(), "FOOTC") == 1u32
+    // A table inside wrappers streams too, and its footer repeats the same way.
+    let html3 = engine_test_streamed_tfoot_table(300u64, "", "<tfoot><tr><td>FOOTA</td><td>x</td></tr></tfoot>")
+        .replace("<body><table>", "<body><div><section><table>").replace("</table><p>", "</table></section></div><p>")
+    let res3 = render_html_to_pdf(html3, opts)
+    assert res3.page_count >= 3u32
+    assert engine_test_count_ascii(res3.pdf_bytes.view_of(), "FOOTA") == res3.page_count
+    assert engine_test_count_ascii(res3.pdf_bytes.view_of(), "TAILMARKER") == 1u32
+}
+
+test "a streamed table's tfoot with an svg icon repeats on every page" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let foot = "<tfoot><tr><td>FOOTA <svg viewBox=\"0 0 10 10\" width=\"12\" height=\"12\"><title>t</title><circle cx=\"5\" cy=\"5\" r=\"4\" fill=\"green\"/></svg></td><td>x</td></tr></tfoot>"
+    let res = render_html_to_pdf(engine_test_streamed_tfoot_table(300u64, "", foot), opts)
+    assert res.page_count >= 3u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "FOOTA") == res.page_count
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "TAILMARKER") == 1u32
+}
+
+test "a streamed table's tfoot with opacity, blend modes and gradients repeats on every page" {
+    // The streaming writer draws these itself, so such a footer is handed over too.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let foots = [
+        "<tfoot><tr><td>FOOTA <svg width=\"12\" height=\"12\"><linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"#000\"/></linearGradient><rect width=\"10\" height=\"10\" fill=\"url(#g)\"/></svg></td><td>x</td></tr></tfoot>",
+        "<tfoot style=\"opacity:0.5\"><tr><td>FOOTA</td><td style=\"background:linear-gradient(#fff,#000);mix-blend-mode:multiply\">x</td></tr></tfoot>",
+    ]
+    for foot in foots {
+        let res = render_html_to_pdf(engine_test_streamed_tfoot_table(300u64, "", foot), opts)
+        assert res.page_count >= 3u32
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "FOOTA") == res.page_count
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "TAILMARKER") == 1u32
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "(R300)") == 1u32
+    }
+}
+
+test "a tagged streamed table has one TFoot for a tfoot written after its tbody" {
+    // The parser puts the footer before the rows and it is tagged with the table; its copy at
+    // the end of the document is not laid out, and is not tagged either (a second TFoot
+    // without content: header cells are kept in the structure tree even when empty).
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.tagged = true
+    let foot = "<tfoot><tr><th>FOOTA</th><td>x</td></tr></tfoot>"
+    let res = render_html_to_pdf(engine_test_streamed_tfoot_table(300u64, "", foot), opts)
+    assert res.page_count >= 3u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "FOOTA") == res.page_count
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "/S /TFoot") == 1u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "/S /THead") == 1u32
+    // A second footer group is laid out and tagged once, after the rows.
+    let res2 = render_html_to_pdf(engine_test_streamed_tfoot_table(300u64, "", "$foot<tfoot><tr><td>FOOTC</td><td>z</td></tr></tfoot>"), opts)
+    assert engine_test_count_ascii(res2.pdf_bytes.view_of(), "FOOTC") == 1u32
+    assert engine_test_count_ascii(res2.pdf_bytes.view_of(), "/S /TFoot") == 2u32
+}
+
+test "a style sheet after a streamed table's first rows applies to the whole document" {
+    // The sheet is made when the first batch of 128 rows is ready; a <style> parsed later (in a
+    // later row, or after the table) was ignored. Chrome applies every sheet to the whole
+    // document, so the result must be the one with the same sheet at the end of <head>.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let late_css = "td{padding:3px 12px;font-size:15px}h2{margin-top:40px}"
+    let rows = std.bytes.Bytes.new()
+    for i in 1..301u64 {
+        rows.push_str("<tr><td>R")
+        rows.push_u64(i)
+        rows.push_str("X</td><td>V</td></tr>")
+    }
+    let body_rows = rows.into_str_lossy()
+    let early = render_html_to_pdf("<html><head><style>p{margin:0}</style><style>$late_css</style></head><body><table><tbody>$body_rows</tbody></table><h2>NOTESX</h2></body></html>", opts)
+    let after_table = render_html_to_pdf("<html><head><style>p{margin:0}</style></head><body><table><tbody>$body_rows</tbody></table><h2>NOTESX</h2><style>$late_css</style></body></html>", opts)
+    let in_row = render_html_to_pdf("<html><head><style>p{margin:0}</style></head><body><table><tbody>${body_rows.replace("<td>R250X</td>", "<td><style>$late_css</style>R250X</td>")}</tbody></table><h2>NOTESX</h2></body></html>", opts)
+    assert early.page_count >= 3u32
+    assert after_table.page_count == early.page_count
+    assert in_row.page_count == early.page_count
+    assert engine_test_bytes_equal(after_table.pdf_bytes.view_of(), early.pdf_bytes.view_of())
+    assert after_table.warnings.is_empty()
+}
+
+test "a style sheet the lookahead could not see is reported" {
+    // The sheets after the first rows are found in the buffered input. Fed in small chunks, a
+    // <style> after the table is not buffered yet when the first rows are laid out, so it
+    // cannot apply to them: a warning says so. Fed whole, it applies and nothing is reported.
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><head></head><body><table><tbody>")
+    for i in 1..301u64 {
+        b.push_str("<tr><td>R")
+        b.push_u64(i)
+        b.push_str("X</td><td>V</td></tr>")
+    }
+    b.push_str("</tbody></table><style>td{padding:3px 12px;font-size:15px}</style></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let v = raw.view_of()
+    let msg = "a <style> after the first streamed rows or blocks was not applied to the whole document"
+    let chunked = StreamingRenderer.new(RenderOptions.default())
+    let pos: u64 = 0u64
+    while pos < v.len() {
+        let e = std.num.min(pos + 4096u64, v.len())
+        chunked.push_html_chunk(v[pos..e])
+        chunked.clear_output()
+        pos = e
+    }
+    while chunked.finish_step() { chunked.clear_output() }
+    assert chunked.active
+    let warned = for w in chunked.warnings() {
+        if w == msg { break true }
+    } else {
+        false
+    }
+    assert warned
+    let whole = StreamingRenderer.new(RenderOptions.default())
+    whole.push_html_chunk(v)
+    while whole.finish_step() { whole.clear_output() }
+    assert whole.active
+    assert whole.warnings().is_empty()
+}
