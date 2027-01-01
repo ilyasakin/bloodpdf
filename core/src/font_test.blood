@@ -3688,3 +3688,19 @@ test "test_reg190_kern_single_subtable_u16_overflow_pairs" {
     assert font_lookup_kern_raw(k2_vec.view_of(), subs2.view_of(), (1u32 << 16) | 3u32) == -5i16
     assert font_lookup_kern_raw(k2_vec.view_of(), subs2.view_of(), (10921u32 << 16) | 3u32) == -25i16
 }
+
+test "font word-spacing is drawn as TJ adjustments after U+0020 and U+00A0 in embedded fonts" {
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf(FontInput { family: "WsSans", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf() })?
+    } catch { PdfError { .. } => { assert false; return } }
+    // 12pt = 16px (no Blink size snapping); word-spacing 6pt = 500/1000 em
+    let plain = reg.shape_run(fid, "A A\u{00A0}A", 12.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    let run = reg.shape_run(fid, "A A\u{00A0}A", 12.0, Color.black(), 0.0, 0.0, 0.0, 6.0)
+    // Identity-H text ignores `Tw`, so the spacing lives in the kerns, not in run.word_spacing
+    assert run.word_spacing == 0.0
+    assert run.kerns.len() == 5u64
+    assert run.kerns[1] == 500.0 && run.kerns[3] == 500.0
+    assert run.kerns[0] == 0.0 && run.kerns[2] == 0.0
+    assert std.f64.abs(run.width - (plain.width + 12.0)) < 0.001
+}
