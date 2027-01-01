@@ -9361,3 +9361,80 @@ test "test_reg182_ellipsis_child_span_does_not_rewind_ellipsis_over_text" {
     }
     assert ell_x > 65.0
 }
+
+// Text of the element with this id and its descendants, in tree order.
+priv fn lt_text_of(lo: LayoutOutput, id: str) -> str {
+    let ts: Vec<str> = []
+    lt_collect_texts(lt_must_id(lo, id), lo, mut ts)
+    let out = ""
+    for t in ts { out.push(t) }
+    out
+}
+
+test "layout counter-reset nested in an inherited counter stays inside its element like Chrome" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      h3 { counter-increment: s; }
+      h3::before { content: counter(s) ") "; }
+      .r { counter-reset: s 10; }
+      h2 { counter-reset: h3c; counter-increment: h2c; }
+      h4 { counter-increment: h3c; }
+      h4::before { content: counter(h2c) "." counter(h3c) " "; }
+      .o { counter-reset: n; }
+      .o > p { counter-increment: n; }
+      .o > p::before { content: counters(n, ".") " "; }
+      .i { counter-reset: n; }
+      .i > p { counter-increment: n; }
+      .i > p::before { content: counters(n, ".") " "; }
+    </style></head><body>
+      <div><h3 id="c">x</h3><h3 id="d">x</h3></div>
+      <h3 id="a">x</h3><h3 id="b">x</h3>
+      <p class="r">reset</p><h3 id="f">x</h3>
+      <h2>A</h2><h4 id="m1">x</h4><h4 id="m2">x</h4>
+      <section><h2>B</h2><h4 id="m3">x</h4></section>
+      <div class="o"><p id="n1">x</p><div class="i"><p id="n2">x</p></div><p id="n3">x</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    // A counter made by counter-increment is in scope for the following siblings
+    assert lt_text_of(lo, "c").starts_with("1) ")
+    assert lt_text_of(lo, "d").starts_with("2) ")
+    assert lt_text_of(lo, "a").starts_with("1) ")
+    assert lt_text_of(lo, "b").starts_with("2) ")
+    // A later sibling's counter-reset replaces the siblings' counter
+    assert lt_text_of(lo, "f").starts_with("11) ")
+    // A counter-reset when the parent already has a counter of that name nests in it and stays
+    // inside its element: the h4 after the nested h2 keeps counting the outer h3c (Chrome: 1.1,
+    // 1.2, 2.3), and a nested reset is gone again for the next sibling (Chrome: 1, 1.1, 2)
+    assert lt_text_of(lo, "m1").starts_with("1.1 ")
+    assert lt_text_of(lo, "m2").starts_with("1.2 ")
+    assert lt_text_of(lo, "m3").starts_with("2.3 ")
+    assert lt_text_of(lo, "n1").starts_with("1 ")
+    assert lt_text_of(lo, "n2").starts_with("1.1 ")
+    assert lt_text_of(lo, "n3").starts_with("2 ")
+}
+
+// An element that nests a counter in an inherited one and then makes another counter at its
+// parent's scope: the nested counter still goes out of scope when the element is left.
+test "layout nested counter-reset under a sibling-scope counter does not leak to following siblings" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      .outer { counter-reset: a 10; }
+      .mid { counter-reset: a 0 b 5; }
+      .mid2 { counter-reset: a 0; counter-increment: c 7; }
+      p::before { content: counter(a) "/" counter(b) " "; }
+      .q::before { content: counter(a) "/" counter(c) " "; }
+    </style></head><body>
+      <div class="outer"><div class="mid"><p id="in">x</p></div><p id="after">x</p></div>
+      <div class="outer"><div class="mid2"><p id="in2" class="q">x</p></div><p id="after2" class="q">x</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    assert lt_text_of(lo, "in").starts_with("0/5 ")
+    // Chrome: 10/5 (the outer a again; b was made at the outer div's scope and stays)
+    assert lt_text_of(lo, "after").starts_with("10/5 ")
+    assert lt_text_of(lo, "in2").starts_with("0/7 ")
+    assert lt_text_of(lo, "after2").starts_with("10/7 ")
+}

@@ -272,6 +272,9 @@ priv struct CounterEntry {
     name: str
     value: i32
     scope_depth: u32
+    // Made by a counter-reset nested in a counter of the same name that the element inherits:
+    // in scope for the element's content only (see counters_instantiate).
+    nested: bool = false
 }
 
 @derive(Copy)
@@ -1592,26 +1595,38 @@ priv fn saturating_add_i32(a: i32, b: i32) -> i32 {
     std.num.max(-2147483648i64, std.num.min(s, 2147483647i64)).to_i32()
 }
 
-priv fn counters_apply_ops(mut state: LayoutState, resets: [CounterOp], increments: [CounterOp], sets: [CounterOp], cur_d: u32) -> () {
+// Instantiate a counter (CSS Lists 3 §4.4 and "inheriting counters").
+// `scope` is the depth whose exit drops the counter when following siblings may see it (the
+// parent's depth for the element's own counters), `own_scope` the depth whose exit drops it with
+// the element. A counter of that name made at `scope` by a preceding sibling (or earlier by this
+// element) is replaced. When the element inherits one from its parent, the new counter nests in
+// it and is not inherited by following siblings, so it gets `own_scope`: in
+// `<section><h2 style="counter-reset: c">` an h4 after the section still counts the outer c.
+priv fn counters_instantiate(mut state: LayoutState, name: str, value: i32, scope: u32, own_scope: u32) -> () {
+    let n = state.counters.len()
+    let nested = for ri in 0..n {
+        let idx = n - 1u64 - ri
+        if state.counters[idx].name != name {
+            continue
+        }
+        let e_scope = state.counters[idx].scope_depth
+        let e_nested = state.counters[idx].nested
+        if (e_scope == scope && !e_nested) || (e_scope == own_scope && e_nested) {
+            state.counters[idx].value = value
+            return
+        }
+        break true
+    } else {
+        false
+    }
+    let d = if nested { own_scope } else { scope }
+    vpush_counter(mut state.counters, CounterEntry { name: name.clone(), value, scope_depth: d, nested })
+}
+
+priv fn counters_apply_ops(mut state: LayoutState, resets: [CounterOp], increments: [CounterOp], sets: [CounterOp], cur_d: u32, own_d: u32) -> () {
     for i in 0..resets.len() {
         let op = resets[i]
-        // CSS Lists 3 §6.1: resetting the same counter name at the same scope replaces it
-        let replaced = false
-        let n = state.counters.len()
-        for ri in 0..n {
-            let idx = n - 1u64 - ri
-            if state.counters[idx].scope_depth < cur_d {
-                break
-            }
-            if state.counters[idx].scope_depth == cur_d && state.counters[idx].name == op.name {
-                state.counters[idx].value = op.value
-                replaced = true
-                break
-            }
-        }
-        if !replaced {
-            vpush_counter(mut state.counters, CounterEntry { name: op.name.clone(), value: op.value, scope_depth: cur_d })
-        }
+        counters_instantiate(mut state, op.name, op.value, cur_d, own_d)
     }
     for i in 0..increments.len() {
         let op = increments[i]
@@ -1655,7 +1670,7 @@ priv fn counters_apply_ops(mut state: LayoutState, resets: [CounterOp], incremen
 priv fn counters_enter_node(mut state: LayoutState, s: ComputedStyle, node_id: u32) -> u32 {
     let prev_depth = state.counter_depth
     if !s.counter_reset.is_empty() || !s.counter_increment.is_empty() || !s.counter_set.is_empty() {
-        counters_apply_ops(mut state, s.counter_reset.view_of(), s.counter_increment.view_of(), s.counter_set.view_of(), prev_depth)
+        counters_apply_ops(mut state, s.counter_reset.view_of(), s.counter_increment.view_of(), s.counter_set.view_of(), prev_depth, prev_depth + 1u32)
     }
     state.counter_depth = prev_depth + 1u32
     if !state.styled.before_styles.is_empty() && state.styled.before_style_id(node_id) is .Some(ps_sid) {
@@ -1666,7 +1681,7 @@ priv fn counters_enter_node(mut state: LayoutState, s: ComputedStyle, node_id: u
             let ps_r = ps.counter_reset.clone()
             let ps_i = ps.counter_increment.clone()
             let ps_s = ps.counter_set.clone()
-            counters_apply_ops(mut state, ps_r.view_of(), ps_i.view_of(), ps_s.view_of(), state.counter_depth)
+            counters_apply_ops(mut state, ps_r.view_of(), ps_i.view_of(), ps_s.view_of(), state.counter_depth, state.counter_depth)
         }
     }
     prev_depth
@@ -1681,7 +1696,7 @@ priv fn counters_apply_after_node(mut state: LayoutState, node_id: u32) -> () {
             let ps_r = ps.counter_reset.clone()
             let ps_i = ps.counter_increment.clone()
             let ps_s = ps.counter_set.clone()
-            counters_apply_ops(mut state, ps_r.view_of(), ps_i.view_of(), ps_s.view_of(), state.counter_depth)
+            counters_apply_ops(mut state, ps_r.view_of(), ps_i.view_of(), ps_s.view_of(), state.counter_depth, state.counter_depth)
         }
     }
 }
@@ -1697,6 +1712,23 @@ priv fn counters_exit_node(mut state: LayoutState, prev_depth: u32) -> () {
         } else {
             break
         }
+    }
+    // The counters deeper than the parent go out of scope here wherever they are in the stack: a
+    // counter this element nests in an inherited one (at its own depth) can sit under one it made
+    // afterwards at its parent's depth, which following siblings keep.
+    let deeper = for i in 0..state.counters.len() {
+        if state.counters[i].scope_depth > prev_depth { break true }
+    } else {
+        false
+    }
+    if deeper {
+        let kept: Vec<CounterEntry> = []
+        for e in state.counters {
+            if e.scope_depth <= prev_depth {
+                kept.push(e.clone())
+            }
+        }
+        state.counters = move kept
     }
     state.counter_depth = prev_depth
 }
@@ -24275,7 +24307,7 @@ priv fn layout_table_box_from_children(
     if table_pseudo_style(state, node_id, true) is .Some(bsid) {
         let bps = state.styled.pool.styles[bsid.to_u64()].clone()
         if !bps.counter_reset.is_empty() || !bps.counter_increment.is_empty() || !bps.counter_set.is_empty() {
-            counters_apply_ops(mut state, bps.counter_reset.view_of(), bps.counter_increment.view_of(), bps.counter_set.view_of(), state.counter_depth)
+            counters_apply_ops(mut state, bps.counter_reset.view_of(), bps.counter_increment.view_of(), bps.counter_set.view_of(), state.counter_depth, state.counter_depth)
         }
     }
     let ts = collect_table_structure(state, node_id, child_ids)
@@ -26167,7 +26199,7 @@ priv fn layout_anon_table_cell(
             {
                 // A row or row group's ::before: its counter operations run here (the
                 // table's own run in layout_table_box_from_children).
-                counters_apply_ops(mut state, ps.counter_reset.view_of(), ps.counter_increment.view_of(), ps.counter_set.view_of(), state.counter_depth)
+                counters_apply_ops(mut state, ps.counter_reset.view_of(), ps.counter_increment.view_of(), ps.counter_set.view_of(), state.counter_depth, state.counter_depth)
             }
             if is_inline_level_display(ps.display) {
                 push_inline_pseudo_atoms(
