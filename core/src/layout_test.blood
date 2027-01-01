@@ -9361,3 +9361,98 @@ test "test_reg182_ellipsis_child_span_does_not_rewind_ellipsis_over_text" {
     }
     assert ell_x > 65.0
 }
+
+priv fn lt_first_run_y(b: LayoutBox, lo: LayoutOutput) -> Option<f64> {
+    if b.run_len > 0u32 {
+        return .Some(lo.run_pool.materialize(b.run_start.to_u64()).y)
+    }
+    for i in 0..b.children.len() {
+        if lt_first_run_y(b.children[i], lo) is .Some(y) { return .Some(y) }
+    }
+    .None
+}
+
+test "layout outside list-style-image marker stands on a first line made tall enough for it" {
+    let big = lt_make_rgb_png_data_uri(40u32, 30u32)
+    let html = "<html><body style=\"margin:0;font-family:Helvetica,sans-serif;font-size:12px\"><ul style=\"margin:0;padding:0 0 0 40px;list-style-image:url($big)\"><li id=\"o1\">Big</li><li id=\"o2\"><p style=\"margin:0\">In p</p></li></ul><ul style=\"margin:0;list-style:url($big) square\"><li id=\"c1\" style=\"line-height:40px\">Tall line</li></ul><style>.m li::marker{content:\"- \"}</style><ul class=\"m\" style=\"list-style-image:url($big)\"><li id=\"m1\">Marker content</li></ul></body></html>"
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // 40x30px = 30x22.5pt: the first baseline is pushed down to the picture's height
+    let o1 = lt_must_id(lo, "o1")
+    let cr = box_content_rect(o1, lo.edge_pool, lo.extras.view_of())
+    let .Some(by) = lt_first_run_y(o1, lo) else {
+        assert false
+        return
+    }
+    assert lt_approx(by - cr.y, 22.5, 0.3)
+    let imgs = lt_marker_images(o1, lo)
+    assert imgs.len() == 1u64
+    // The picture's bottom is on that baseline, its end 7px (5.25pt) before the content box
+    assert lt_approx(cr.y + imgs[0].1.y + imgs[0].1.h, by, 0.3)
+    assert lt_approx(imgs[0].1.x, -35.25, 0.01)
+    // An item that starts with a <p>: the picture stands on the paragraph's first line
+    let o2 = lt_must_id(lo, "o2")
+    let cr2 = box_content_rect(o2, lo.edge_pool, lo.extras.view_of())
+    let .Some(by2) = lt_first_run_y(o2, lo) else {
+        assert false
+        return
+    }
+    assert lt_approx(by2 - cr2.y, 22.5, 0.3)
+    // A line already taller than the picture keeps its own baseline
+    let c1 = lt_must_id(lo, "c1")
+    let cr3 = box_content_rect(c1, lo.edge_pool, lo.extras.view_of())
+    let .Some(by3) = lt_first_run_y(c1, lo) else {
+        assert false
+        return
+    }
+    assert by3 - cr3.y < 22.5
+    // ::marker content replaces the picture, and the line keeps its height
+    let m1 = lt_must_id(lo, "m1")
+    let cr4 = box_content_rect(m1, lo.edge_pool, lo.extras.view_of())
+    let .Some(by4) = lt_first_run_y(m1, lo) else {
+        assert false
+        return
+    }
+    assert by4 - cr4.y < 15.0
+}
+
+// Baseline of the first text in the box with this id, from its content top.
+priv fn lt_first_baseline_in(lo: LayoutOutput, id: str) -> f64 {
+    let b = lt_must_id(lo, id)
+    let cr = box_content_rect(b, lo.edge_pool, lo.extras.view_of())
+    (lt_first_run_y(b, lo) ?? -100.0) - cr.y
+}
+
+// An outside image marker's height is only for its own item's first line: a list item that ends
+// without lines (empty, an <hr>, a flex / float / abspos item) does not pass it on to the next
+// block, and a float at the start of the item does not take it.
+test "layout outside list-style-image marker height does not leak out of its item" {
+    let big = lt_make_rgb_png_data_uri(40u32, 30u32)
+    let li = "display:list-item;list-style-image:url($big)"
+    let html = "<html><body style=\"margin:0;font-family:Helvetica,sans-serif;font-size:12px\"><div style=\"display:flex\"><div style=\"$li\"></div></div><p id=\"p1\" style=\"margin:0\">After flex</p><hr style=\"$li\"><p id=\"p2\" style=\"margin:0\">After hr</p><ul style=\"margin:0;list-style-image:url($big)\"><li></li></ul><p id=\"p3\" style=\"margin:0\">After empty</p><div style=\"float:left;$li\"></div><p id=\"p4\" style=\"margin:0\">After float</p><div style=\"position:relative\"><div style=\"position:absolute;$li\"></div><p id=\"p5\" style=\"margin:0\">After abs</p></div><ul style=\"margin:0;list-style-image:url($big)\"><li id=\"fl\"><div id=\"fd\" style=\"float:left\">f</div>t</li></ul></body></html>"
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    for id in ["p1", "p2", "p3", "p4", "p5"] {
+        assert lt_first_baseline_in(lo, id) < 15.0
+    }
+    // The leading float keeps its own baseline; the item's first line is the one raised.
+    assert lt_first_baseline_in(lo, "fd") < 15.0
+    let fl = lt_must_id(lo, "fl")
+    let cr = box_content_rect(fl, lo.edge_pool, lo.extras.view_of())
+    let lines: Vec<f64> = []
+    for c in fl.children {
+        if c.kind == BoxKind.TextLine && c.run_len > 0u32 {
+            lines.push(lo.run_pool.materialize(c.run_start.to_u64()).y - cr.y)
+        }
+    }
+    assert !lines.is_empty() && lt_approx(lines[0], 22.5, 0.3)
+}
+
+// The marker picture is decoded once, when it is drawn: a picture that does not decode warns once.
+test "layout outside list-style-image marker that does not decode warns once" {
+    let html = "<html><body><ul style=\"list-style-image:url(data:image/png;base64,AAAA)\"><li>x</li></ul></body></html>"
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    let n = 0u64
+    for w in lo.warnings {
+        if w.contains("decode failed") { n += 1 }
+    }
+    assert n == 1u64
+}
