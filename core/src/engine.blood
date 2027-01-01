@@ -897,7 +897,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
                 } else {
                     let row_off = r.parser.streamed_row_offset()
                     sess.style_trailing(mut css, dom, min_nid, r.tbody_id, row_off)
-                    sess.tag_batch(mut r.tags, mut dom, min_nid, css)
+                    sess.tag_eof_batch(mut r.tags, mut dom, min_nid, r.tbody_id, css)
                     sess.measure_batch(dom, min_nid)
                     sess.sync_extra_pseudos(mut css)
                     let ns = std.mem.take(mut css.node_style)
