@@ -154,3 +154,13 @@ test "a line that only fits because of the kerning between kana is not broken" {
     assert lines[1] == 1
     assert lines[2] == 2
 }
+
+test "a generic name that is registered means that font, so the next family comes before other fonts" {
+    let reg = FontRegistry.new()
+    let data = try { decode_base64(CJK_OTF)? } catch { PdfError { .. } => { assert false; return } }
+    let other = try { reg.register_ttf(FontInput { family: "Other Sans", weight: 400, style: FontStyle.Normal, data: data.clone() })? } catch { PdfError { .. } => { assert false; return } }
+    let named = try { reg.register_ttf(FontInput { family: "Named", weight: 400, style: FontStyle.Normal, data })? } catch { PdfError { .. } => { assert false; return } }
+    assert reg.resolve_for_codepoint_with_primary(0u32, ["-apple-system", "Named"], 400u16, FontStyle.Normal, 0x738Bu32) == other
+    let _ = try { reg.register_ttf(FontInput { family: "-apple-system", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf() })? } catch { PdfError { .. } => { assert false; return } }
+    assert reg.resolve_for_codepoint_with_primary(0u32, ["-apple-system", "Named"], 400u16, FontStyle.Normal, 0x738Bu32) == named
+}

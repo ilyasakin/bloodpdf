@@ -4321,6 +4321,8 @@ pub fn FontRegistry.resolve_for_codepoint_with_primary(
             if font_find_best_ttf_slice(tv, raw, fs, fe, 0u8, weight, style, cp) is .Some(id) {
                 return id
             }
+            // A generic name registered as a family stands for that font alone, as in a browser.
+            if font_find_best_ttf_slice(tv, raw, fs, fe, 0u8, weight, style, 0u32).is_some() { continue }
             // Like Chrome on Linux, a fallback takes the regular face, which is then made bold or slanted.
             if font_find_best_ttf_slice(tv, "", 0, 0, gk, 400u16, FontStyle.Normal, cp) is .Some(id) {
                 return id
