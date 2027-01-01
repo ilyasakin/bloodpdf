@@ -1018,7 +1018,8 @@ test "paginate wave2 visuals outline inset-shadow clip-path radial-gradient tran
                 }
             }
             DrawCommand.StrokeRect { rect, width, style, .. } => {
-                if style == BorderStyle.Dashed && pt_approx(width, 2.0, 0.1) && rect.w > 165.0 {
+                // Blink ConvertLineWidth floors 2pt (2.67px) outline-width to 2px (1.5pt)
+                if style == BorderStyle.Dashed && pt_approx(width, 1.5, 0.1) && rect.w > 165.0 {
                     saw_outline = true
                 }
             }
@@ -1033,7 +1034,8 @@ test "paginate wave2 visuals outline inset-shadow clip-path radial-gradient tran
                     saw_pct_translate = true
                 }
             }
-            DrawCommand.FillRect { color, .. } => {
+            DrawCommand.FillRect { color, .. }
+            | DrawCommand.FillBlurredInsetRect { color, .. } => {
                 if color.r == 0u8 && color.g == 0u8 && color.b == 0u8 && color.a > 0u8 {
                     saw_inset_fill = true
                 }
@@ -1269,6 +1271,13 @@ test "paginate wave2 multicol column-rule shifts with page margin into inter-col
             DrawCommand.DrawLine { x1, x2, color, .. } => {
                 if color == Color.rgb(148u8, 163u8, 184u8) && pt_approx(x1, x2, 0.1) {
                     assert pt_approx(x1, expected_rule_x, 1.0)
+                    saw_rule = true
+                }
+            }
+            DrawCommand.FillRect { rect, color, .. } => {
+                let cx = rect.x + rect.w * 0.5
+                if color == Color.rgb(148u8, 163u8, 184u8) && rect.w <= 2.0 && rect.h > 5.0 {
+                    assert pt_approx(cx, expected_rule_x, 1.0)
                     saw_rule = true
                 }
             }
@@ -1671,11 +1680,16 @@ test "rounded border side fills extend past the inner clip" {
     let html = "<div style='height:40px;width:90px;border-radius:8px;border-bottom:1px solid red'></div>"
     let out = pt_run_paginate(html, RenderOptions.default())
     let painted = false
-    for cmd in out.pages[0].commands {
-        if cmd is DrawCommand.DrawPath { path } && path.fill_color == .Some(Color.rgb(255, 0, 0)) {
-            let PathOp.MoveTo { y: edge, .. } = path.ops[0] else { assert false; return }
-            for i in 2u64..path.ops.len() - 1u64 {
-                if path.ops[i] is PathOp.LineTo { y, .. } { assert y < edge - 0.75 }
+    let cmds_v = out.pages[0].commands.view_of()
+    for ci in 0..cmds_v.len() {
+        if cmds_v[ci] is DrawCommand.ClipPath { ops }
+            && ci + 1u64 < cmds_v.len()
+            && cmds_v[ci + 1u64] is DrawCommand.FillRect { color, .. }
+            && color == Color.rgb(255, 0, 0)
+        {
+            let PathOp.MoveTo { y: edge, .. } = ops[0] else { assert false; return }
+            for i in 2u64..ops.len() - 1u64 {
+                if ops[i] is PathOp.LineTo { y, .. } { assert y < edge - 0.75 }
             }
             painted = true
         }
@@ -2415,8 +2429,10 @@ test "paginate keeps nested decorations separate and skips out-of-flow and atomi
         }
     }
     assert colors.len() == 2
-    assert colors[0] == Color.rgb(255, 0, 0)
-    assert colors[1] == Color.rgb(0, 0, 255)
+    // CSS Text Decoration 3 / Blink Appendix E: underline (blue) paints behind glyphs,
+    // line-through (red) paints above glyphs.
+    assert colors[0] == Color.rgb(0, 0, 255)
+    assert colors[1] == Color.rgb(255, 0, 0)
 }
 
 test "gh39 break-before and break-after page on tbody split pages and repeat thead" {
@@ -3504,7 +3520,7 @@ test "paginate blink wave6a stacking contexts overflow clip borders shadows coni
                 }
             }
             DrawCommand.FillConicGradient { .. } => { saw_conic = true }
-            DrawCommand.ClipText { runs } => { if !runs.is_empty() { saw_clip_text = true } }
+            DrawCommand.ClipText { runs, .. } => { if !runs.is_empty() { saw_clip_text = true } }
             DrawCommand.StrokeRect { color, radii, .. } => {
                 if color == Color.rgb(124u8, 58u8, 237u8) && radii.tl > 0.0 && radii.tr == 0.0 && radii.br == 0.0 && radii.bl == 0.0 {
                     saw_outline_sharp_corner = true
@@ -3570,16 +3586,17 @@ test "rounded corner between a wide and a thin border joins at the inner corner"
     let rect = Rect { x: 0.0, y: 0.0, w: 200.0, h: 40.0 }
     paint_borders_sides(mut cmds, rect, CornerRadii.uniform(6.0), thin, thin, thin, wide)
     let seen = false
-    for cmd in cmds {
-        match cmd {
-            DrawCommand.DrawPath { path } => {
-                if path.fill_color != .Some(red) { continue }
-                seen = true
-                // The seam leaves the outer corner (0, 0) towards the inner corner (7.5, 0.75).
-                let PathOp.LineTo { x, y } = path.ops[1] else { assert false; return }
-                assert x >= 7.5 && pt_approx(x / y, 10.0, 0.001)
-            }
-            _ => ()
+    let cmds_v = cmds.view_of()
+    for ci in 0..cmds_v.len() {
+        if cmds_v[ci] is DrawCommand.ClipPath { ops }
+            && ci + 1u64 < cmds_v.len()
+            && cmds_v[ci + 1u64] is DrawCommand.FillRect { color, .. }
+            && color == red
+        {
+            seen = true
+            // The seam leaves the outer corner (0, 0) towards the inner corner (7.5, 0.75).
+            let PathOp.LineTo { x, y } = ops[1] else { assert false; return }
+            assert x >= 7.5 && pt_approx(x / y, 10.0, 0.001)
         }
     }
     assert seen
@@ -3804,6 +3821,7 @@ priv fn pt_painted(page: PageDisplayList, color: Color) -> Vec<Rect> {
                 out.push(Rect { x: rect.x - width * 0.5, y: rect.y - width * 0.5, w: rect.w + width, h: rect.h + width })
             }
             DrawCommand.DrawPath { path } => if path.fill_color == .Some(color) { out.push(compute_path_bbox(path.ops)) }
+            DrawCommand.DrawLine { x1, y1, x2, y2, color: c, .. } => if c == color { out.push(Rect { x: x1, y: y1, w: x2 - x1, h: y2 - y1 }) }
             _ => ()
         }
     }
@@ -4799,6 +4817,100 @@ test "negative margin-top pulls the first box of the document or a forced page u
     assert pt_approx(after_plain.y - after.y, 15.0, 0.1)
 }
 
+test "a grid row that ends below its grid goes on on the next page" {
+    let grid = "<div style='display:grid;height:260px;grid-template-rows:1fr 1fr;BREAK'><div>TOP</div><div style='overflow:hidden'><p>ONE</p><p>TWO</p><p>LAST</p></div></div>"
+    let plain = grid.replace("BREAK", "")
+    for body in [
+        "$plain<div>AFTER</div>", "<section><div>$plain</div><div>AFTER</div></section>", "<section>${grid.replace("BREAK", "break-inside:avoid")}<div>AFTER</div></section>",
+        "<div style='display:flex'><div style='flex:1'>$plain</div><div>X</div></div><div>AFTER</div>",
+    ] {
+        let out = pt_run_paginate("<style>@page{size:300px 300px;margin:0}body{margin:0;font:16px/20px sans-serif}p{margin:0;height:90px}</style>$body", RenderOptions.default())
+        assert out.pages.len() == 2u64
+        assert pt_page_contains_text(out.pages[0], "TWO") && pt_page_contains_text(out.pages[1], "LAST")
+        // What comes after the grid stays right below it.
+        let .Some(top) = pt_page_find_text_run(out.pages[0], "TOP") else { assert false; return }
+        let .Some(after) = pt_page_find_text_run(out.pages[0], "AFTER") else { assert false; return }
+        assert pt_approx(std.f64.abs(top.y - after.y), 195.0, 0.1)
+    }
+}
+
+test "what follows a grid whose rows go on on the next page prints as after any other grid" {
+    let css = """
+        @page{size:300px 300px;margin:0} @page wide{size:500px 400px;margin:20px}
+        body{margin:0;font:16px/20px sans-serif} p{margin:0;height:110px}
+        .g{display:grid;height:200px;grid-template-rows:1fr 1fr;position:relative;border-bottom:8px solid red}
+    """
+    let grid = "<div class='g'><div>TOP</div><div style='overflow:hidden'><p>ONE</p><p>TWO</p><p>LAST</p></div><div style='position:absolute;top:205px'>ABS</div></div>"
+    let out = pt_run_paginate("<style>$css</style><section style='break-inside:avoid'>$grid</section><div>AFTER</div><div style='page:wide'>WIDE</div>", RenderOptions.default())
+    assert out.pages.len() == 2u64
+    // A child with a position stays where it is.
+    for s in ["AFTER", "ABS"] { assert pt_page_contains_text(out.pages[0], s) }
+    // The bottom border is where the grid ends and not on the next page.
+    let red = Color.rgb(255u8, 0u8, 0u8)
+    assert !pt_painted(out.pages[0], red).is_empty() && pt_painted(out.pages[1], red).is_empty()
+    // The last row is on the next page, whatever its name and size.
+    assert pt_page_contains_text(out.pages[1], "LAST") && pt_page_contains_text(out.pages[1], "WIDE")
+    // Padding around a box that isn't split doesn't move it to the next page.
+    let padded = pt_run_paginate("<style>$css</style><section style='padding:5px'><section style='break-inside:avoid'>$grid</section></section>", RenderOptions.default())
+    assert pt_page_contains_text(padded.pages[0], "TOP") && pt_page_contains_text(padded.pages[1], "LAST")
+    for style in ["opacity:0.8", "filter:blur(1px)"] {
+        let one = pt_run_paginate("<style>$css</style><section style='height:200px;$style'>$grid</section><div>AFTER</div>", RenderOptions.default())
+        assert pt_page_contains_text(one.pages[0], "AFTER") && pt_page_contains_text(one.pages[1], "LAST")
+    }
+}
+
+test "every grid item goes on on the next pages when one of them is higher than its row" {
+    let lines = ""
+    for i in 0..40i32 { lines = "${lines}<p>L$i</p>" }
+    for rows in ["40px", "40px 200px", "20px 1fr"] {
+        // The first item reaches past the page end with its box, the second one only with its text.
+        let out = pt_run_paginate("<style>@page{size:300px 300px;margin:0}body,p{margin:0;font:16px/20px sans-serif}</style><div style='display:grid;height:100px;grid-template-columns:1fr 1fr;grid-template-rows:$rows'><div style='align-self:start;height:320px;background:red'>TALL</div><div>$lines</div></div>", RenderOptions.default())
+        assert out.pages.len() == 3u64
+        assert pt_page_contains_text(out.pages[1], "L20") && pt_page_contains_text(out.pages[2], "L39")
+    }
+}
+
+test "a grid item that is higher than its grid is split at the page end with its background and border" {
+    let css = "<!doctype html><style>@page{size:400px 600px;margin:0}body{margin:0}</style><div style='height:500px'></div>"
+    let red = Color.rgb(255u8, 0u8, 0u8)
+    let green = Color.rgb(0u8, 255u8, 0u8)
+    let out = pt_run_paginate("$css<div style='display:grid;height:60px;grid-template-rows:60px'><div style='height:160px;background:#f00;border-bottom:4px solid #0f0'></div></div>", RenderOptions.default())
+    assert out.pages.len() == 2u64 && pt_painted(out.pages[0], green).is_empty()
+    let parts: [(u64, f64, f64)] = [(0u64, 375.0, 75.0), (1u64, 0.0, 48.0)]
+    for (page, y, h) in parts {
+        let rects = pt_painted(out.pages[page], red)
+        assert rects.len() == 1u64 && pt_approx(rects[0].y, y, 0.1) && pt_approx(rects[0].h, h, 0.1)
+    }
+    // `break-inside: avoid` moves the box along with what overflows it.
+    let whole = pt_run_paginate("$css<div style='display:grid;height:80px;grid-template-rows:80px;break-inside:avoid'><div style='height:160px;background:#f00'></div></div>", RenderOptions.default())
+    assert whole.pages.len() == 2u64 && pt_painted(whole.pages[0], red).is_empty()
+}
+
+test "rows that go on below their grid break like the rows of any other grid" {
+    let css = "<!doctype html><style>@page{size:360px 300px;margin:0}body,p{margin:0;font:14px/20px sans-serif}table{border-collapse:collapse}td,th{padding:0}</style>"
+    // The page, the words on the first page and those on the second one.
+    let cases: [(str, [str], [str])] = [
+        // A label moves along with its field, and what comes after the grid doesn't print over it.
+        ("<div style='height:250px'></div><div style='display:grid;grid-template-columns:1fr 1fr;height:30px;grid-auto-rows:30px'><p>Name</p><p>Sam</p><p>City</p><p style='padding:5px'>York</p></div><p>Summary</p>", ["Name", "Sam", "Summary"], ["City", "York"]),
+        // A table repeats its header.
+        ("<div style='display:grid;grid-template-rows:1fr 1fr;height:200px'><p>Invoice</p><div style='overflow:hidden'><table><thead><tr><th>Qty</th></tr></thead><tbody><tr style='height:180px'><td>One</td></tr><tr><td>Two</td></tr></tbody></table></div></div>", ["Invoice", "Qty", "One"], ["Qty", "Two"]),
+        // An item that isn't split moves as a whole, unless it starts the page.
+        ("<div style='height:200px'>Heading</div><div style='display:grid;height:60px'><div style='break-inside:avoid'><div style='height:120px'>Start</div>End</div></div>", ["Heading"], ["Start", "End"]),
+        ("<div></div><div style='display:grid;height:60px'><div style='break-inside:avoid'><div style='height:300px'>Start</div>End</div></div>", ["Start"], ["End"]),
+        // An item that ends on the page moves with its row when its content doesn't.
+        ("<div style='height:240px'>Heading</div><div style='display:grid;grid-template-columns:1fr 1fr;grid-template-rows:30px;height:100px'><p>Left</p><div style='break-inside:avoid'><p>Start</p><div style='height:60px'></div><p>End</p></div></div>", ["Heading"], ["Left", "Start", "End"]),
+        // The end of an item with a height of its own still cuts off its content.
+        ("<div style='height:200px'></div><div style='display:grid;height:80px'><div style='height:140px;overflow:hidden'><p style='height:90px'>One</p><p style='height:50px'>Two</p><p>Cut</p></div></div>", ["One"], ["Two"]),
+    ]
+    for (html, one, two) in cases {
+        let out = pt_run_paginate("$css$html", RenderOptions.default())
+        assert out.pages.len() == 2u64
+        for w in one { assert pt_page_contains_text(out.pages[0], w) }
+        for w in two { assert pt_page_contains_text(out.pages[1], w) && (w == "Qty" || !pt_page_contains_text(out.pages[0], w)) }
+        for page in out.pages { assert !pt_page_contains_text(page, "Cut") }
+    }
+}
+
 // Where the page breaks: each word but TOP with its page and its distance in px from the page top.
 priv fn pt_places(body: str) -> str {
     let out = pt_run_paginate("""
@@ -4846,6 +4958,29 @@ test "a box moves as a whole when only its leading edge would stay" {
     </section></main>
     """
     assert pt_places(floated) == "ONE 2:20 "
+}
+
+test "grid items that are higher than their rows at a page end" {
+    // The next row starts after an item that goes on on this page.
+    let main = "<main style=\"display:grid;height:240px\"><div style=\"height:200px\">ONE</div><div style=\"overflow:hidden\"><p style=\"height:50px\">TWO</p><p style=\"height:200px\"></p></div><p style=\"height:130px\">SIX</p></main>"
+    assert pt_places(main) == "ONE 1:20 TWO 1:220 SIX 2:170 "
+    // A row with a set height doesn't grow.
+    let ratio = "<main style=\"display:grid;height:240px;grid-template-rows:85px\"><div style=\"aspect-ratio:1\">ONE</div><p>TWO</p></main>"
+    assert pt_places(ratio) == "ONE 1:20 TWO 1:105 "
+    // A row with a set height still cuts off what is too much for it on the next page.
+    for item in ["", "height:100%;"] {
+        let cut = "<div style=\"height:260px\"></div><main style=\"display:grid;grid-auto-rows:60px\"><div style=\"${item}overflow:hidden\"><p>ONE</p><p>TWO</p><p style=\"height:40px\"></p><p>SIX</p></div></main><p>TEN</p>"
+        assert pt_places(cut) == "ONE 1:280 TWO 2:0 TEN 2:40 "
+    }
+    // A label stays next to content that can't be split, also when the row is higher than a page.
+    let label = "<div style=\"height:200px\"></div><main style=\"display:grid;grid-template-columns:1fr 1fr;max-height:80px\"><p>ONE</p><div><div style=\"height:120px;break-inside:avoid\">TWO</div><p style=\"height:200px\">SIX</p></div></main>"
+    assert pt_places(label) == "ONE 2:0 TWO 2:0 SIX 2:120 "
+    // What is before a forced break in an item stays.
+    let forced = "<div style=\"height:200px\"></div><main style=\"display:grid;grid-template-columns:1fr 1fr;grid-auto-rows:60px\"><p>ONE</p><div style=\"break-inside:avoid\"><p style=\"height:60px\">TWO</p><p style=\"break-before:page;height:80px\">SIX</p></div></main>"
+    assert pt_places(forced).starts_with("ONE 1:220 TWO 1:220 ")
+    // A centered item can start above the page. The rest of it still moves up along with it.
+    let high = "<main style=\"display:grid;height:100px;grid-template-rows:100px;align-items:center\"><div><p style=\"height:200px\">x</p><p style=\"height:210px\">TWO</p><p style=\"height:100px\">SIX</p></div></main>"
+    assert pt_places(high) == "TWO 1:15 SIX 1:225 "
 }
 
 test "margins at a page break" {
@@ -5177,4 +5312,1051 @@ test "gh268 outer collapsed borders stay visible when nested table inside cell s
         }
     }
     assert p1_row2_left && p1_row2_right
+}
+
+test "a text clip without runs isn't taken for text" {
+    assert !svg_command_is_text(DrawCommand.ClipText { runs: [], outlines: true })
+}
+
+// ============================================================================
+// Regression tests for commit 6aa03cb (paginate.blood)
+// ============================================================================
+
+priv fn pt_reg180_make_rgb_png_uri(r: u8, g: u8, b: u8) -> str {
+    let png = std.bytes.Bytes.new()
+    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    for i in 0u64..8u64 { png.push_byte(sig[i]) }
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(4u32)
+    ihdr.push_u32_be(4u32)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(2u8) // 8-bit RGB, no alpha, so crop_decoded_image_subrect accepts it
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    engine_test_push_png_chunk(mut png, "IHDR", ihdr.view_of())
+    let raw = std.bytes.Bytes.new()
+    for _ in 0u64..4u64 {
+        raw.push_byte(0u8) // filter type None
+        for _ in 0u64..4u64 {
+            raw.push_byte(r)
+            raw.push_byte(g)
+            raw.push_byte(b)
+        }
+    }
+    let zdata = zlib_compress(raw.view_of())
+    engine_test_push_png_chunk(mut png, "IDAT", zdata.view_of())
+    let empty: Vec<u8> = []
+    engine_test_push_png_chunk(mut png, "IEND", empty.view_of())
+    let b64 = engine_test_base64_encode(png.view_of())
+    "data:image/png;base64,$b64"
+}
+
+priv fn pt_reg180_stream_pdf(raw: [u8], move opts: RenderOptions) -> (Vec<u8>, u32, u64) {
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw)
+    let init_len = sr.output_len()
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    let pc = sr.page_count()
+    (std.bytes.Bytes.into_vec(move out), pc, init_len)
+}
+
+priv fn pt_reg180_bytes_find_from(hay: [u8], needle: str, start: u64) -> i64 {
+    let n = needle.len()
+    if n == 0u64 {
+        return start.to_i64()
+    }
+    if hay.len() < n || start + n > hay.len() {
+        return -1i64
+    }
+    let limit = hay.len() - n + 1u64
+    let i = start
+    while i < limit {
+        let ok = true
+        for j in 0u64..n {
+            if hay[i + j] != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn pt_reg180_stream_containing(pdf: [u8], needle: str) -> str {
+    let pos: u64 = 0u64
+    while true {
+        let s_idx = pt_reg180_bytes_find_from(pdf, ">>\nstream\n", pos)
+        if s_idx < 0i64 {
+            return ""
+        }
+        let body_start = s_idx.to_u64() + 10u64
+        let e_idx = pt_reg180_bytes_find_from(pdf, "\nendstream", body_start)
+        if e_idx < 0i64 {
+            return ""
+        }
+        let body_end = e_idx.to_u64()
+        let slice = pdf[body_start..body_end]
+        if engine_test_bytes_contains_ascii(slice, needle) {
+            return std.text.from_utf8_lossy(slice)
+        }
+        pos = body_end + 10u64
+    }
+    ""
+}
+
+priv fn pt_reg180_paginate_with_synth_font(html: str, family: str, options: RenderOptions) -> PaginationOutput {
+    let dom = parse_html(html)
+    let init_vw = if options.landscape && options.page_width < options.page_height { options.page_height } else { options.page_width }
+    let init_vh = if options.landscape && options.page_width < options.page_height { options.page_width } else { options.page_height }
+    let sheets: Vec<Stylesheet> = []
+    let next_order: u32 = 1000u32
+    for i in 0..dom.styles.len() {
+        let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], next_order, init_vw, init_vh)
+        sheets.push(move sh)
+        next_order = ord
+    }
+    let _ = next_order
+    let sheet = merge_stylesheets(sheets)
+    let scale = normalize_print_scale(options.scale)
+    let page0 = resolve_page_geometry(sheet, options, 0u32)
+    let viewport_w = page0.width / scale
+    let viewport_h = page0.height / scale
+    let (content_w, content_h) = if scale != 1.0 {
+        resolve_page_content_area(sheet, options, 0u32, "", false)
+    } else {
+        (std.f64.max(36.0, page0.width - page0.margin_left - page0.margin_right),
+         std.f64.max(36.0, page0.height - page0.margin_top - page0.margin_bottom))
+    }
+    let styled = compute_styles(dom, sheet, viewport_w, viewport_h)
+    let title = dom.meta.title.clone()
+    let fonts = FontRegistry.new()
+    let _ = try {
+        fonts.register_ttf_owned(FontInput {
+            family: family.clone()
+            weight: 400
+            style: FontStyle.Normal
+            data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => 0u32 }
+    let lo = layout_document_with_pages(
+        move dom,
+        move styled,
+        mut fonts,
+        content_w,
+        content_h,
+        viewport_w,
+        viewport_h,
+        sheet,
+        options,
+    )
+    paginate_document_with_images(
+        move lo.root,
+        lo.fixed_boxes.view_of(),
+        move lo.style_pool,
+        move lo.edge_pool,
+        move lo.run_pool,
+        move lo.extras,
+        sheet,
+        options,
+        title,
+        mut fonts,
+        lo.images.view_of(),
+    )
+}
+
+test "test_reg180_writer_objects_rrect_border_image_svg_blur" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+
+    // 1. alpha_rrect_group (translucent bg + translucent border + border-radius) must use PdfWriter.
+    let rrect_html = "<!doctype html><div style='width:80pt;height:40pt;border-radius:10pt;background:rgba(255,0,0,0.5);border:4pt solid rgba(0,0,255,0.5)'></div>"
+    let rrect_pdf = render_html_to_pdf(rrect_html, opts).pdf_bytes
+    assert engine_test_bytes_contains_ascii(rrect_pdf.view_of(), "/Type /Group /S /Transparency")
+
+    // 2. border-image: linear-gradient(...) must use PdfWriter so /ShadingType 2 is emitted.
+    let bi_html = "<!doctype html><div style='width:80pt;height:40pt;border:6pt solid transparent;border-image:linear-gradient(90deg,#ff0000,#0000ff) 1'></div>"
+    let bi_pdf = render_html_to_pdf(bi_html, opts).pdf_bytes
+    assert engine_test_bytes_contains_ascii(bi_pdf.view_of(), "/ShadingType 2")
+
+    // 3. SVG <feGaussianBlur> (FillBlurredRect) must use PdfWriter so /SMask is emitted.
+    let blur_html = "<!doctype html><svg width='80' height='40'><defs><filter id='b'><feGaussianBlur stdDeviation='4'/></filter></defs><rect x='10' y='10' width='40' height='20' fill='#ff0000' filter='url(#b)'/></svg>"
+    let blur_pdf = render_html_to_pdf(blur_html, opts).pdf_bytes
+    assert engine_test_bytes_contains_ascii(blur_pdf.view_of(), "/SMask")
+
+    // 4. Direct unit check on box_tree_needs_writer_objects for SVG BeginBlendGroup, ClipText, FillBlurredRect, FillLinearGradient.
+    let sp = StylePool.new()
+    let probe_cmds: Vec<DrawCommand> = [
+        DrawCommand.BeginBlendGroup { alpha: 1.0, blend_mode: BlendMode.Multiply },
+        DrawCommand.ClipText { runs: [], outlines: true },
+        DrawCommand.FillBlurredRect { rect: Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, radii: CornerRadii.zero(), color: Color.black(), sigma: 2.0 },
+        DrawCommand.FillLinearGradient {
+            rect: Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }
+            radii: CornerRadii.zero()
+            gradient: LinearGradient {
+                angle_deg: 90.0
+                stops: [GradientStop { offset: 0.0, color: Color.black() }, GradientStop { offset: 1.0, color: Color.rgba(255u8, 0u8, 0u8, 255u8) }]
+            }
+        },
+    ]
+    for cmd in move probe_cmds {
+        let ex = LayoutExtra.empty()
+        ex.svg_commands.push(move cmd)
+        let extras: Vec<LayoutExtra> = [move ex]
+        let bx = LayoutBox {
+            kind: BoxKind.Svg
+            flags: 0u8
+            style_id: 0u32
+            edges_id: 0u32
+            extra_id: 0u32
+            rect: Rect { x: 0.0, y: 0.0, w: 20.0, h: 20.0 }
+            run_start: 0u32
+            run_len: 0u16
+            children: []
+        }
+        let boxes: Vec<LayoutBox> = [move bx]
+        assert box_tree_needs_writer_objects(boxes.view_of(), sp, extras.view_of(), 0u32)
+    }
+}
+
+test "test_reg180_cropped_png_ids_no_collision_across_batches" {
+    let png_a = pt_reg180_make_rgb_png_uri(220u8, 20u8, 20u8)
+    let png_b = pt_reg180_make_rgb_png_uri(20u8, 20u8, 220u8)
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>@page { size: 400pt 260pt; margin: 20pt; } body { margin: 0; font-size: 9pt; } td { padding: 2pt; }</style></head><body><table><tbody>")
+    b.push_str("<tr><td><img src='")
+    b.push_str(png_a)
+    b.push_str("' style='width:20pt;height:40pt;object-fit:cover;display:block'></td></tr>")
+    for i in 1u64..135u64 {
+        b.push_str("<tr><td>Row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("<tr><td><img src='")
+    b.push_str(png_b)
+    b.push_str("' style='width:20pt;height:40pt;object-fit:cover;display:block'></td></tr>")
+    for i in 136u64..145u64 {
+        b.push_str("<tr><td>Row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let (pdf, pc, init_len) = pt_reg180_stream_pdf(raw.view_of(), move opts)
+    assert init_len > 0u64
+    assert pc >= 5u32
+    let v = pdf.view_of()
+    // png_a -> /Im1, cropped png_a -> /Im2; lazy.min_img_id=3 -> png_b -> /Im3, cropped png_b -> /Im4 (zero collisions!).
+    assert engine_test_count_ascii(v, "/Im2 Do") == 1u32
+    assert engine_test_count_ascii(v, "/Im4 Do") == 1u32
+    assert engine_test_count_ascii(v, "/Im2 ") == 2u32
+    assert engine_test_count_ascii(v, "/Im4 ") == 2u32
+}
+
+test "test_reg180_switch_page_name_updates_page_area_width" {
+    let html = """
+    <!doctype html><html><head><style>
+      @page { size: 300pt 400pt; margin: 20pt; }
+      @page wide { size: 700pt 300pt; margin: 20pt; }
+      body { margin: 0; font-family: Helvetica; font-size: 12pt; }
+      .w { page: wide; }
+    </style></head><body>
+      <div class="w"><div style="margin-left: 360pt">FARRIGHT</div></div>
+    </body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1u64
+    assert out.pages[0].width > 650.0
+    assert pt_page_contains_text(out.pages[0], "FARRIGHT")
+}
+
+test "test_reg180_mc_pag_split_table_preserves_caption_colgroup_spacing" {
+    // 1. Multi-page multicol table split via mc_pag_split_box_vertical preserves top caption & colgroup bg.
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>@page { size: 400pt 180pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 9pt; } .mc { column-count: 2; column-gap: 10pt; } table { width: 100%; border-collapse: collapse; } td { height: 30pt; padding: 0; }</style></head><body><div class='mc'><table><caption>CAP-TOP</caption><colgroup><col style='background:#123456'></colgroup><tbody>")
+    for i in 0u64..14u64 {
+        b.push_str("<tr><td>TR")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody></table></div></body></html>")
+    let html_top = std.text.from_utf8_lossy(b.view_of())
+    let out_top = pt_run_paginate(html_top, RenderOptions.default())
+    assert out_top.pages.len() >= 2u64
+    assert pt_page_contains_text(out_top.pages[0], "CAP-TOP")
+    assert !pt_page_fills(out_top.pages[0], 0x12u8, 0x34u8, 0x56u8).is_empty()
+    assert !pt_page_fills(out_top.pages[1], 0x12u8, 0x34u8, 0x56u8).is_empty()
+
+    // 2. Bottom caption preserved on tail fragment.
+    let b2 = std.bytes.Bytes.new()
+    b2.push_str("<!doctype html><html><head><style>@page { size: 400pt 180pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 9pt; } .mc { column-count: 2; column-gap: 10pt; } table { width: 100%; border-collapse: collapse; } caption { caption-side: bottom; } td { height: 30pt; padding: 0; }</style></head><body><div class='mc'><table><caption>CAP-BOT</caption><tbody>")
+    for i in 0u64..14u64 {
+        b2.push_str("<tr><td>BR")
+        b2.push_u64(i)
+        b2.push_str("</td></tr>")
+    }
+    b2.push_str("</tbody></table></div></body></html>")
+    let html_bot = std.text.from_utf8_lossy(b2.view_of())
+    let out_bot = pt_run_paginate(html_bot, RenderOptions.default())
+    assert out_bot.pages.len() >= 2u64
+    let last_p = out_bot.pages.len() - 1u64
+    assert pt_page_contains_text(out_bot.pages[last_p], "CAP-BOT")
+
+    // 3. Multicol table split preserves vertical border-spacing between rows.
+    let html_sp = """
+    <!doctype html><html><head><style>
+      @page { size: 400pt 260pt; margin: 20pt; }
+      body { margin: 0; font-family: Helvetica; font-size: 9pt; }
+      .mc { column-count: 2; height: 95pt; }
+      table { width: 100%; border-collapse: separate; border-spacing: 0 12pt; }
+      td { height: 20pt; padding: 0; }
+    </style></head><body><div class="mc"><table><tbody>
+      <tr><td>SPR0</td></tr><tr><td>SPR1</td></tr><tr><td>SPR2</td></tr>
+      <tr><td>SPR3</td></tr><tr><td>SPR4</td></tr><tr><td>SPR5</td></tr>
+    </tbody></table></div></body></html>
+    """
+    let out_sp = pt_run_paginate(html_sp, RenderOptions.default())
+    if pt_page_find_text_run(out_sp.pages[0], "SPR0") is .Some(r0)
+        && pt_page_find_text_run(out_sp.pages[0], "SPR1") is .Some(r1)
+    {
+        assert r1.y - r0.y >= 30.0
+    } else {
+        assert false
+    }
+}
+
+test "test_reg180_cmd_masked_text_shadow_transparent_cliptext" {
+    let (_, base_run) = pt_synth_font_run("AAA", 10.0, 30.0)
+    let trans_run = base_run.clone()
+    trans_run.color = Color.transparent()
+    trans_run.stroke_color = .None
+
+    // Direct call to cmd_masked_text_shadow must promote transparent run color to opaque black.
+    let out: Vec<DrawCommand> = []
+    cmd_masked_text_shadow(mut out, trans_run, Color.rgba(0u8, 255u8, 0u8, 255u8))
+    assert out.len() >= 1u64
+    let found_opaque_direct = false
+    if out[0] is DrawCommand.BeginSoftMask { mask_cmds, .. } {
+        for mc in mask_cmds {
+            if mc is DrawCommand.DrawText { run } {
+                assert !run.color.is_transparent()
+                assert run.color.a == 255u8
+                found_opaque_direct = true
+            }
+        }
+    }
+    assert found_opaque_direct
+
+    // Via build_drop_shadow_cmds with an SVG/CSS soft mask wrapping a transparent ClipText.
+    let src: Vec<DrawCommand> = [
+        DrawCommand.BeginSoftMask { is_alpha: true, mask_cmds: [DrawCommand.SaveState, DrawCommand.RestoreState] },
+        DrawCommand.ClipText { runs: [move trans_run], outlines: false },
+        DrawCommand.EndSoftMask,
+    ]
+    let sh_cmds = build_drop_shadow_cmds(src.view_of(), 4.0, 4.0, 0.0, Color.rgba(0u8, 255u8, 0u8, 255u8), 64u64)
+    let found_opaque_shadow = false
+    for sc in sh_cmds {
+        if sc is DrawCommand.BeginSoftMask { mask_cmds, .. } {
+            for mc in mask_cmds {
+                if mc is DrawCommand.DrawText { run } {
+                    assert !run.color.is_transparent()
+                    assert run.color.a == 255u8
+                    found_opaque_shadow = true
+                }
+            }
+        }
+    }
+    assert found_opaque_shadow
+}
+
+test "test_reg180_svg_foreignobject_subpixel_overflow_filter_state_balance" {
+    let html = """
+    <!doctype html><html><head><style>
+      @page { size: 300pt 200pt; margin: 20pt; }
+      body { margin: 0; font-family: Helvetica; font-size: 10pt; }
+    </style></head><body>
+      <svg width="100" height="60" style="margin-left: 10.3pt; overflow: hidden; filter: drop-shadow(3pt 3pt 0 #000000)">
+        <foreignObject x="0" y="0" width="100" height="60">
+          <div xmlns="http://www.w3.org/1999/xhtml" style="background: #ff0000; width: 40pt; height: 20pt">FO</div>
+        </foreignObject>
+      </svg>
+    </body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1u64
+    assert pt_page_contains_text(out.pages[0], "FO")
+    let saves: i64 = 0i64
+    let restores: i64 = 0i64
+    let depth: i64 = 0i64
+    for cmd in out.pages[0].commands {
+        match cmd {
+            DrawCommand.SaveState => {
+                saves += 1i64
+                depth += 1i64
+            }
+            DrawCommand.RestoreState => {
+                restores += 1i64
+                depth -= 1i64
+                assert depth >= 0i64
+            }
+            _ => ()
+        }
+    }
+    assert saves == restores
+    assert depth == 0i64
+}
+
+test "test_reg180_paint_box_shadows_translated_uses_box_clip" {
+    let html = """
+    <!doctype html><html><head><style>
+      @page { size: 300pt 200pt; margin: 20pt; }
+      body { margin: 0; }
+    </style></head><body>
+      <div style="margin-left: 400pt; width: 40pt; height: 20pt; transform: translateX(-350pt); box-shadow: 0 0 0 6pt #00aa00; background: #ffffff"></div>
+    </body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1u64
+    let cmds = out.pages[0].commands.view_of()
+    let found_shadow = false
+    let max_clip_w = 0.0
+    for i in 0u64..cmds.len() {
+        if cmds[i] is DrawCommand.FillRect { color, .. } {
+            if color.r == 0u8 && color.g == 0xaau8 && color.b == 0u8 && i >= 1u64 {
+                found_shadow = true
+                // Walk back to the shadow exterior ClipPath command.
+                let j = i
+                while j > 0u64 {
+                    j -= 1u64
+                    if cmds[j] is DrawCommand.ClipPath { ops, .. } {
+                        if ops.len() >= 2u64 {
+                            if ops[0] is PathOp.MoveTo { x: x0, .. }
+                                && ops[1] is PathOp.LineTo { x: x1, .. }
+                            {
+                                let w = std.f64.abs(x1 - x0)
+                                if w > max_clip_w { max_clip_w = w }
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+    assert found_shadow
+    assert max_clip_w > 40.0
+}
+
+test "test_reg180_opaque_jpeg_object_fit_contain_preserves_bg" {
+    let jpg = engine_test_make_jpeg_uri()
+    // 40pt x 40pt matches the 1x1 JPEG aspect ratio so cr == bg_r; background_covered_by_opaque_image
+    // must still check object-fit and preserve the parent background for contain/none/scale-down.
+    for fit in ["contain", "none", "scale-down"] {
+        let html = "<!doctype html><html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; }</style></head><body><div style='width:40pt;height:40pt;background:#11cc22'><img src='$jpg' style='display:block;width:40pt;height:40pt;object-fit:$fit'></div></body></html>"
+        let out = pt_run_paginate(html, RenderOptions.default())
+        assert !pt_page_fills(out.pages[0], 0x11u8, 0xccu8, 0x22u8).is_empty()
+    }
+    // Control: object-fit: cover still covers the parent background cleanly.
+    let cover_html = "<!doctype html><html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; }</style></head><body><div style='width:40pt;height:40pt;background:#11cc22'><img src='$jpg' style='display:block;width:40pt;height:40pt;object-fit:cover'></div></body></html>"
+    let cover_out = pt_run_paginate(cover_html, RenderOptions.default())
+    assert pt_page_fills(cover_out.pages[0], 0x11u8, 0xccu8, 0x22u8).is_empty()
+}
+
+test "test_reg180_alpha_rrect_group_preserves_conic_and_layered_bg" {
+    // 1. Conic gradient on translucent rounded box with translucent border must not be dropped.
+    let conic_html = "<!doctype html><div style='width:80pt;height:40pt;border-radius:10pt;border:4pt solid rgba(0,0,255,0.5);background-color:rgba(255,0,0,0.5);background-image:conic-gradient(#ff0000,#00ff00)'></div>"
+    let conic_out = pt_run_paginate(conic_html, RenderOptions.default())
+    let has_conic = false
+    for cmd in conic_out.pages[0].commands {
+        if cmd is DrawCommand.FillConicGradient { .. } {
+            has_conic = true
+        }
+    }
+    assert has_conic
+
+    // 2. Layered additional_backgrounds (`none, linear-gradient(...)`) must not be dropped.
+    let layered_html = "<!doctype html><div style='width:80pt;height:40pt;border-radius:10pt;border:4pt solid rgba(0,0,255,0.5);background-color:rgba(255,0,0,0.5);background-image:none, linear-gradient(#00ff00,#0000ff)'></div>"
+    let layered_out = pt_run_paginate(layered_html, RenderOptions.default())
+    let has_linear = false
+    for cmd in layered_out.pages[0].commands {
+        if cmd is DrawCommand.FillLinearGradient { .. } {
+            has_linear = true
+        }
+    }
+    assert has_linear
+}
+
+test "test_reg180_text_shadow_extending_into_clip_not_culled" {
+    let html = """
+    <!doctype html><html><head><style>
+      @page { size: 300pt 200pt; margin: 20pt; }
+      body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 12pt; }
+    </style></head><body>
+      <div style="width: 100pt; height: 20pt; overflow: hidden">
+        <div style="margin-top: 28pt; text-shadow: 0 -22pt 0 #00aa00">CASTIN</div>
+      </div>
+    </body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert pt_page_contains_text(out.pages[0], "CASTIN")
+    let has_green_shadow = false
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.DrawText { run } {
+            if run.text.contains("CASTIN") && run.color.r == 0u8 && run.color.g == 0xaau8 && run.color.b == 0u8 {
+                has_green_shadow = true
+            }
+        }
+    }
+    assert has_green_shadow
+}
+
+test "test_reg180_padded_inline_top_stack_sub_and_inline_block" {
+    let html = """
+    <!doctype html><html><head><style>
+      @page { size: 300pt 200pt; margin: 20pt; }
+      body { margin: 0; font-family: 'SynthPad'; font-size: 16pt; line-height: 24pt; }
+    </style></head><body>
+      <p><span style="padding: 2pt 4pt; background: #eeeeee">AA<sub style="font-size: 10pt">VV</sub><span style="display: inline-block; vertical-align: top; padding-top: 14pt"><span>AVA</span></span></span></p>
+    </body></html>
+    """
+    let out = pt_reg180_paginate_with_synth_font(html, "SynthPad", RenderOptions.default())
+    assert out.pages.len() == 1u64
+    let text_ys: Vec<f64> = []
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.DrawText { run } {
+            text_ys.push(run.y)
+        }
+    }
+    assert text_ys.len() == 3u64
+    // <sub> (VV) must stay below base (AA) baseline (not snap upward to outer padded span top).
+    assert text_ys[1] > text_ys[0] + 1.5
+    // Nested inline-block (AVA) with 14pt top padding must not teleport up onto outer span baseline.
+    assert text_ys[2] >= text_ys[0] + 8.0
+}
+
+test "test_reg180_streaming_wrapper_break_before_metadata_and_abs_cb" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+    <!doctype html><html><head><style>
+      @page { size: 400pt 260pt; margin: 20pt; }
+      body { margin: 0; font-family: Helvetica; font-size: 9pt; }
+      td { padding: 2pt; }
+    </style></head><body>
+      <p>INTRO-P1</p>
+      <div id="sec-wrap" style="break-before: page; contain: layout; padding-top: 10pt">
+        <div style="position: absolute; top: 5pt; left: 10pt">ABS-IN-WRAP</div>
+        <table><tbody>
+    """)
+    for i in 0u64..140u64 {
+        b.push_str("<tr><td>Row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("""
+        </tbody></table>
+      </div>
+      <p><a href="#sec-wrap">JUMP-WRAP</a></p>
+    </body></html>
+    """)
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let (pdf, pc, init_len) = pt_reg180_stream_pdf(raw.view_of(), move opts)
+    assert init_len > 0u64
+    assert pc >= 5u32
+    let v = pdf.view_of()
+
+    // 1. break-before: page separated INTRO-P1 onto page 1, away from Row 0 and ABS-IN-WRAP.
+    let p1_stream = pt_reg180_stream_containing(v, "(INTRO-P1) Tj")
+    assert !p1_stream.is_empty()
+    assert !p1_stream.contains("(Row 0) Tj")
+    assert !p1_stream.contains("(ABS-IN-WRAP) Tj")
+
+    // 2. position: relative wrapper established abs_cb_page on page 2, so ABS-IN-WRAP is on Row 0's page.
+    let p2_stream = pt_reg180_stream_containing(v, "(Row 0) Tj")
+    assert !p2_stream.is_empty()
+    assert p2_stream.contains("(ABS-IN-WRAP) Tj")
+
+    // 3. record_box_own_metadata recorded #sec-wrap so <a href="#sec-wrap"> resolved to a Link annotation.
+    assert engine_test_bytes_contains_ascii(v, "/Subtype /Link")
+}
+
+test "test_reg180_streaming_block_mode_break_avoid_and_break_after" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+    <!doctype html><html><head><style>
+      @page { size: 400pt 140pt; margin: 20pt; }
+      body { margin: 0; font-family: Helvetica; font-size: 9pt; }
+      div { margin: 0; padding: 0; }
+      .blk { height: 25pt; }
+    </style></head><body>
+    """)
+    // 128 blocks x 25pt = 32 exact full pages (100pt content height) in Batch 0.
+    for i in 0u64..128u64 {
+        b.push_str("<div class='blk'>B0-")
+        b.push_u64(i)
+        b.push_str("</div>")
+    }
+    // Batch 1 / trailing blocks placed via sess_place_flow_boxes:
+    b.push_str("<div style='height:60pt'>FILLER-B1</div>")
+    b.push_str("<div style='height:30pt;break-after:avoid'>KEEP-HEADING</div>")
+    b.push_str("<div style='height:30pt'>KEEP-BODY</div>")
+    b.push_str("<div style='break-before:page;height:60pt'>FILLER-B2</div>")
+    b.push_str("<div style='height:30pt'>PREV-AVOID</div>")
+    b.push_str("<div style='height:30pt;break-before:avoid'>NEXT-AVOID</div>")
+    b.push_str("<div style='height:20pt;break-after:page'>AFTER-BRK</div>")
+    b.push_str("<div style='height:20pt'>POST-BRK</div>")
+    for i in 0u64..4u64 {
+        b.push_str("<div class='blk'>TAIL-")
+        b.push_u64(i)
+        b.push_str("</div>")
+    }
+    b.push_str("</body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let (pdf, pc, init_len) = pt_reg180_stream_pdf(raw.view_of(), move opts)
+    assert init_len > 0u64
+    assert pc >= 36u32
+    let v = pdf.view_of()
+
+    // break-after: avoid keeps KEEP-HEADING with KEEP-BODY (not orphaned with FILLER-B1).
+    let kh_stream = pt_reg180_stream_containing(v, "(KEEP-HEADING) Tj")
+    assert !kh_stream.is_empty()
+    assert kh_stream.contains("(KEEP-BODY) Tj")
+    assert !kh_stream.contains("(FILLER-B1) Tj")
+
+    // break-before: avoid keeps PREV-AVOID with NEXT-AVOID (not orphaned with FILLER-B2).
+    let pa_stream = pt_reg180_stream_containing(v, "(PREV-AVOID) Tj")
+    assert !pa_stream.is_empty()
+    assert pa_stream.contains("(NEXT-AVOID) Tj")
+    assert !pa_stream.contains("(FILLER-B2) Tj")
+
+    // break-after: page separates AFTER-BRK and POST-BRK onto different pages.
+    let ab_stream = pt_reg180_stream_containing(v, "(AFTER-BRK) Tj")
+    assert !ab_stream.is_empty()
+    assert !ab_stream.contains("(POST-BRK) Tj")
+}
+
+test "test_reg180_streaming_late_positioned_no_dup_and_running_preserved" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+    <!doctype html><html><head><style>
+      @page {
+        size: 400pt 180pt;
+        margin: 20pt;
+        @top-center { content: element(cellhdr); font-family: Helvetica; font-size: 8pt; }
+      }
+      body { margin: 0; font-family: Helvetica; font-size: 9pt; }
+      td { padding: 2pt; }
+      .runhdr { position: running(cellhdr); }
+    </style></head><body>
+      <div style="height: 110pt">INTRO</div>
+      <table><tbody>
+        <tr><td style="height: 40pt">R0<div style="position: absolute; top: 5pt; left: 5pt">LATE-ABS-ROW</div></td></tr>
+    """)
+    for i in 1u64..140u64 {
+        if i == 5u64 {
+            b.push_str("<tr><td>Row 5<span class='runhdr'>RUN-CELL-HDR</span></td></tr>")
+        } else {
+            b.push_str("<tr><td>Row ")
+            b.push_u64(i)
+            b.push_str("</td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let (pdf, pc, init_len) = pt_reg180_stream_pdf(raw.view_of(), move opts)
+    assert init_len > 0u64
+    assert pc >= 8u32
+    let v = pdf.view_of()
+
+    // Row 0 overflowed page 1 and had late_icb_abs; it must NOT be duplicated by pool rewind.
+    assert engine_test_count_ascii(v, "(LATE-ABS-ROW) Tj") == 1u32
+
+    // Running element from Row 5 must remain intact across subsequent page pool rewinds.
+    assert engine_test_count_ascii(v, "(RUN-CELL-HDR) Tj") >= pc - 2u32
+}
+
+test "test_reg180_streaming_prune_svg_decls_no_batch_leak" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>@page { size: 400pt 260pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 9pt; } rect.grn { fill: #00ff00; }</style></head><body><table><tbody>")
+    b.push_str("<tr><td><svg width=\"20\" height=\"20\"><rect class=\"grn\" width=\"20\" height=\"20\"/></svg></td></tr>")
+    for i in 1u64..128u64 {
+        b.push_str("<tr><td>R")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    // Row 128 reuses the exact same DOM node IDs as Row 0 after rewind, without class="grn".
+    b.push_str("<tr><td><svg width=\"20\" height=\"20\"><rect width=\"20\" height=\"20\"/></svg></td></tr>")
+    for i in 129u64..140u64 {
+        b.push_str("<tr><td>R")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let (pdf, pc, init_len) = pt_reg180_stream_pdf(raw.view_of(), move opts)
+    assert init_len > 0u64
+    assert pc >= 4u32
+    // Only Row 0's <rect class="grn"> should paint green (0 1 0 rg); Row 128 must not inherit it.
+    assert engine_test_count_ascii(pdf.view_of(), "0 1 0 rg") == 1u32
+}
+
+test "test_ghsa2_bg_space_tiny_tile_no_spin" {
+    let zero_len = Length { kind: LengthKind.Pt, value: 0.0, pct: 0.0 }
+
+    // 1. Degenerate RepeatStyle.Space where (orig_dim + 0.001) / tile_dim >= 2 produces negative step on pre-fix code
+    // and spins forever in `while start + tile_dim <= clip_pos + 0.01`.
+    let (_, step_neg, rep_neg) = compute_bg_axis_tiling(RepeatStyle.Space, 0.0, 0.0001, 10.0, 0.0005, zero_len)
+    assert !rep_neg && step_neg >= 0.0
+
+    // 2. Tiny tile_dim < 0.01 must not repeat or spin even when orig_dim >> tile_dim.
+    let (_, _, rep_tiny) = compute_bg_axis_tiling(RepeatStyle.Space, 0.0, 100.0, 50.0, 1.0e-6, zero_len)
+    assert !rep_tiny
+    let (_, step_rep_tiny, rep_r_tiny) = compute_bg_axis_tiling(RepeatStyle.Repeat, 0.0, 100.0, 50.0, 1.0e-9, zero_len)
+    assert !rep_r_tiny && step_rep_tiny >= 0.01
+
+    // 3. Normal RepeatStyle.Space O(1) direct math parity:
+    // orig_dim = 105.0, tile_dim = 10.0 -> count = 10, step = 10 + 5/9 = 10.555555..., clip_pos = 10.5:
+    // initial start = 0.0, 0 + 10 <= 10.51 -> advances by 1 step to 10.555555...
+    let (s_ok, step_ok, rep_ok) = compute_bg_axis_tiling(RepeatStyle.Space, 0.0, 105.0, 10.5, 10.0, zero_len)
+    assert rep_ok
+    assert pt_approx(step_ok, 10.0 + 5.0 / 9.0, 1.0e-6)
+    assert pt_approx(s_ok, step_ok, 1.0e-6)
+
+    // 4. End-to-end HTML/CSS pagination with tiny background-size + background-repeat: space must complete cleanly.
+    let html = """
+    <!doctype html><html><head><style>
+      @page { size: 200pt 200pt; margin: 10pt; }
+      .a {
+        width: 0.0001pt; height: 20pt; border: 10pt solid black;
+        background-image: linear-gradient(red, blue);
+        background-size: 0.0005pt 10pt;
+        background-repeat: space;
+        background-origin: content-box;
+        background-clip: border-box;
+      }
+      .b {
+        width: 80pt; height: 20pt; border: 10pt solid black;
+        background-image: linear-gradient(green, yellow);
+        background-size: 0.0005pt 10pt;
+        background-repeat: space;
+        background-origin: border-box;
+        background-clip: content-box;
+      }
+    </style></head><body><div class="a"></div><div class="b"></div></body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1u64
+}
+
+test "test_ghsa2_max_doc_pages_cap" {
+    // 1. Multiple tall empty blocks + tall container + trailing table would exceed 15,000 pages uncapped;
+    // must stop cleanly at MAX_DOC_PAGES (10,000).
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>@page { size: 200pt 100pt; margin: 10pt; } body { margin: 0; }</style></head><body>")
+    for _ in 0u64..16u64 {
+        b.push_str("<div style='height:80000pt'></div>")
+    }
+    b.push_str("<div style='height:20000pt'><p>tail</p></div>")
+    b.push_str("<table><tr><td>after</td></tr></table></body></html>")
+    let out = pt_run_paginate(b.into_str_lossy(), RenderOptions.default())
+    assert out.pages.len() == 10000u64
+
+    // 2. Direct LayoutBox tree with 10,050 forced break-before: page siblings must also stop at MAX_DOC_PAGES.
+    let sp = StylePool.new()
+    let ep = EdgePool.new()
+    let rp = TextRunPool.new()
+    let brk_st = ComputedStyle.default()
+    brk_st.display = Display.Block
+    brk_st.break_before = BreakValue.Always
+    let brk_sid = sp.intern(move brk_st)
+    let kids: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(10050u64)
+    for i in 0u64..10050u64 {
+        let bx = LayoutBox {
+            kind: BoxKind.Block
+            flags: 0u8
+            style_id: brk_sid
+            edges_id: 0u32
+            extra_id: BOX_EXTRA_NONE
+            rect: Rect { x: 0.0, y: i.to_f64() * 10.0, w: 100.0, h: 10.0 }
+            run_start: 0u32
+            run_len: 0u16
+            children: []
+        }
+        kids.push(move bx)
+    }
+    let root = LayoutBox {
+        kind: BoxKind.Block
+        flags: 0u8
+        style_id: 0u32
+        edges_id: 0u32
+        extra_id: BOX_EXTRA_NONE
+        rect: Rect { x: 0.0, y: 0.0, w: 100.0, h: 100500.0 }
+        run_start: 0u32
+        run_len: 0u16
+        children: move kids
+    }
+    let opts = RenderOptions.default()
+    opts.page_width = 200.0
+    opts.page_height = 100.0
+    let fonts = FontRegistry.new()
+    let out2 = paginate_document_with_images(
+        move root, [], move sp, move ep, move rp, [], parse_stylesheet(""), opts, "", mut fonts, [],
+    )
+    assert out2.pages.len() == 10000u64
+}
+
+test "test_ghsa2_table_avoid_chain_linear_and_parity" {
+    // 1. Parity: short break-after: avoid chain moves together; forced break interrupts chain;
+    // last row break-after: avoid stays with <tfoot>.
+    let html_parity = """
+    <!doctype html><html><head><style>
+      @page { size: 300pt 120pt; margin: 10pt; }
+      body { margin: 0; font-family: Helvetica; font-size: 9pt; }
+      table { border-collapse: separate; border-spacing: 0 2pt; width: 100%; }
+      td { height: 22pt; padding: 0; }
+      tr.av { break-after: avoid; }
+      tr.fb { break-before: page; }
+    </style></head><body>
+      <div style="height: 55pt">LEAD</div>
+      <table>
+        <tbody>
+          <tr class="av"><td>CHAIN-A</td></tr>
+          <tr class="av"><td>CHAIN-B</td></tr>
+          <tr><td>CHAIN-C</td></tr>
+          <tr class="av"><td>PRE-FORCED</td></tr>
+          <tr class="fb"><td>POST-FORCED</td></tr>
+          <tr class="av"><td>BEFORE-FOOT</td></tr>
+        </tbody>
+        <tfoot><tr><td>FOOT-ROW</td></tr></tfoot>
+      </table>
+    </body></html>
+    """
+    let out_p = pt_run_paginate(html_parity, RenderOptions.default())
+    assert out_p.pages.len() >= 3u64
+    // CHAIN-A/B/C fit together on a fresh page (3 * 24pt = 72pt <= 100pt) so all 3 move off page 1.
+    let pg_a = for pi in 0..out_p.pages.len() {
+        if pt_page_contains_text(out_p.pages[pi], "CHAIN-A") { break pi }
+    } else { 999u64 }
+    assert pg_a >= 1u64
+    assert pt_page_contains_text(out_p.pages[pg_a], "CHAIN-B")
+    assert pt_page_contains_text(out_p.pages[pg_a], "CHAIN-C")
+    // Forced break separates PRE-FORCED and POST-FORCED onto distinct pages.
+    let pg_pre = for pi in 0..out_p.pages.len() {
+        if pt_page_contains_text(out_p.pages[pi], "PRE-FORCED") { break pi }
+    } else { 999u64 }
+    let pg_post = for pi in 0..out_p.pages.len() {
+        if pt_page_contains_text(out_p.pages[pi], "POST-FORCED") { break pi }
+    } else { 999u64 }
+    assert pg_pre < pg_post
+    // BEFORE-FOOT has break-after: avoid so it stays on the same page as FOOT-ROW.
+    let pg_bf = for pi in 0..out_p.pages.len() {
+        if pt_page_contains_text(out_p.pages[pi], "BEFORE-FOOT") { break pi }
+    } else { 999u64 }
+    assert pt_page_contains_text(out_p.pages[pg_bf], "FOOT-ROW")
+
+    // 2. O(N) scaling: 12,000 table rows all with break-after: avoid (72M inner steps on pre-fix O(N^2)).
+    let sp = StylePool.new()
+    let ep = EdgePool.new()
+    let rp = TextRunPool.new()
+    let tbl_st = ComputedStyle.default()
+    tbl_st.display = Display.Table
+    let tbl_sid = sp.intern(move tbl_st)
+    let row_st = ComputedStyle.default()
+    row_st.display = Display.TableRow
+    row_st.break_after = BreakValue.Avoid
+    let row_sid = sp.intern(move row_st)
+    let nrows: u64 = 12000u64
+    let rows: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(nrows)
+    for ri in 0..nrows {
+        rows.push(LayoutBox {
+            kind: BoxKind.TableRow
+            flags: 0u8
+            style_id: row_sid
+            edges_id: 0u32
+            extra_id: BOX_EXTRA_NONE
+            rect: Rect { x: 0.0, y: ri.to_f64() * 10.0, w: 200.0, h: 10.0 }
+            run_start: 0u32
+            run_len: 0u16
+            children: []
+        })
+    }
+    let tbl = LayoutBox {
+        kind: BoxKind.Table
+        flags: 0u8
+        style_id: tbl_sid
+        edges_id: 0u32
+        extra_id: BOX_EXTRA_NONE
+        rect: Rect { x: 0.0, y: 0.0, w: 200.0, h: nrows.to_f64() * 10.0 }
+        run_start: 0u32
+        run_len: 0u16
+        children: move rows
+    }
+    let root = LayoutBox {
+        kind: BoxKind.Block
+        flags: 0u8
+        style_id: 0u32
+        edges_id: 0u32
+        extra_id: BOX_EXTRA_NONE
+        rect: Rect { x: 0.0, y: 0.0, w: 200.0, h: nrows.to_f64() * 10.0 }
+        run_start: 0u32
+        run_len: 0u16
+        children: [move tbl]
+    }
+    let opts = RenderOptions.default()
+    opts.page_width = 300.0
+    opts.page_height = 500.0
+    let fonts = FontRegistry.new()
+    let out_big = paginate_document_with_images(
+        move root, [], move sp, move ep, move rp, [], parse_stylesheet(""), opts, "", mut fonts, [],
+    )
+    assert out_big.pages.len() >= 200u64 && out_big.pages.len() <= 400u64
+}
+
+test "test_ghsa2_merge_sort_grid_and_z_order" {
+    // 1. push_z_pairs_sorted_tasks: correctness + stability on duplicate z-index + O(N log N) on 4,000 reverse pairs.
+    let small_pairs: Vec<(i32, HoistedBox)> = []
+    let small_zs: [i32] = [5, 1, 5, -2, 1, 0, -2]
+    for i in 0..small_zs.len() {
+        let bx = LayoutBox {
+            kind: BoxKind.Block
+            flags: 0u8
+            style_id: i.to_u32()
+            edges_id: 0u32
+            extra_id: BOX_EXTRA_NONE
+            rect: Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }
+            run_start: 0u32
+            run_len: 0u16
+            children: []
+        }
+        small_pairs.push((small_zs[i], HoistedBox { box: move bx, clips: [] }))
+    }
+    let stack: Vec<PaintTask> = []
+    push_z_pairs_sorted_tasks(mut stack, move small_pairs, 0u32)
+    // Stack is LIFO: popping yields ascending z-index, preserving original DOM order (style_id) on ties.
+    // Expected pop order of style_ids: z=-2 (3, 6), z=0 (5), z=1 (1, 4), z=5 (0, 2).
+    let expected_ids: [u32] = [3u32, 6u32, 5u32, 1u32, 4u32, 0u32, 2u32]
+    assert stack.len() == expected_ids.len()
+    for ei in 0..expected_ids.len() {
+        let task = stack[stack.len() - 1u64 - ei]
+        match task {
+            PaintTask.Enter { box, .. } => assert box.style_id == expected_ids[ei]
+            _ => assert false
+        }
+    }
+
+    let n_z: u64 = 30000u64
+    let big_pairs: Vec<(i32, HoistedBox)> = Vec.with_capacity< (i32, HoistedBox) >(n_z)
+    for i in 0..n_z {
+        let z = (n_z - 1u64 - i).to_i32()
+        let bx = LayoutBox {
+            kind: BoxKind.Block
+            flags: 0u8
+            style_id: i.to_u32()
+            edges_id: 0u32
+            extra_id: BOX_EXTRA_NONE
+            rect: Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }
+            run_start: 0u32
+            run_len: 0u16
+            children: []
+        }
+        big_pairs.push((z, HoistedBox { box: move bx, clips: [] }))
+    }
+    let big_stack: Vec<PaintTask> = []
+    push_z_pairs_sorted_tasks(mut big_stack, move big_pairs, 0u32)
+    assert big_stack.len() == n_z
+    // Top of stack must be z=0 (original idx n_z - 1); bottom must be z=n_z-1 (original idx 0).
+    match big_stack[n_z - 1u64] {
+        PaintTask.Enter { box, .. } => assert box.style_id == (n_z - 1u64).to_u32()
+        _ => assert false
+    }
+    match big_stack[0] {
+        PaintTask.Enter { box, .. } => assert box.style_id == 0u32
+        _ => assert false
+    }
+
+    // 2. place_grid_or_flex_container: < 0.5pt same-row DOM-order stability + 3,000 reverse-y items O(N log N).
+    let sp = StylePool.new()
+    let ep = EdgePool.new()
+    let rp = TextRunPool.new()
+    let grid_st = ComputedStyle.default()
+    grid_st.display = Display.Grid
+    let grid_sid = sp.intern(move grid_st)
+    let item_st = ComputedStyle.default()
+    item_st.display = Display.Block
+    let item_sid = sp.intern(move item_st)
+
+    // Parity check: 3 items where item 0 (y=20.0) and item 1 (y=19.7, within 0.5pt) stay in DOM order,
+    // while item 2 (y=0.0) moves before them.
+    let g_kids: Vec<LayoutBox> = [
+        LayoutBox {
+            kind: BoxKind.Block, flags: 0u8, style_id: item_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+            rect: Rect { x: 0.0, y: 20.0, w: 40.0, h: 10.0 }, run_start: 0u32, run_len: 0u16, children: []
+        },
+        LayoutBox {
+            kind: BoxKind.Block, flags: 0u8, style_id: item_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+            rect: Rect { x: 50.0, y: 19.7, w: 40.0, h: 10.0 }, run_start: 0u32, run_len: 0u16, children: []
+        },
+        LayoutBox {
+            kind: BoxKind.Block, flags: 0u8, style_id: item_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+            rect: Rect { x: 100.0, y: 0.0, w: 40.0, h: 10.0 }, run_start: 0u32, run_len: 0u16, children: []
+        },
+    ]
+    let g_box = LayoutBox {
+        kind: BoxKind.Grid, flags: 0u8, style_id: grid_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+        rect: Rect { x: 0.0, y: 0.0, w: 200.0, h: 30.0 }, run_start: 0u32, run_len: 0u16, children: move g_kids
+    }
+    // Scale check: 15,000 reverse-y grid children (112M inner steps on pre-fix O(N^2) insertion sort).
+    let n_g: u64 = 15000u64
+    let big_g_kids: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(n_g)
+    for i in 0..n_g {
+        big_g_kids.push(LayoutBox {
+            kind: BoxKind.Block, flags: 0u8, style_id: item_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+            rect: Rect { x: 0.0, y: (n_g - 1u64 - i).to_f64() * 5.0, w: 100.0, h: 4.0 },
+            run_start: 0u32, run_len: 0u16, children: []
+        })
+    }
+    let big_g_box = LayoutBox {
+        kind: BoxKind.Grid, flags: 0u8, style_id: grid_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+        rect: Rect { x: 0.0, y: 0.0, w: 200.0, h: n_g.to_f64() * 5.0 },
+        run_start: 0u32, run_len: 0u16, children: move big_g_kids
+    }
+    let root = LayoutBox {
+        kind: BoxKind.Block, flags: 0u8, style_id: 0u32, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+        rect: Rect { x: 0.0, y: 0.0, w: 200.0, h: n_g.to_f64() * 5.0 + 40.0 },
+        run_start: 0u32, run_len: 0u16, children: [move g_box, move big_g_box]
+    }
+    let opts = RenderOptions.default()
+    opts.page_width = 300.0
+    opts.page_height = 500.0
+    let fonts = FontRegistry.new()
+    let out_g = paginate_document_with_images(
+        move root, [], move sp, move ep, move rp, [], parse_stylesheet(""), opts, "", mut fonts, [],
+    )
+    assert out_g.pages.len() >= 120u64 && out_g.pages.len() <= 400u64
 }

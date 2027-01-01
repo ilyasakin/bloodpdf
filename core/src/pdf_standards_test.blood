@@ -388,11 +388,11 @@ test "PDF/UA-1 marks ClipText (7 Tr) runs, decorative images, table scope=both, 
     assert engine_test_bytes_contains_ascii(pdf, "/Scope /Column")
     assert engine_test_bytes_contains_ascii(pdf, "/RowSpan 2")
     assert engine_test_bytes_contains_ascii(pdf, "/ColSpan 2")
-    // Synced /Keywords + <pdf:Keywords> + unified engine version 1.7.0
+    // Synced /Keywords + <pdf:Keywords> + unified engine version 1.8.2
     assert engine_test_bytes_contains_ascii(pdf, "/Keywords (PDF/UA, ZUGFeRD & Factur-X)")
     assert engine_test_bytes_contains_ascii(pdf, "<pdf:Keywords>PDF/UA, ZUGFeRD &amp; Factur-X</pdf:Keywords>")
-    assert engine_test_bytes_contains_ascii(pdf, "/Creator (bloodpdf 1.7.0)")
-    assert engine_test_bytes_contains_ascii(pdf, "<xmp:CreatorTool>bloodpdf 1.7.0</xmp:CreatorTool>")
+    assert engine_test_bytes_contains_ascii(pdf, "/Creator (bloodpdf 1.8.2)")
+    assert engine_test_bytes_contains_ascii(pdf, "<xmp:CreatorTool>bloodpdf 1.8.2</xmp:CreatorTool>")
 }
 
 test "build_cmyk_icc_profile produces valid ICC v2.1 CMYK profile and PDF/A attaches it to DeviceCMYK images" {
@@ -506,4 +506,189 @@ test "ARIA roles, AccName 1.2 precedence (aria-labelledby > aria-label > alt > t
     for w in res.warnings {
         assert !w.contains("missing document") && !w.contains("heading hierarchy") && !w.contains("missing alt text")
     }
+}
+
+test "SVG text filled with a gradient is tagged once" {
+    let gradient = "<linearGradient id='g'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.tagged = true
+    for attrs in ["fill='url(#g)'", "fill='url(#g)' stroke='black'", "fill='url(#g)' stroke='black' color='transparent'", "fill='red'"] {
+        let html = "<!DOCTYPE html><html lang='en'><title>t</title><svg width='90' height='30'>$gradient<text y='20' $attrs>Logo</text></svg></html>"
+        let pdf = std.text.from_utf8_lossy(render_html_to_pdf(html, opts).pdf_bytes.view_of())
+        assert pdf.split("<< /MCID ").len() == 2u64
+    }
+}
+
+test "SVG text filled with a gradient is clipped by its outlines and stays text" {
+    let html = "<svg width='90' height='30'><linearGradient id='g'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient><text y='20' font-family='TestSans' fill='url(#g)'>Logo</text></svg>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.tagged = false
+    let ttf = font_test_build_synthetic_ttf()
+    opts.fonts = [FontInput { family: "TestSans", weight: 400u16, style: FontStyle.Normal, data: move ttf }]
+    let pdf = render_html_to_pdf(html, opts).pdf_bytes
+    assert engine_test_bytes_contains_ascii(pdf.view_of(), "7 Tr\n")
+    assert !engine_test_bytes_contains_ascii(pdf.view_of(), "/SMask")
+}
+
+// ============================================================================
+// Regression Tests (reg180 — commit 6aa03cb)
+// ============================================================================
+
+test "test_reg180_pdfa_box_shadow_smask_omits_interpolate_true" {
+    let html = "<!doctype html><html lang=\"en\"><head><title>Shadow</title></head><body><div style=\"width:100px;height:60px;margin:20px;background:#ffffff;box-shadow:0 4px 12px rgba(0,0,0,0.4);\"></div></body></html>"
+
+    // Non-PDF/A emits blur SMask with /Interpolate true (confirms blur SMask path is exercised)
+    let opts_plain = RenderOptions.default()
+    opts_plain.compress = false
+    let pdf_plain = render_html_to_pdf(html, opts_plain).pdf_bytes
+    assert engine_test_bytes_contains_ascii(pdf_plain.view_of(), "/SMask ")
+    assert engine_test_bytes_contains_ascii(pdf_plain.view_of(), "/Interpolate true")
+
+    // PDF/A-2b and PDF/A-3b MUST omit /Interpolate true (ISO 19005-2/3 §6.2.8)
+    for std_mode in [PdfStandard.PdfA2b, PdfStandard.PdfA3b] {
+        let opts = RenderOptions.default()
+        opts.compress = false
+        opts.pdf_standard = std_mode
+        let pdf = render_html_to_pdf(html, opts).pdf_bytes
+        assert engine_test_bytes_contains_ascii(pdf.view_of(), "/SMask ")
+        assert !engine_test_bytes_contains_ascii(pdf.view_of(), "/Interpolate true")
+    }
+}
+
+test "test_reg180_tagged_streaming_overlay_wraps_artifact_no_duplicate_mcid" {
+    // Part A: direct encode_overlay_direct on a tagged StreamingPdfWriter wraps commands in /Artifact BMC ... EMC
+    let fonts = FontRegistry.new()
+    let sw = StreamingPdfWriter.new(false)
+    let enc = PageStreamEncoder.new()
+    enc.set_tagged(true)
+    let page_id = enc.begin_page_direct(mut sw, fonts)
+    let ov_cmds: Vec<DrawCommand> = [
+        DrawCommand.DrawText {
+            run: TextRun {
+                x: 20.0
+                y: 20.0
+                font_id: 0u32
+                tag_id: 1u32
+                font_size: 10.0
+                color: Color.black()
+                text: "Running Header"
+                gids: []
+                letter_spacing: 0.0
+                word_spacing: 0.0
+                width: 80.0
+            }
+        }
+    ]
+    let empty_forms: Vec<(u32, f64, f64)> = []
+    let ov = enc.encode_overlay_direct(
+        mut sw,
+        page_id,
+        PAGE_A4_WIDTH,
+        PAGE_A4_HEIGHT,
+        mut ov_cmds,
+        empty_forms.view_of(),
+        fonts,
+        false,
+    )
+    assert engine_test_bytes_contains_ascii(ov.view_of(), "/Artifact BMC\n")
+    assert engine_test_bytes_contains_ascii(ov.view_of(), "EMC\n")
+    assert !engine_test_bytes_contains_ascii(ov.view_of(), "/MCID ")
+
+    // Part B: end-to-end tagged streaming PDF with position: running(hdr) has no colliding /MCID 0
+    let parts: Vec<str> = [
+        "<!doctype html><html lang=\"en\"><head><title>Tagged Stream</title><style>",
+        "@page { size: A5; margin: 40pt; @top-center { content: element(hdr); } }",
+        ".hdr { position: running(hdr); }",
+        "</style></head><body><div class=\"hdr\"><p>Running Header</p></div><table><tbody>",
+    ]
+    for i in 0u64..300u64 {
+        parts.push("<tr><td>Row $i</td></tr>")
+    }
+    parts.push("</tbody></table></body></html>")
+    let html = std.text.join(parts, "")
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.tagged = true
+    let res = render_html_to_pdf(html, opts)
+    let pdf = res.pdf_bytes.view_of()
+    assert res.page_count > 1u32
+    assert engine_test_bytes_contains_ascii(pdf, "/Artifact BMC\n")
+    assert engine_test_count_ascii(pdf, "<< /MCID 0 >>") == res.page_count
+}
+
+// ============================================================================
+// Regression Tests (GHSA-4mfq-w8pf-wjcq — Lead 18)
+// ============================================================================
+
+test "test_ghsa2_aria_labelledby_dedup_ref_cap_and_byte_cap" {
+    // (a) Deduplication (W3C AccName 1.2 §2B.2.b): duplicate IDREFs are only included once
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAAAAABX3VL4AAAADklEQVR4nGNwaGA48B8ABcUCgFiWOssAAAAASUVORK5CYII="
+    let html_dedup = """
+    <!doctype html><html lang="en"><head><title>Dedup</title></head><body>
+    <span id="a" style="display:none">Alpha</span>
+    <span id="b" style="display:none">Beta</span>
+    <img src="data:image/png;base64,$png_b64" width="16" height="16" aria-labelledby="a a a b a b">
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.pdf_standard = PdfStandard.PdfUa1
+    let pdf_dedup = render_html_to_pdf(html_dedup, opts).pdf_bytes
+    assert engine_test_bytes_contains_ascii(pdf_dedup.view_of(), "/Alt (Alpha Beta)")
+    assert !engine_test_bytes_contains_ascii(pdf_dedup.view_of(), "Alpha Alpha")
+
+    // (b) Reference cap at 64 unique resolved targets
+    let parts_cap: Vec<str> = ["<!doctype html><html><body>"]
+    let refs_cap: Vec<str> = []
+    for i in 0u64..80u64 {
+        parts_cap.push("<span id=\"r$i\">t$i</span>")
+        refs_cap.push("r$i")
+    }
+    let ref_list = std.text.join(refs_cap, " ")
+    parts_cap.push("<div id=\"host\" aria-labelledby=\"$ref_list\"></div></body></html>")
+    let dom_cap = parse_html(std.text.join(parts_cap, ""))
+    let host_cap: u32 = 0u32
+    for ni in 0..dom_cap.nodes.len() {
+        if dom_cap.node_get_attr(ni.to_u32(), "id") is .Some(v) && v == "host" {
+            host_cap = ni.to_u32()
+            break
+        }
+    }
+    assert host_cap > 0u32
+    let id_map_cap = Map.new<str, u32>()
+    let ready_cap = false
+    let resolved_cap = tag_resolve_labelledby(dom_cap, host_cap, mut id_map_cap, mut ready_cap)
+    assert resolved_cap.contains("t0")
+    assert resolved_cap.contains("t63")
+    assert !resolved_cap.contains("t64")
+    assert !resolved_cap.contains("t79")
+
+    // (c) Byte cap at 8192 bytes with UTF-8 character boundary truncation (3-byte '€' = E2 82 AC)
+    // 2730 * 3 = 8190 bytes; 3000 * 3 = 9000 bytes -> truncates cleanly at 8190 without splitting UTF-8
+    let euro_buf = std.bytes.Bytes.new()
+    for _ in 0u64..3000u64 {
+        euro_buf.push_str("€")
+    }
+    let euro_str = euro_buf.to_str() ?? ""
+    let html_bytes = "<!doctype html><html><body><span id=\"e1\">$euro_str</span><span id=\"e2\">TAIL</span><div id=\"host\" aria-labelledby=\"e1 e2\"></div></body></html>"
+    let dom_bytes = parse_html(html_bytes)
+    let host_bytes: u32 = 0u32
+    for ni in 0..dom_bytes.nodes.len() {
+        if dom_bytes.node_get_attr(ni.to_u32(), "id") is .Some(v) && v == "host" {
+            host_bytes = ni.to_u32()
+            break
+        }
+    }
+    assert host_bytes > 0u32
+    let id_map_bytes = Map.new<str, u32>()
+    let ready_bytes = false
+    let resolved_bytes = tag_resolve_labelledby(dom_bytes, host_bytes, mut id_map_bytes, mut ready_bytes)
+    assert resolved_bytes.len() == 8190u64
+    assert resolved_bytes.len() <= 8192u64
+    assert !resolved_bytes.contains("TAIL")
+    let rb = std.bytes.of_str(resolved_bytes)
+    assert rb[rb.len() - 3u64] == 0xE2u8 && rb[rb.len() - 2u64] == 0x82u8 && rb[rb.len() - 1u64] == 0xACu8
 }

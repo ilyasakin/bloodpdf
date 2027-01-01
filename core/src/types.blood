@@ -1,5 +1,22 @@
 namespace bloodpdf
 
+// One copy of each for the whole engine: the compiler otherwise writes the comparison out at
+// every call, which adds 38 KB to the release build.
+@inline(never)
+pub fn f64_max(a: f64, b: f64) -> f64 { std.f64.max(a, b) }
+
+@inline(never)
+pub fn f64_min(a: f64, b: f64) -> f64 { std.f64.min(a, b) }
+
+@inline(never)
+pub fn f64_clamp(v: f64, lo: f64, hi: f64) -> f64 { std.f64.clamp(v, lo, hi) }
+
+@inline(never)
+pub fn b_str(mut b: std.bytes.Bytes, s: view str) -> () { b.push_str(s) }
+
+@inline(never)
+pub fn b_byte(mut b: std.bytes.Bytes, v: u8) -> () { b.push_byte(v) }
+
 // ============================================================================
 // bloodpdf v1.0.0 — Canonical Shared Types & Interfaces (caps: [], zero unsafe)
 // Coordinate convention:
@@ -8,9 +25,9 @@ namespace bloodpdf
 //   - `pdf.blood` handles the Y-axis flip to PDF bottom-left space (pdf_y = page_height - y).
 // ============================================================================
 
-pub const BLOODPDF_VERSION: str = "1.7.0"
-pub const BLOODPDF_CREATOR: str = "bloodpdf 1.7.0"
-pub const BLOODPDF_PRODUCER: str = "bloodpdf 1.7.0 (Pure Blood)"
+pub const BLOODPDF_VERSION: str = "1.8.2"
+pub const BLOODPDF_CREATOR: str = "bloodpdf 1.8.2"
+pub const BLOODPDF_PRODUCER: str = "bloodpdf 1.8.2 (Pure Blood)"
 
 // Standard page dimensions in PDF points (1 in = 72 pt, 1 mm = 2.834645669 pt)
 pub const PAGE_A0_WIDTH: f64 = 2383.94
@@ -147,7 +164,7 @@ pub struct CornerRadii {
 }
 
 pub fn CornerRadii.pct_to_i16(pct: f64) -> i16 {
-    std.f64.floor(std.f64.clamp(pct * 100.0, -32700.0, 32700.0) + (if pct < 0.0 { -0.5 } else { 0.5 })).to_i16()
+    std.f64.floor(f64_clamp(pct * 100.0, -32700.0, 32700.0) + (if pct < 0.0 { -0.5 } else { 0.5 })).to_i16()
 }
 
 pub fn CornerRadii.zero() -> CornerRadii {
@@ -352,6 +369,10 @@ pub struct DomTree {
     pub tag_pool: Vec<str>
     pub styles: Vec<str>
     pub meta: DocumentMeta
+    // In px, for `rem` in SVG attributes.
+    pub root_font_size: f64 = 16.0
+    // The root element when this is an SVG document, whose font size `rem` counts from.
+    pub svg_root: u32 = DOM_NONE
 }
 
 pub fn DomTree.node_tag(tree: DomTree, node_id: u32) -> str {
@@ -533,6 +554,7 @@ pub enum LengthKind {
     FitContent
     FitContentBound
     Content
+    Stretch
 }
 
 // Linear length representation:
@@ -591,6 +613,10 @@ pub fn Length.content() -> Length {
     Length { kind: LengthKind.Content, value: 0.0, pct: 0.0 }
 }
 
+pub fn Length.stretch() -> Length {
+    Length { kind: LengthKind.Stretch, value: 0.0, pct: 0.0 }
+}
+
 pub fn Length.is_auto(l: Length) -> bool {
     l.kind == LengthKind.Auto
 }
@@ -605,6 +631,7 @@ pub fn Length.is_intrinsic(l: Length) -> bool {
         || l.kind == LengthKind.FitContent
         || l.kind == LengthKind.FitContentBound
         || l.kind == LengthKind.Content
+        || l.kind == LengthKind.Stretch
 }
 
 pub fn Length.resolve(l: Length, base: f64) -> f64 {
@@ -623,6 +650,7 @@ pub fn Length.resolve(l: Length, base: f64) -> f64 {
         LengthKind.FitContent => 0.0
         LengthKind.FitContentBound => 0.0
         LengthKind.Content => 0.0
+        LengthKind.Stretch => 0.0
     }
 }
 
@@ -638,6 +666,7 @@ pub fn Length.resolve_signed(l: Length, base: f64) -> f64 {
         LengthKind.FitContent => 0.0
         LengthKind.FitContentBound => 0.0
         LengthKind.Content => 0.0
+        LengthKind.Stretch => 0.0
     }
 }
 
@@ -657,6 +686,7 @@ pub fn Length.resolve_opt(l: Length, base: f64) -> Option<f64> {
         LengthKind.FitContent => .None
         LengthKind.FitContentBound => .None
         LengthKind.Content => .None
+        LengthKind.Stretch => .None
     }
 }
 
@@ -858,6 +888,8 @@ pub enum JustifyItems {
     Stretch
     Start
     End
+    Left
+    Right
     Center
     Auto
 }
@@ -920,6 +952,7 @@ pub fn FontLigatures.enabled(ligatures: FontLigatures, letter_spacing: f64) -> b
 pub enum FontNumeric {
     Normal
     Tabular
+    Frac
     Unsupported
 }
 
@@ -1128,6 +1161,11 @@ pub enum ClipPathSpec {
         fill_rule: FillRule
         ref_box: ClipGeometryBox = ClipGeometryBox.BorderBox
     }
+    Path {
+        data: str
+        fill_rule: FillRule
+        ref_box: ClipGeometryBox = ClipGeometryBox.BorderBox
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -1212,6 +1250,13 @@ pub enum ListStyleType {
     LowerRoman
     UpperRoman
     LowerGreek
+    CjkDecimal
+    Armenian
+    Georgian
+    Hebrew
+    Hiragana
+    Katakana
+    ArabicIndic
     DisclosureOpen
     DisclosureClosed
     Custom
@@ -1240,6 +1285,8 @@ pub enum JustifyContent {
     FlexEnd
     Start
     End
+    Left
+    Right
     Center
     SpaceBetween
     SpaceAround
@@ -1334,6 +1381,7 @@ pub struct GridPlacement {
     pub end: i32 = 0
     pub start_name: str = ""
     pub end_name: str = ""
+    pub span_name: str = ""
 }
 
 pub fn GridPlacement.auto() -> GridPlacement {
@@ -1366,11 +1414,11 @@ pub struct GradientStop {
 }
 
 pub fn color_lerp_premul(c0: Color, c1: Color, t: f64) -> Color {
-    let tc = std.f64.clamp(t, 0.0, 1.0)
+    let tc = f64_clamp(t, 0.0, 1.0)
     let a0 = c0.a.to_f64() / 255.0
     let a1 = c1.a.to_f64() / 255.0
     let a = a0 + (a1 - a0) * tc
-    let a_u8 = std.f64.floor(std.f64.clamp(a * 255.0 + 0.5, 0.0, 255.0)).to_u8()
+    let a_u8 = std.f64.floor(f64_clamp(a * 255.0 + 0.5, 0.0, 255.0)).to_u8()
     if a <= 1.0e-6 {
         return Color.rgba(0u8, 0u8, 0u8, 0u8)
     }
@@ -1378,9 +1426,9 @@ pub fn color_lerp_premul(c0: Color, c1: Color, t: f64) -> Color {
     let g = (c0.g.to_f64() * a0 + (c1.g.to_f64() * a1 - c0.g.to_f64() * a0) * tc) / a
     let b = (c0.b.to_f64() * a0 + (c1.b.to_f64() * a1 - c0.b.to_f64() * a0) * tc) / a
     Color.rgba(
-        std.f64.floor(std.f64.clamp(r + 0.5, 0.0, 255.0)).to_u8(),
-        std.f64.floor(std.f64.clamp(g + 0.5, 0.0, 255.0)).to_u8(),
-        std.f64.floor(std.f64.clamp(b + 0.5, 0.0, 255.0)).to_u8(),
+        std.f64.floor(f64_clamp(r + 0.5, 0.0, 255.0)).to_u8(),
+        std.f64.floor(f64_clamp(g + 0.5, 0.0, 255.0)).to_u8(),
+        std.f64.floor(f64_clamp(b + 0.5, 0.0, 255.0)).to_u8(),
         a_u8,
     )
 }
@@ -1400,11 +1448,11 @@ priv fn blink_hsv_light(c: Color) -> Color {
         return Color.rgba(85u8, 85u8, 85u8, c.a)
     }
     let v = max_c.to_f64() / 255.0
-    let mult = std.f64.min(1.0 / v, (v + (1.0 / 3.0)) / v)
+    let mult = f64_min(1.0 / v, (v + (1.0 / 3.0)) / v)
     Color {
-        r: std.f64.clamp(std.f64.floor(c.r.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
-        g: std.f64.clamp(std.f64.floor(c.g.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
-        b: std.f64.clamp(std.f64.floor(c.b.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
+        r: f64_clamp(std.f64.floor(c.r.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
+        g: f64_clamp(std.f64.floor(c.g.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
+        b: f64_clamp(std.f64.floor(c.b.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
         a: c.a
     }
 }
@@ -1415,11 +1463,11 @@ priv fn blink_hsv_dark(c: Color) -> Color {
         return c
     }
     let v = max_c.to_f64() / 255.0
-    let mult = std.f64.max(0.0, (v - 0.33) / v)
+    let mult = f64_max(0.0, (v - 0.33) / v)
     Color {
-        r: std.f64.clamp(std.f64.floor(c.r.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
-        g: std.f64.clamp(std.f64.floor(c.g.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
-        b: std.f64.clamp(std.f64.floor(c.b.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
+        r: f64_clamp(std.f64.floor(c.r.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
+        g: f64_clamp(std.f64.floor(c.g.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
+        b: f64_clamp(std.f64.floor(c.b.to_f64() * mult + 0.5), 0.0, 255.0).to_u8()
         a: c.a
     }
 }
@@ -1446,7 +1494,7 @@ pub fn blink_bevel_dark(c: Color) -> Color {
 // CSS Images 3/4 color stop fixup. Resolve explicit positions in order,
 // evenly space any intervening unpositioned stops, and expand color hints.
 pub fn resolve_gradient_stops(mut stops: Vec<GradientStop>, line_length: f64) -> () {
-    let span = std.f64.max(0.000001, line_length)
+    let span = f64_max(0.000001, line_length)
     let prev: u64 = 0
     let any_hint = false
     for i in 0..stops.len() {
@@ -1454,7 +1502,7 @@ pub fn resolve_gradient_stops(mut stops: Vec<GradientStop>, line_length: f64) ->
         if stops[i].auto_offset { continue }
         let pos = stops[i].offset + stops[i].offset_pt / span
         stops[i].offset_pt = 0.0
-        stops[i].offset = if i == 0 { pos } else { std.f64.max(pos, stops[prev].offset) }
+        stops[i].offset = if i == 0 { pos } else { f64_max(pos, stops[prev].offset) }
         if i > prev + 1 {
             let step = (stops[i].offset - stops[prev].offset) / (i - prev).to_f64()
             for j in (prev + 1)..i {
@@ -1487,7 +1535,7 @@ pub fn resolve_gradient_stops(mut stops: Vec<GradientStop>, line_length: f64) ->
                         let exp = -1.0 / std.f64.log2(h)
                         for k in 0..13u64 {
                             let t = ts[k]
-                            let w = std.f64.clamp(std.f64.exp2(exp * std.f64.log2(t)), 0.0, 1.0)
+                            let w = f64_clamp(std.f64.exp2(exp * std.f64.log2(t)), 0.0, 1.0)
                             let col = color_lerp_premul(c0, c1, w)
                             expanded.push(GradientStop { offset: p0 + t * seg, color: col })
                         }
@@ -1577,6 +1625,9 @@ pub enum TransformOp {
     SkewX { deg: f64 }
     SkewY { deg: f64 }
     Matrix { m: Matrix2D }
+    Perspective { depth: f64 }
+    RotateX { deg: f64 }
+    RotateY { deg: f64 }
 }
 
 pub struct CssDeclaration {
@@ -1767,11 +1818,20 @@ pub struct PageRule {
 pub struct FontFaceRule {
     pub family: str
     pub weight: u16
+    pub weight_max: u16 = 0u16
     pub style: FontStyle
     pub stretch: f64 = 100.0
     pub src_data_uri: str
     pub src_url: str = ""
     pub src_bytes: Vec<u8>
+}
+
+pub struct CssCounterStyle {
+    pub name: str
+    pub system: str
+    pub symbols: Vec<str>
+    pub prefix: str
+    pub suffix: str
 }
 
 pub struct Stylesheet {
@@ -1780,6 +1840,7 @@ pub struct Stylesheet {
     pub font_faces: Vec<FontFaceRule>
     pub layer_order: Vec<str> = []
     pub property_defs: Vec<CssPropertyDef> = []
+    pub counter_styles: Vec<CssCounterStyle> = []
     // Computed style of the root element (<html>), once styles are computed: the page
     // context, and through it the page-margin boxes, inherit from it (CSS Paged Media 3).
     // (a Vec of 0 or 1, so a Stylesheet stays small where it is copied)
@@ -1815,6 +1876,8 @@ pub struct ComputedStyle {
     pub unsupported_function: str = ""
     pub anchor_name: str = ""
     pub position_exprs: Vec<PositionExpr> = []
+    // The expressions behind lengths that layout has resolved, for a box that gets another width on a later page
+    pub resolved_exprs: Vec<PositionExpr> = []
     pub display: Display
     pub position: Position
     pub box_sizing: BoxSizing
@@ -1918,6 +1981,8 @@ pub struct ComputedStyle {
     pub column_gap: f64
     pub row_gap_pct: f64 = 0.0
     pub column_gap_pct: f64 = 0.0
+    pub row_gap_set: bool = false
+    pub column_gap_set: bool = false
 
     pub grid_template_columns: Vec<GridTrackSize>
     pub grid_template_rows: Vec<GridTrackSize>
@@ -2019,6 +2084,16 @@ pub struct ComputedStyle {
     pub bookmark_level: i8 = -1i8
     pub bookmark_label: Vec<ContentToken> = []
     pub bookmark_state_closed: bool = false
+    pub color_scheme_dark: bool = false
+    pub list_style_custom_rule: str = ""
+    pub border_image_gradient: Option<LinearGradient> = .None
+    pub border_image_slice: f64 = 100.0
+    pub border_image_slice_is_pct: bool = true
+    pub text_shadows: Vec<BoxShadow> = []
+    pub text_indent_hanging: bool = false
+    pub text_indent_each_line: bool = false
+    pub text_decoration_skip_ink_none: bool = false
+    pub font_features: Vec<(str, i32)> = []
 }
 
 pub const Z_INDEX_AUTO: i32 = -2_000_000_000i32
@@ -2209,7 +2284,7 @@ priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
 
 @overflow(wrap)
 priv fn fnv_mix_f64(h: u64, v: f64) -> u64 {
-    let clamped = if std.f64.is_nan(v) || std.f64.is_infinite(v) { 0.0 } else { std.f64.clamp(v, -1.0e9, 1.0e9) }
+    let clamped = if std.f64.is_nan(v) || std.f64.is_infinite(v) { 0.0 } else { f64_clamp(v, -1.0e9, 1.0e9) }
     let q = (clamped * 1024.0).to_i64().to_u64()
     fnv_mix_u64(h, q)
 }
@@ -2232,6 +2307,7 @@ priv fn fnv_mix_len(h: u64, l: Length) -> u64 {
         LengthKind.FitContent => 7
         LengthKind.FitContentBound => 8
         LengthKind.Content => 9
+        LengthKind.Stretch => 10
     }
     let h1 = fnv_mix_u64(h, k)
     let h2 = fnv_mix_f64(h1, l.value)
@@ -2248,10 +2324,12 @@ priv fn fnv_mix_str(h: u64, s: str) -> u64 {
     out
 }
 
+@inline(never)
 priv fn len_eq(a: Length, b: Length) -> bool {
     a.kind == b.kind && a.value == b.value && a.pct == b.pct
 }
 
+@inline(never)
 priv fn border_side_eq(a: BorderSide, b: BorderSide) -> bool {
     a.width == b.width && a.style == b.style && a.color == b.color
         && a.width_set == b.width_set && a.color_set == b.color_set
@@ -2368,6 +2446,18 @@ priv fn transform_op_eq(a: TransformOp, b: TransformOp) -> bool {
         TransformOp.Matrix { m } => match b {
             TransformOp.Matrix { m: bm } =>
                 m.a == bm.a && m.b == bm.b && m.c == bm.c && m.d == bm.d && m.e == bm.e && m.f == bm.f
+            _ => false
+        }
+        TransformOp.Perspective { depth } => match b {
+            TransformOp.Perspective { depth: bd } => depth == bd
+            _ => false
+        }
+        TransformOp.RotateX { deg } => match b {
+            TransformOp.RotateX { deg: bd } => deg == bd
+            _ => false
+        }
+        TransformOp.RotateY { deg } => match b {
+            TransformOp.RotateY { deg: bd } => deg == bd
             _ => false
         }
     }
@@ -2551,7 +2641,20 @@ priv fn clip_path_eq(a: ClipPathSpec, b: ClipPathSpec) -> bool {
             }
             _ => false
         }
+        ClipPathSpec.Path { data, fill_rule, ref_box } => match b {
+            ClipPathSpec.Path { data: bd, fill_rule: bf, ref_box: brb } =>
+                ref_box == brb && fill_rule == bf && data == bd
+            _ => false
+        }
     }
+}
+
+priv fn font_features_eq(a: [(str, i32)], b: [(str, i32)]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].0 != b[i].0 || a[i].1 != b[i].1 { return false }
+    }
+    true
 }
 
 priv fn counter_ops_eq(a: [CounterOp], b: [CounterOp]) -> bool {
@@ -2580,6 +2683,20 @@ priv fn grid_areas_eq(a: [Vec<str>], b: [Vec<str>]) -> bool {
     true
 }
 
+priv fn exprs_eq(a: [PositionExpr], b: [PositionExpr]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.property != y.property || x.value != y.value || x.rem_pt != y.rem_pt || x.ch_pt != y.ch_pt
+            || x.lh_pt != y.lh_pt || x.rlh_pt != y.rlh_pt
+        {
+            return false
+        }
+    }
+    true
+}
+
 pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
     if a.unsupported_function != b.unsupported_function { return false }
     if a.display != b.display || a.position != b.position || a.box_sizing != b.box_sizing
@@ -2591,17 +2708,10 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
     {
         return false
     }
-    if a.anchor_name != b.anchor_name || a.position_exprs.len() != b.position_exprs.len() {
+    if a.anchor_name != b.anchor_name || !exprs_eq(a.position_exprs.view_of(), b.position_exprs.view_of())
+        || !exprs_eq(a.resolved_exprs.view_of(), b.resolved_exprs.view_of())
+    {
         return false
-    }
-    for i in 0..a.position_exprs.len() {
-        let x = a.position_exprs[i]
-        let y = b.position_exprs[i]
-        if x.property != y.property || x.value != y.value || x.rem_pt != y.rem_pt || x.ch_pt != y.ch_pt
-            || x.lh_pt != y.lh_pt || x.rlh_pt != y.rlh_pt
-        {
-            return false
-        }
     }
     if !len_eq(a.width, b.width) || !len_eq(a.height, b.height) || a.calc_height != b.calc_height
         || !len_eq(a.min_width, b.min_width) || !len_eq(a.max_width, b.max_width)
@@ -2642,6 +2752,8 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.list_style_image_url != b.list_style_image_url
         || a.accent_color != b.accent_color
         || a.list_style_custom != b.list_style_custom
+        || a.list_style_custom_rule != b.list_style_custom_rule
+        || a.color_scheme_dark != b.color_scheme_dark
     {
         return false
     }
@@ -2651,6 +2763,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || !len_eq(a.flex_basis, b.flex_basis) || a.order != b.order
         || a.row_gap != b.row_gap || a.column_gap != b.column_gap
         || a.row_gap_pct != b.row_gap_pct || a.column_gap_pct != b.column_gap_pct
+        || a.row_gap_set != b.row_gap_set || a.column_gap_set != b.column_gap_set
         || a.grid_column != b.grid_column || a.grid_row != b.grid_row
     {
         return false
@@ -2765,6 +2878,14 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         && a.bookmark_level == b.bookmark_level
         && a.bookmark_state_closed == b.bookmark_state_closed
         && content_vec_eq(a.bookmark_label.view_of(), b.bookmark_label.view_of())
+        && opt_lin_grad_eq(a.border_image_gradient, b.border_image_gradient)
+        && a.border_image_slice == b.border_image_slice
+        && a.border_image_slice_is_pct == b.border_image_slice_is_pct
+        && shadows_eq(a.text_shadows.view_of(), b.text_shadows.view_of())
+        && a.text_indent_hanging == b.text_indent_hanging
+        && a.text_indent_each_line == b.text_indent_each_line
+        && a.text_decoration_skip_ink_none == b.text_decoration_skip_ink_none
+        && font_features_eq(a.font_features.view_of(), b.font_features.view_of())
 }
 
 priv fn computed_style_hash(s: ComputedStyle) -> u64 {
@@ -2831,6 +2952,8 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
     h = fnv_mix_u64(h, ct_u)
     if !s.container_name.is_empty() { h = fnv_mix_str(h, s.container_name) }
     if !s.list_style_image_url.is_empty() { h = fnv_mix_str(h, s.list_style_image_url) }
+    if !s.list_style_custom_rule.is_empty() { h = fnv_mix_str(h, s.list_style_custom_rule) }
+    if s.color_scheme_dark { h = fnv_mix_u64(h, 0x606u64) }
     if s.accent_color is .Some(ac) { h = fnv_mix_color(h, ac) }
     if s.line_clamp > 0u32 || s.webkit_box || s.webkit_box_vertical {
         h = fnv_mix_u64(h, s.line_clamp.to_u64() * 17u64 + (if s.line_clamp_standard { 1u64 } else { 0u64 }) + (if s.webkit_box { 2u64 } else { 0u64 }) + (if s.webkit_box_vertical { 4u64 } else { 0u64 }))
@@ -2849,6 +2972,14 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
             | (if s.bookmark_state_closed { 1u64 } else { 0u64 })
             | (s.bookmark_label.len() << 1))
     }
+    if s.border_image_gradient.is_some() { h = fnv_mix_u64(h, 0x515u64) }
+    if !s.text_shadows.is_empty() { h = fnv_mix_u64(h, s.text_shadows.len() * 41u64 + 3u64) }
+    if s.text_indent_hanging || s.text_indent_each_line || s.text_decoration_skip_ink_none {
+        h = fnv_mix_u64(h, (if s.text_indent_hanging { 1u64 } else { 0u64 })
+            | (if s.text_indent_each_line { 2u64 } else { 0u64 })
+            | (if s.text_decoration_skip_ink_none { 4u64 } else { 0u64 }))
+    }
+    if !s.font_features.is_empty() { h = fnv_mix_u64(h, s.font_features.len() * 53u64 + 11u64) }
     h
 }
 
@@ -2919,6 +3050,7 @@ pub fn StylePool.intern(mut pool: StylePool, move s: ComputedStyle) -> u32 {
 
 // Blink StyleBuilderConverter::ClampLineWidth (style_builder_converter.cc:1961-1968):
 // non-zero CSS border widths in (0, 1px) snap to 1px (0.75pt); >= 1px floor to integer CSS px.
+@inline(never)
 pub fn blink_clamp_line_width(w_pt: f64) -> f64 {
     if w_pt <= 0.0 {
         return 0.0
@@ -2939,6 +3071,7 @@ pub fn blink_layout_unit_pt(pt: f64) -> f64 {
 
 // Blink LayoutUnit(float) truncating conversion (layout_unit.h:166 SaturatedSet):
 // truncates positive CSS px * 64 toward zero (exact match for @page mm margins & CSS padding).
+@inline(never)
 pub fn blink_layout_unit_trunc_pt(pt: f64) -> f64 {
     if pt <= 0.0 {
         return 0.0
@@ -2948,6 +3081,7 @@ pub fn blink_layout_unit_trunc_pt(pt: f64) -> f64 {
 }
 
 // Blink integer CSS pixel rounding (round(px) * 0.75pt).
+@inline(never)
 pub fn blink_snap_px_pt(pt: f64) -> f64 {
     std.f64.floor(pt * (96.0 / 72.0) + 0.5) * 0.75
 }
@@ -3019,6 +3153,7 @@ pub fn FontMetrics.default_sans() -> FontMetrics {
 pub struct FontInput {
     pub family: str
     pub weight: u16
+    pub weight_max: u16 = 0u16
     pub style: FontStyle
     pub stretch: f64 = 100.0
     pub data: Vec<u8>
@@ -3056,9 +3191,25 @@ pub struct PdfFontResource {
     pub to_unicode_cmap: str
 }
 
+pub struct Type3GlyphDef {
+    pub subset_slot: u32 = 0u32
+    pub code: u8
+    pub width_1000: i32
+    pub bbox_min_x: i32
+    pub bbox_min_y: i32
+    pub bbox_max_x: i32
+    pub bbox_max_y: i32
+    pub ops: Vec<PathOp>
+    pub unicode: u32
+    pub unicode_seq: str = ""
+}
+
 pub struct TextRun {
     pub color_glyphs: Vec<bool> = []
     pub color_layers: Vec<VectorPath> = []
+    pub t3_glyphs: Vec<Type3GlyphDef> = []
+    pub t3_codes: Vec<u8> = []
+    pub t3_mark_codes: Vec<u8> = []
     pub x: f64
     pub y: f64
     pub font_id: u32
@@ -3205,6 +3356,7 @@ pub struct VectorPath {
     pub stroke_gradient: Option<LinearGradient> = .None
     pub stroke_radial_gradient: Option<RadialGradient> = .None
     pub paint_order_stroke_first: bool = false
+    pub clip_fill_rect: Option<Rect> = .None
 }
 
 pub fn VectorPath.empty() -> VectorPath {
@@ -3262,8 +3414,12 @@ pub enum DrawCommand {
     Transform { matrix: Matrix2D }
     ClipRect { rect: Rect, radii: CornerRadii }
     ClipPath { ops: Vec<PathOp>, fill_rule: FillRule }
-    ClipText { runs: Vec<TextRun> }
+    // `outlines`: clip by the outlines of the glyphs, never through a soft mask. The clip then holds in any
+    // coordinate system, next to other soft masks, and its text can be searched.
+    ClipText { runs: Vec<TextRun>, outlines: bool }
     FillRect { rect: Rect, radii: CornerRadii, color: Color }
+    FillBlurredRect { rect: Rect, radii: CornerRadii, color: Color, sigma: f64 }
+    FillBlurredInsetRect { pad_rect: Rect, hole: Rect, hole_radii: CornerRadii, outer_rect: Rect, color: Color, sigma: f64 }
     StrokeRect { rect: Rect, radii: CornerRadii, color: Color, width: f64, style: BorderStyle }
     FillLinearGradient { rect: Rect, radii: CornerRadii, gradient: LinearGradient }
     FillRadialGradient { rect: Rect, radii: CornerRadii, gradient: RadialGradient }
@@ -4050,6 +4206,8 @@ pub struct TableRowCollapsedEdges {
     pub vert_edges: Vec<CollapsedGridEdge>
     pub frag_top_half: bool = false
     pub frag_bot_half: bool = false
+    pub is_repeated_thead: bool = false
+    pub is_repeated_footer: bool = false
 }
 
 pub struct TablePartBgLayer {
@@ -4067,6 +4225,7 @@ pub struct LayoutExtra {
     pub node_id: Option<u32>
     pub content_rect_override: Option<Rect>
     pub image_id: Option<u32>
+    pub img_color_filtered: bool = false
     pub background_tiles: Vec<BackgroundTile>
     pub background_tile_ids: Vec<u32>
     pub svg_commands: Vec<DrawCommand>
@@ -4091,6 +4250,9 @@ pub struct LayoutExtra {
     pub mc_gap: f64 = 0.0
     pub slice_stitched_y_offset: f64 = 0.0
     pub slice_stitched_total_h: f64 = 0.0
+    pub slice_stitched_x_offset: f64 = 0.0
+    pub slice_stitched_total_w: f64 = 0.0
+    pub slice_span_id: u32 = 0u32
     pub slice_cut_edges: u8 = 0u8
     pub table_grid_rect: Option<Rect> = .None
     pub collapsed_row_edges: Option<TableRowCollapsedEdges> = .None
@@ -4440,7 +4602,7 @@ pub fn normalize_print_scale(scale: f64) -> f64 {
     if !(scale == scale) {
         return 1.0
     }
-    std.f64.clamp(scale, 0.1, 2.0)
+    f64_clamp(scale, 0.1, 2.0)
 }
 
 pub fn RenderOptions.default() -> RenderOptions {

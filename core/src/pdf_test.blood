@@ -275,7 +275,7 @@ test "pdf uncompressed content stream contains expected operators and Identity-H
     let pdf = write_pdf(doc)?
     assert bytes_contains_ascii(pdf.view_of(), "/F1 12 Tf")
     assert bytes_contains_ascii(pdf.view_of(), "<00010002000A> Tj")
-    assert bytes_contains_ascii(pdf.view_of(), "/SH0 sh")
+    assert bytes_contains_ascii(pdf.view_of(), "/Pattern cs\n/P0 scn")
     assert bytes_contains_ascii(pdf.view_of(), "/Im0 Do")
     assert bytes_contains_ascii(pdf.view_of(), "/Im1 Do")
     assert bytes_contains_ascii(pdf.view_of(), "beginbfchar")
@@ -734,7 +734,7 @@ test "pdf shading type 2 linear gradients two stop multi stop and single stop fa
     assert bytes_contains_ascii(pdf.view_of(), "/Bounds [0.3 0.7]")
     assert bytes_contains_ascii(pdf.view_of(), "/Encode [0 1 0 1 0 1]")
     assert bytes_contains_ascii(pdf.view_of(), "/SH0 sh")
-    assert bytes_contains_ascii(pdf.view_of(), "/SH1 sh")
+    assert bytes_contains_ascii(pdf.view_of(), "/Pattern cs\n/P0 scn")
     assert bytes_contains_ascii(pdf.view_of(), "/SH2 sh")
 }
 
@@ -788,6 +788,13 @@ test "pdf dashed dotted strokes vector path caps joins and fill rules" {
                 width: 2.0
                 style: BorderStyle.Dashed
             }
+            DrawCommand.StrokeRect {
+                rect: Rect { x: 20.0, y: 200.0, w: 100.0, h: 40.0 }
+                radii: CornerRadii.uniform(4.0)
+                color: Color.black()
+                width: 2.0
+                style: BorderStyle.Dashed
+            }
             DrawCommand.DrawLine {
                 x1: 20.0
                 y1: 160.0
@@ -812,7 +819,9 @@ test "pdf dashed dotted strokes vector path caps joins and fill rules" {
     }
     let pdf = write_pdf(doc)?
     let _ = verify_all_xref_offsets(pdf.view_of())
-    assert bytes_contains_ascii(pdf.view_of(), "0 J [6 4] 0 d\n")
+    // Thin sharp dashed rect emits crisp Blink filled dash rectangles; rounded thin dashed rect emits perimeter-adjusted PDF dash array
+    assert bytes_contains_ascii(pdf.view_of(), "19 740.89 6 2 re\n")
+    assert bytes_contains_ascii(pdf.view_of(), "0 J [6 4.116] 0 d\n")
     assert bytes_contains_ascii(pdf.view_of(), "0 J [1 1] 0 d\n")
     assert bytes_contains_ascii(pdf.view_of(), "2 J\n2 j\n[6 3 2 3] 1.5 d\n")
     assert bytes_contains_ascii(pdf.view_of(), "B*\n")
@@ -1536,13 +1545,13 @@ test "pdf text decoration styles solid double dashed dotted and wavy" {
     let _ = verify_all_xref_offsets(pdf.view_of())
     // Solid line at pdf_y = 350
     assert bytes_contains_ascii(pdf.view_of(), "20 350 m 120 350 l S\n")
-    // Double decoration: two parallel lines around pdf_y = 320
-    assert bytes_contains_ascii(pdf.view_of(), "0.65 w\n[] 0 d\n")
-    // Dashed and Dotted decoration patterns
-    assert bytes_contains_ascii(pdf.view_of(), "0 J [3 2] 0 d\n20 290 m 120 290 l S\n")
-    assert bytes_contains_ascii(pdf.view_of(), "0 J [1 1] 0 d\n20 260 m 120 260 l S\n")
-    // Wavy decoration: round cap/join + cubic Bezier wave curves starting at (20, 230)
-    assert bytes_contains_ascii(pdf.view_of(), "1 J 1 j [] 0 d\n20 230 m\n")
+    // Double decoration: two parallel lines at full thickness around pdf_y = 320
+    assert bytes_contains_ascii(pdf.view_of(), "1 w\n[] 0 d\n")
+    // Dashed and Dotted decoration patterns: Blink-matched filled dash/dot rects for thin lines
+    assert bytes_contains_ascii(pdf.view_of(), "20 289.625 2.25 0.75 re\n")
+    assert bytes_contains_ascii(pdf.view_of(), "20 259.625 0.75 0.75 re f\n")
+    // Wavy decoration: clipped to span + Blink rounded CSS-px stroke + round cap/join + cubic Bezier wave curves at pdf_y = 230
+    assert bytes_contains_ascii(pdf.view_of(), "re W n\n0.75 w\n1 J 1 j [] 0 d\n")
     assert bytes_contains_ascii(pdf.view_of(), "230 c\n")
 }
 
@@ -2116,10 +2125,657 @@ test "emit_page_links drops dangerous URI schemes including control-obfuscated v
     assert !bytes_contains_ascii(pdf.view_of(), "evil.example")
 }
 
+test "a repeating radial gradient with a matrix reaches the corners of the painted area" {
+    let grad = RadialGradient { cx: 0.0, cy: 0.0, rx: 10.0, ry: 10.0, fx: 0.0, fy: 0.0, r0: 0.0, is_pct: false, repeating: true, stops: [], grad_matrix: .None }
+    let area = Rect { x: 0.0, y: 0.0, w: 60.0, h: 80.0 }
+    assert std.f64.abs(radial_repeat_reach(grad, Matrix2D.identity(), 0.0, area, 0.0) - 10.0) < 1.0e-9
+    assert std.f64.abs(radial_repeat_reach(grad, Matrix2D.scale(2.0, 2.0), 0.0, area, 0.0) - 5.0) < 1.0e-9
+    assert radial_repeat_reach(grad, Matrix2D.scale(20.0, 20.0), 0.0, area, 0.0) == 1.0
+}
+
 test "a rounded rect with a square corner closes with its left edge" {
     let path = std.bytes.Bytes.new()
     push_rounded_rect_path(mut path, Rect { x: 10.0, y: 10.0, w: 80.0, h: 40.0 }, CornerRadii { tl: 0.0, tr: 8.0, br: 8.0, bl: 0.0 }, 100.0)
     // A line back to the start before `h` would leave no length to join the corner with.
     assert bytes_contains_ascii(path.view_of(), "10 90 m\n")
     assert bytes_contains_ascii(path.view_of(), "10 50 l\nh\n")
+}
+
+// ============================================================================
+// Regression Tests (reg180 — commit 6aa03cb)
+// ============================================================================
+
+priv fn reg180_pdf_has_defined_res(pdf: [u8], key: str) -> bool {
+    let klen = key.len()
+    if klen == 0u64 || pdf.len() < klen + 5u64 {
+        return false
+    }
+    let found_refs = 0u64
+    let limit = pdf.len() - klen
+    for i in 0..limit {
+        let matched = true
+        for j in 0..klen {
+            if pdf[i + j] != key.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if !matched { continue }
+        let p = i + klen
+        if p >= pdf.len() || pdf[p] < 48u8 || pdf[p] > 57u8 { continue }
+        let obj_id = 0u64
+        while p < pdf.len() && pdf[p] >= 48u8 && pdf[p] <= 57u8 {
+            obj_id = obj_id * 10u64 + (pdf[p] - 48u8).to_u64()
+            p += 1u64
+        }
+        if p + 4u64 <= pdf.len()
+            && pdf[p] == 32u8
+            && pdf[p + 1u64] == 48u8
+            && pdf[p + 2u64] == 32u8
+            && pdf[p + 3u64] == 82u8
+        {
+            let hdr = std.bytes.Bytes.new()
+            hdr.push_u64(obj_id)
+            hdr.push_str(" 0 obj\n")
+            if !bytes_contains_ascii(pdf, std.text.from_utf8_lossy(hdr.view_of())) {
+                return false
+            }
+            found_refs += 1u64
+        }
+    }
+    found_refs > 0u64
+}
+
+priv fn reg180_assert_bounds_strictly_increasing(pdf: [u8]) -> () {
+    let needle = "/Bounds ["
+    let nlen = needle.len()
+    let arrays_checked = 0u64
+    if pdf.len() < nlen {
+        assert false
+        return
+    }
+    let limit = pdf.len() - nlen + 1u64
+    for i in 0..limit {
+        let matched = true
+        for j in 0..nlen {
+            if pdf[i + j] != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if !matched { continue }
+        let p = i + nlen
+        let count = 0u64
+        let prev: f64 = -1.0
+        while p < pdf.len() && pdf[p] != 93u8 {
+            while p < pdf.len() && pdf[p] == 32u8 { p += 1u64 }
+            if p >= pdf.len() || pdf[p] == 93u8 { break }
+            let val: f64 = 0.0
+            while p < pdf.len() && pdf[p] >= 48u8 && pdf[p] <= 57u8 {
+                let d: u8 = pdf[p] - 48u8
+                val = val * 10.0 + d.to_f64()
+                p += 1u64
+            }
+            if p < pdf.len() && pdf[p] == 46u8 {
+                p += 1u64
+                let scale: f64 = 0.1
+                while p < pdf.len() && pdf[p] >= 48u8 && pdf[p] <= 57u8 {
+                    let d: u8 = pdf[p] - 48u8
+                    val += d.to_f64() * scale
+                    scale *= 0.1
+                    p += 1u64
+                }
+            }
+            if count > 0u64 {
+                assert val > prev
+            }
+            prev = val
+            count += 1u64
+        }
+        assert count >= 4u64
+        arrays_checked += 1u64
+    }
+    assert arrays_checked >= 1u64
+}
+
+priv fn reg180_make_synth_bold_run(mut fonts: FontRegistry, fid: u32, text: str, x: f64, y: f64) -> TextRun {
+    let run = fonts.shape_run(fid, text, 14.0, Color.black(), x, y, 0.0, 0.0)
+    run.synthetic_bold = true
+    paint_color_glyphs(fonts, mut run)
+    assert !run.t3_glyphs.is_empty()
+    run
+}
+
+test "test_reg180_streaming_registered_image_in_opacity_xobj" {
+    let imgs = ImageCache.new()
+    assert imgs.register_named("pic_png", engine_test_rgba_png()) == 1
+    let jpg: Vec<u8> = [
+        0xFFu8, 0xD8u8,
+        0xFFu8, 0xE0u8, 0x00u8, 0x04u8, 0x00u8, 0x00u8,
+        0xFFu8, 0xC0u8, 0x00u8, 0x11u8, 0x08u8, 0x00u8, 0x10u8, 0x00u8, 0x10u8, 0x03u8,
+        1u8, 0x11u8, 0u8, 2u8, 0x11u8, 1u8, 3u8, 0x11u8, 1u8,
+        0xFFu8, 0xD9u8,
+    ]
+    assert imgs.register_named("pic_jpg", move jpg) == 2
+
+    // Stubs have non-zero img.id (1 and 2) while named[k].image.id is 0.
+    let .Some(stub_png) = imgs.lookup_named("pic_png", 1u32) else { assert false; return }
+    let .Some(stub_jpg) = imgs.lookup_named("pic_jpg", 2u32) else { assert false; return }
+    let doc_images: Vec<DecodedImage> = [move stub_png, move stub_jpg]
+
+    let fonts = FontRegistry.new()
+    let sw = StreamingPdfWriter.new(false)
+    let enc = PageStreamEncoder.new()
+    let page_id = enc.begin_page_direct(mut sw, fonts)
+    let cmds: Vec<DrawCommand> = [
+        DrawCommand.BeginOpacityGroup { alpha: 0.5 }
+        DrawCommand.DrawImage { image_id: 1u32, rect: Rect { x: 20.0, y: 20.0, w: 40.0, h: 40.0 } }
+        DrawCommand.DrawImage { image_id: 2u32, rect: Rect { x: 70.0, y: 20.0, w: 40.0, h: 40.0 } }
+        DrawCommand.EndOpacityGroup
+    ]
+    enc.append_commands_direct(mut sw, 300.0, 200.0, mut cmds, false)
+    let _ = enc.finish_direct_into_sw(
+        mut sw,
+        page_id,
+        300.0,
+        200.0,
+        StreamedPageFlags { compressed: false, reserve_overlay: false, reserve_annots: false },
+    )
+    let empty_fonts: Vec<PdfFontResource> = []
+    let empty_outlines: Vec<OutlineEntry> = []
+    sw.write_trailer_and_eof_with_named(
+        DocumentMeta.default(),
+        empty_fonts.view_of(),
+        mut doc_images,
+        empty_outlines.view_of(),
+        imgs.named.view_of(),
+    )
+    let pdf = sw.into_bytes()
+    let _ = verify_all_xref_offsets(pdf.view_of())
+    assert reg180_pdf_has_defined_res(pdf.view_of(), "/Im1 ")
+    assert reg180_pdf_has_defined_res(pdf.view_of(), "/Im2 ")
+}
+
+test "test_reg180_streaming_opacity_type3_font_defined" {
+    let fonts = FontRegistry.new()
+    let fid = try {
+        fonts.register_ttf_owned(FontInput {
+            family: "SynthBold", weight: 400u16, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+
+    let inside_run = reg180_make_synth_bold_run(mut fonts, fid, "AV", 20.0, 40.0)
+    let outside_run = reg180_make_synth_bold_run(mut fonts, fid, "AV", 20.0, 80.0)
+
+    let sw = StreamingPdfWriter.new(false)
+    let enc = PageStreamEncoder.new()
+    let page_id = enc.begin_page_direct(mut sw, fonts)
+    let cmds: Vec<DrawCommand> = [
+        DrawCommand.BeginOpacityGroup { alpha: 0.5 }
+        DrawCommand.DrawText { run: move inside_run }
+        DrawCommand.EndOpacityGroup
+        DrawCommand.DrawText { run: move outside_run }
+    ]
+    enc.append_commands_direct(mut sw, 300.0, 200.0, mut cmds, false)
+    let _ = enc.finish_direct_into_sw(
+        mut sw,
+        page_id,
+        300.0,
+        200.0,
+        StreamedPageFlags { compressed: false, reserve_overlay: false, reserve_annots: false },
+    )
+    let font_res = fonts.finalize_resources()
+    let empty_imgs: Vec<DecodedImage> = []
+    let empty_outlines: Vec<OutlineEntry> = []
+    sw.write_trailer_and_eof(
+        DocumentMeta.default(),
+        font_res.view_of(),
+        mut empty_imgs,
+        empty_outlines.view_of(),
+    )
+    let pdf = sw.into_bytes()
+    let _ = verify_all_xref_offsets(pdf.view_of())
+    assert bytes_contains_ascii(pdf.view_of(), "/B0 ")
+    assert reg180_pdf_has_defined_res(pdf.view_of(), "/B0 ")
+}
+
+test "test_reg180_streaming_softmask_type3_font_defined" {
+    let fonts = FontRegistry.new()
+    let fid = try {
+        fonts.register_ttf_owned(FontInput {
+            family: "SynthMask", weight: 400u16, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+
+    let mask_run = reg180_make_synth_bold_run(mut fonts, fid, "AV", 20.0, 40.0)
+    let outside_run = reg180_make_synth_bold_run(mut fonts, fid, "AV", 20.0, 80.0)
+
+    let sw = StreamingPdfWriter.new(false)
+    let enc = PageStreamEncoder.new()
+    let page_id = enc.begin_page_direct(mut sw, fonts)
+    let cmds: Vec<DrawCommand> = [
+        DrawCommand.BeginSoftMask {
+            is_alpha: true
+            mask_cmds: [DrawCommand.DrawText { run: move mask_run }]
+        }
+        DrawCommand.FillRect {
+            rect: Rect { x: 10.0, y: 10.0, w: 100.0, h: 50.0 }
+            radii: CornerRadii.zero()
+            color: Color.rgb(220u8, 38u8, 38u8)
+        }
+        DrawCommand.EndSoftMask
+        DrawCommand.DrawText { run: move outside_run }
+    ]
+    enc.append_commands_direct(mut sw, 300.0, 200.0, mut cmds, false)
+    let _ = enc.finish_direct_into_sw(
+        mut sw,
+        page_id,
+        300.0,
+        200.0,
+        StreamedPageFlags { compressed: false, reserve_overlay: false, reserve_annots: false },
+    )
+    let font_res = fonts.finalize_resources()
+    let empty_imgs: Vec<DecodedImage> = []
+    let empty_outlines: Vec<OutlineEntry> = []
+    sw.write_trailer_and_eof(
+        DocumentMeta.default(),
+        font_res.view_of(),
+        mut empty_imgs,
+        empty_outlines.view_of(),
+    )
+    let pdf = sw.into_bytes()
+    let _ = verify_all_xref_offsets(pdf.view_of())
+    assert bytes_contains_ascii(pdf.view_of(), "/B0 ")
+    assert reg180_pdf_has_defined_res(pdf.view_of(), "/B0 ")
+}
+
+test "test_reg180_repeating_linear_gradient_bounds_strictly_increasing" {
+    let rep_grad = LinearGradient {
+        angle_deg: 90.0
+        repeating: true
+        has_coords: true
+        x1: 0.0
+        y1: 0.0
+        x2: 25.0
+        y2: 0.0
+        stops: [
+            GradientStop { offset: 0.0, color: Color.rgb(255u8, 0u8, 0u8) }
+            GradientStop { offset: 1.0, color: Color.rgb(0u8, 0u8, 255u8) }
+        ]
+    }
+    let doc = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [PageDisplayList {
+            width: 120.0
+            height: 60.0
+            commands: [DrawCommand.FillLinearGradient {
+                rect: Rect { x: 0.0, y: 0.0, w: 100.0, h: 40.0 }
+                radii: CornerRadii.zero()
+                gradient: move rep_grad
+            }]
+            links: []
+        }]
+        fonts: []
+        images: []
+        outlines: []
+        compress: false
+    }
+    let pdf = write_pdf(doc)?
+    let _ = verify_all_xref_offsets(pdf.view_of())
+    reg180_assert_bounds_strictly_increasing(pdf.view_of())
+
+    // End-to-end SVG <linearGradient spreadMethod="repeat">
+    let svg_html = """
+    <svg width="100" height="40">
+      <defs>
+        <linearGradient id="g" x1="0" y1="0" x2="0.25" y2="0" spreadMethod="repeat">
+          <stop offset="0%" stop-color="#ff0000"/>
+          <stop offset="100%" stop-color="#0000ff"/>
+        </linearGradient>
+      </defs>
+      <rect width="100" height="40" fill="url(#g)"/>
+    </svg>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(svg_html, opts)
+    reg180_assert_bounds_strictly_increasing(res.pdf_bytes.view_of())
+}
+
+test "test_reg180_clip_text_mixed_alpha_uses_7tr_and_opaque_emits_3tr" {
+    // (a) Mixed-alpha gradient with -webkit-background-clip: text uses 7 Tr outline clip
+    let opts_mixed = RenderOptions.default()
+    opts_mixed.compress = false
+    opts_mixed.tagged = false
+    add_font_option(mut opts_mixed, "ClipSans", 400u16, FontStyle.Normal, font_test_build_synthetic_ttf())
+    let html_mixed = "<div style=\"font-family:ClipSans;font-size:24pt;background-image:linear-gradient(90deg, rgba(255,0,0,0.5), rgba(0,0,255,1));-webkit-background-clip:text;color:transparent;\">AV</div>"
+    let pdf_mixed = render_html_to_pdf(html_mixed, opts_mixed).pdf_bytes
+    assert bytes_contains_ascii(pdf_mixed.view_of(), "7 Tr\n")
+
+    // (b) Opaque gradient with -webkit-background-clip: text emits invisible 3 Tr searchable text alongside /SMask
+    let opts_opaque = RenderOptions.default()
+    opts_opaque.compress = false
+    opts_opaque.tagged = false
+    add_font_option(mut opts_opaque, "ClipSans", 400u16, FontStyle.Normal, font_test_build_synthetic_ttf())
+    let html_opaque = "<div style=\"font-family:ClipSans;font-size:24pt;background-image:linear-gradient(90deg, #ff0000, #0000ff);-webkit-background-clip:text;color:transparent;\">AV</div>"
+    let pdf_opaque = render_html_to_pdf(html_opaque, opts_opaque).pdf_bytes
+    assert bytes_contains_ascii(pdf_opaque.view_of(), "/SMask ")
+    assert bytes_contains_ascii(pdf_opaque.view_of(), "BT\n3 Tr\n")
+}
+
+// ============================================================================
+// Regression Tests (GHSA-4mfq-w8pf-wjcq — Leads 21, 22, 23)
+// ============================================================================
+
+test "test_ghsa2_wavy_text_decoration_bounded_and_finite" {
+    // (a) Huge wavy decoration is capped at 4096 half-wave segments
+    let doc_huge = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [PageDisplayList {
+            width: 595.0
+            height: 842.0
+            commands: [DrawCommand.DrawTextDecoration {
+                x1: 0.0
+                y1: 50.0
+                x2: 1000000.0
+                y2: 50.0
+                color: Color.rgb(220u8, 38u8, 38u8)
+                width: 1.0
+                style: TextDecorationStyle.Wavy
+            }]
+            links: []
+        }]
+        fonts: []
+        images: []
+        outlines: []
+        compress: false
+    }
+    let pdf_huge = write_pdf(doc_huge)?
+    let _ = verify_all_xref_offsets(pdf_huge.view_of())
+    let wave_ops = engine_test_count_ascii(pdf_huge.view_of(), " c\n")
+    assert wave_ops == 4096u32
+
+    // (b) Non-finite coordinates (NaN, +Inf, -Inf) and equal x1/x2 do not loop or emit wave curves
+    let nan = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+    let doc_bad = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [PageDisplayList {
+            width: 595.0
+            height: 842.0
+            commands: [
+                DrawCommand.DrawTextDecoration {
+                    x1: 0.0, y1: 50.0, x2: pos_inf, y2: 50.0
+                    color: Color.black(), width: 1.0, style: TextDecorationStyle.Wavy
+                }
+                DrawCommand.DrawTextDecoration {
+                    x1: neg_inf, y1: 60.0, x2: 100.0, y2: 60.0
+                    color: Color.black(), width: 1.0, style: TextDecorationStyle.Wavy
+                }
+                DrawCommand.DrawTextDecoration {
+                    x1: nan, y1: 70.0, x2: 100.0, y2: 70.0
+                    color: Color.black(), width: 1.0, style: TextDecorationStyle.Wavy
+                }
+                DrawCommand.DrawTextDecoration {
+                    x1: 50.0, y1: 80.0, x2: 50.0, y2: 120.0
+                    color: Color.black(), width: 1.0, style: TextDecorationStyle.Wavy
+                }
+            ]
+            links: []
+        }]
+        fonts: []
+        images: []
+        outlines: []
+        compress: false
+    }
+    let pdf_bad = write_pdf(doc_bad)?
+    let _ = verify_all_xref_offsets(pdf_bad.view_of())
+    assert engine_test_count_ascii(pdf_bad.view_of(), " c\n") == 0u32
+
+    // (c) Normal finite wavy decoration still renders cubic curves
+    let doc_ok = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [PageDisplayList {
+            width: 300.0
+            height: 100.0
+            commands: [DrawCommand.DrawTextDecoration {
+                x1: 10.0, y1: 50.0, x2: 110.0, y2: 50.0
+                color: Color.black(), width: 1.0, style: TextDecorationStyle.Wavy
+            }]
+            links: []
+        }]
+        fonts: []
+        images: []
+        outlines: []
+        compress: false
+    }
+    let pdf_ok = write_pdf(doc_ok)?
+    let ok_ops = engine_test_count_ascii(pdf_ok.view_of(), " c\n")
+    assert ok_ops > 10u32 && ok_ops < 100u32
+}
+
+test "test_ghsa2_thick_dotted_border_falls_back_to_dash_pattern" {
+    // (a) Huge horizontal thick sharp dotted border falls back to O(1) PDF dash pattern
+    let doc_h = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [PageDisplayList {
+            width: 595.0
+            height: 842.0
+            commands: [DrawCommand.StrokeRect {
+                rect: Rect { x: 10.0, y: 10.0, w: 100000.0, h: 100.0 }
+                radii: CornerRadii.zero()
+                color: Color.black()
+                width: 2.0
+                style: BorderStyle.Dotted
+            }]
+            links: []
+        }]
+        fonts: []
+        images: []
+        outlines: []
+        compress: false
+    }
+    let pdf_h = write_pdf(doc_h)?
+    let _ = verify_all_xref_offsets(pdf_h.view_of())
+    assert bytes_contains_ascii(pdf_h.view_of(), "1 J [0 4] 0 d\n")
+    assert pdf_h.len() < 4096u64
+
+    // (b) Huge vertical thick sharp dotted border also falls back to O(1) PDF dash pattern
+    let doc_v = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [PageDisplayList {
+            width: 595.0
+            height: 842.0
+            commands: [DrawCommand.StrokeRect {
+                rect: Rect { x: 10.0, y: 10.0, w: 100.0, h: 100000.0 }
+                radii: CornerRadii.zero()
+                color: Color.black()
+                width: 2.0
+                style: BorderStyle.Dotted
+            }]
+            links: []
+        }]
+        fonts: []
+        images: []
+        outlines: []
+        compress: false
+    }
+    let pdf_v = write_pdf(doc_v)?
+    let _ = verify_all_xref_offsets(pdf_v.view_of())
+    assert bytes_contains_ascii(pdf_v.view_of(), "1 J [0 4] 0 d\n")
+    assert pdf_v.len() < 4096u64
+
+    // (c) Non-finite dimensions (Inf / NaN) also fall back safely without looping
+    let doc_nf = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [PageDisplayList {
+            width: 595.0
+            height: 842.0
+            commands: [
+                DrawCommand.StrokeRect {
+                    rect: Rect { x: 10.0, y: 10.0, w: 1.0 / 0.0, h: 100.0 }
+                    radii: CornerRadii.zero()
+                    color: Color.black()
+                    width: 2.0
+                    style: BorderStyle.Dotted
+                }
+                DrawCommand.StrokeRect {
+                    rect: Rect { x: 10.0, y: 10.0, w: 0.0 / 0.0, h: 100.0 }
+                    radii: CornerRadii.zero()
+                    color: Color.black()
+                    width: 2.0
+                    style: BorderStyle.Dotted
+                }
+            ]
+            links: []
+        }]
+        fonts: []
+        images: []
+        outlines: []
+        compress: false
+    }
+    let pdf_nf = write_pdf(doc_nf)?
+    let _ = verify_all_xref_offsets(pdf_nf.view_of())
+    assert bytes_contains_ascii(pdf_nf.view_of(), "1 J [0 4] 0 d\n")
+    assert pdf_nf.len() < 4096u64
+
+    // (d) Normal thick sharp dotted border still uses explicit circular dots
+    let doc_ok = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [PageDisplayList {
+            width: 200.0
+            height: 200.0
+            commands: [DrawCommand.StrokeRect {
+                rect: Rect { x: 10.0, y: 10.0, w: 100.0, h: 60.0 }
+                radii: CornerRadii.zero()
+                color: Color.black()
+                width: 2.0
+                style: BorderStyle.Dotted
+            }]
+            links: []
+        }]
+        fonts: []
+        images: []
+        outlines: []
+        compress: false
+    }
+    let pdf_ok = write_pdf(doc_ok)?
+    assert bytes_contains_ascii(pdf_ok.view_of(), "1 J [] 0 d\n")
+    assert !bytes_contains_ascii(pdf_ok.view_of(), "1 J [0 4] 0 d\n")
+}
+
+test "test_ghsa2_outlines_linked_prev_next_linear_time" {
+    // (a) Verify exact O(1) linked /Prev and /Next pointers across top-level and nested siblings
+    let doc_tree = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [PageDisplayList { width: 595.0, height: 842.0, commands: [], links: [] }]
+        fonts: []
+        images: []
+        outlines: [
+            OutlineEntry { title: "Top1", level: 1u8, page_index: 0u32, y: 20.0, closed: false }
+            OutlineEntry { title: "Child1A", level: 2u8, page_index: 0u32, y: 40.0, closed: false }
+            OutlineEntry { title: "Child1B", level: 2u8, page_index: 0u32, y: 60.0, closed: false }
+            OutlineEntry { title: "Child1C", level: 2u8, page_index: 0u32, y: 80.0, closed: false }
+            OutlineEntry { title: "Top2", level: 1u8, page_index: 0u32, y: 120.0, closed: false }
+            OutlineEntry { title: "Top3", level: 1u8, page_index: 0u32, y: 160.0, closed: false }
+        ]
+        compress: false
+    }
+    let pdf_tree = write_pdf(doc_tree)?
+    let _ = verify_all_xref_offsets(pdf_tree.view_of())
+    let s_tree = std.text.from_utf8_lossy(pdf_tree.view_of())
+    // 3 top siblings -> 2 /Prev and 2 /Next; 3 child siblings -> 2 /Prev and 2 /Next => 4 total each
+    assert engine_test_count_ascii(pdf_tree.view_of(), " /Prev ") == 4u32
+    assert engine_test_count_ascii(pdf_tree.view_of(), " /Next ") == 4u32
+    // Verify Top1 has /Next but no /Prev, Top2 has both /Prev and /Next, Top3 has /Prev but no /Next
+    assert s_tree.contains("/Title (Top1)") && s_tree.contains("/Title (Top2)") && s_tree.contains("/Title (Top3)")
+    assert s_tree.contains("/Count 6")
+
+    // (b) 5000 flat sibling outlines serialize in O(N) time with exact 4999 /Prev and 4999 /Next links
+    let many: Vec<OutlineEntry> = []
+    for i in 0u64..5000u64 {
+        many.push(OutlineEntry {
+            title: "H$i"
+            level: 1u8
+            page_index: 0u32
+            y: 20.0
+            closed: false
+        })
+    }
+    let doc_many = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [PageDisplayList { width: 595.0, height: 842.0, commands: [], links: [] }]
+        fonts: []
+        images: []
+        outlines: move many
+        compress: false
+    }
+    let pdf_many = write_pdf(doc_many)?
+    let _ = verify_all_xref_offsets(pdf_many.view_of())
+    assert bytes_contains_ascii(pdf_many.view_of(), "/Count 5000 >>")
+    assert engine_test_count_ascii(pdf_many.view_of(), " /Prev ") == 4999u32
+    assert engine_test_count_ascii(pdf_many.view_of(), " /Next ") == 4999u32
+}
+
+test "compute_blur_grid honors pixel cap for huge sigma and box bounds" {
+    let id = Matrix2D.identity()
+    // Normal box (<= 1024pt) preserves full resolution unchanged.
+    let (_, _, _, _, norm_w, norm_h, _, _) = compute_blur_grid(id, 0.0, 0.0, 100.0, 100.0, 4.0)
+    assert norm_w > 400u64 && norm_w <= 1200u64 && norm_h > 400u64 && norm_h <= 1200u64
+
+    // Huge blur sigma (e.g. feGaussianBlur stdDeviation="10000" or drop-shadow 2000px) must stay <= 512px.
+    let (_, _, _, _, big_w, big_h, _, _) = compute_blur_grid(id, 0.0, 0.0, 500.0, 500.0, 10000.0)
+    assert big_w > 0u64 && big_w <= 512u64 && big_h > 0u64 && big_h <= 512u64
+
+    let (_, _, _, _, wide_w, wide_h, _, _) = compute_blur_grid(id, 0.0, 0.0, 5000.0, 5000.0, 10.0)
+    assert wide_w > 0u64 && wide_w <= 512u64 && wide_h > 0u64 && wide_h <= 512u64
+
+    // Non-finite or huge sigma returns an empty grid instead of NaN dimensions.
+    let huge = 1.0e300
+    let (_, _, _, _, inf_w, inf_h, _, _) = compute_blur_grid(id, 0.0, 0.0, 100.0, 100.0, huge * huge)
+    assert inf_w == 0u64 && inf_h == 0u64
+}
+
+test "test_reg190_wavy_text_decoration_huge_finite_coords" {
+    let doc = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [PageDisplayList {
+            width: 595.0
+            height: 842.0
+            commands: [
+                // Huge finite start_x / end_x would overflow i64 in floor(start_x / half_wl).to_i64()
+                // and burn 4096 off-screen curves.
+                DrawCommand.DrawTextDecoration {
+                    x1: 1.0e20, y1: 50.0, x2: 2.0e20, y2: 50.0
+                    color: Color.black(), width: 1.0, style: TextDecorationStyle.Wavy
+                }
+                // Negative huge finite start_x
+                DrawCommand.DrawTextDecoration {
+                    x1: -1.0e20, y1: 60.0, x2: 100.0, y2: 60.0
+                    color: Color.black(), width: 1.0, style: TextDecorationStyle.Wavy
+                }
+                // Huge finite width overflows width * 3.666667 to +Inf
+                DrawCommand.DrawTextDecoration {
+                    x1: 0.0, y1: 70.0, x2: 100.0, y2: 70.0
+                    color: Color.black(), width: 1.0e308, style: TextDecorationStyle.Wavy
+                }
+            ]
+            links: []
+        }]
+        fonts: []
+        images: []
+        outlines: []
+        compress: false
+    }
+    let pdf = write_pdf(doc)?
+    let _ = verify_all_xref_offsets(pdf.view_of())
+    assert engine_test_count_ascii(pdf.view_of(), " c\n") == 0u32
+    assert engine_test_count_ascii(pdf.view_of(), " re W n\n") == 0u32
+    assert engine_test_count_ascii(pdf.view_of(), " m\n") == 0u32
+    assert !bytes_contains_ascii(pdf.view_of(), "NaN")
+    assert !bytes_contains_ascii(pdf.view_of(), "nan")
+    assert !bytes_contains_ascii(pdf.view_of(), "inf")
+    assert !bytes_contains_ascii(pdf.view_of(), "Infinity")
+    assert pdf.len() < 4096u64
 }

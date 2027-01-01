@@ -493,12 +493,16 @@ test "html5 comments unclosed comments cdata doctype and utf8 bom" {
             comment_count += 1
         }
     }
-    assert comment_count == 2
+    // HTML5 §13.2.5.42: <![CDATA[...]]> in HTML mode is a bogus comment (not text),
+    // while inside foreign SVG it produces raw character data.
+    assert comment_count == 3
     let div_opt = dom_find_first_tag(tree, "div")
     assert div_opt is .Some(_)
     if div_opt is .Some(did) {
-        assert dom_text_content(tree, did) == "hello <raw & 1> "
+        assert dom_text_content(tree, did) == "hello"
     }
+    let svg_tree = parse_html("<svg><text><![CDATA[<raw & 1>]]></text></svg>")
+    assert dom_text_content(svg_tree, 0u32) == "<raw & 1>"
 }
 
 test "html5 attributes quoted single unquoted boolean duplicate and entity decoding" {
@@ -939,4 +943,508 @@ test "streaming parser keeps a huge attribute exact when fed in 64 KiB chunks or
     assert d1.nodes.len() == d3.nodes.len() && d2.nodes.len() == d3.nodes.len()
     assert d1.text_buf == d3.text_buf && d2.text_buf == d3.text_buf
     assert d1.node_get_attr(2u32, "nope").is_none()
+}
+
+priv fn html_test_find_by_id(dom: DomTree, id_val: str) -> u32 {
+    for i in 0..dom.nodes.len() {
+        let nid = i.to_u32()
+        if dom.nodes[i].kind == NodeKind.Element && dom.node_get_attr(nid, "id") == .Some(id_val.clone()) {
+            return nid
+        }
+    }
+    DOM_NONE
+}
+
+priv fn html_test_has_child_tag(dom: DomTree, parent_id: u32, tag: str) -> bool {
+    let cid = dom.first_child(parent_id)
+    while cid != DOM_NONE {
+        if dom.nodes[cid.to_u64()].kind == NodeKind.Element && dom.node_tag(cid) == tag {
+            return true
+        }
+        cid = dom.next_sibling(cid)
+    }
+    false
+}
+
+test "test_reg180_active_fmt_cleared_at_table_boundaries" {
+    // Unclosed <b> inside <td>/<th> must not leak across table cell/table end tags into later <p>.
+    let html = """
+        <html><body>
+            <table><tr><td><b>cell</td><td><p id="p_sib">sib</p></td></tr></table>
+            <p id="p_after1">plain1</p>
+            <table><tr><th><div><b>nested</div></th></tr></table>
+            <p id="p_after2">plain2</p>
+        </body></html>
+    """
+    let dom = parse_html(html)
+    let p_sib = html_test_find_by_id(dom, "p_sib")
+    let p_after1 = html_test_find_by_id(dom, "p_after1")
+    let p_after2 = html_test_find_by_id(dom, "p_after2")
+    assert p_sib != DOM_NONE && p_after1 != DOM_NONE && p_after2 != DOM_NONE
+    assert !html_test_has_child_tag(dom, p_sib, "b")
+    assert !html_test_has_child_tag(dom, p_after1, "b")
+    assert !html_test_has_child_tag(dom, p_after2, "b")
+    assert dom_text_content(dom, p_sib) == "sib"
+    assert dom_text_content(dom, p_after1) == "plain1"
+    assert dom_text_content(dom, p_after2) == "plain2"
+}
+
+test "test_reg180_rewind_clears_active_fmt" {
+    // Block streaming: active_fmt left open in batch 0 must be cleared on return_dom_and_rewind
+    // so batch 1 <p> does not reconstruct a stale <b> (whose attrs were truncated by rewind).
+    let p1 = StreamingHtmlParser.new()
+    p1.batch_row_limit = 2u32
+    p1.feed_owned_str("<html><body><div><b class=\"hi\">b0</div><div>b1</div><p id=\"after_blk\">plain</p></body></html>")
+    let blk_batches: u32 = 0u32
+    loop {
+        match p1.step(true) {
+            HtmlFeedStep.NeedMore => break
+            HtmlFeedStep.BatchReady { mark, .. } => {
+                let dom = p1.take_dom_for_batch()
+                blk_batches += 1u32
+                p1.return_dom_and_rewind(move dom, mark)
+            }
+            HtmlFeedStep.Done => break
+        }
+    }
+    assert blk_batches == 1u32
+    let dom1 = p1.finish_dom()
+    let after_blk = html_test_find_by_id(dom1, "after_blk")
+    assert after_blk != DOM_NONE
+    assert !html_test_has_child_tag(dom1, after_blk, "b")
+    assert dom_text_content(dom1, after_blk) == "plain"
+
+    // Table streaming: <td><div><b class="hi">x</div></td></tr> takes the 2-byte close fast path,
+    // leaving active_fmt populated until return_dom_and_rewind clears it.
+    let p2 = StreamingHtmlParser.new()
+    p2.batch_row_limit = 2u32
+    p2.feed_owned_str("<html><body><table><tbody><tr><td><div><b class=\"hi\">r0</div></td></tr><tr><td>r1</td></tr><tr><td><p id=\"after_tbl\">clean</p></td></tr></tbody></table></body></html>")
+    let tbl_batches: u32 = 0u32
+    loop {
+        match p2.step(true) {
+            HtmlFeedStep.NeedMore => break
+            HtmlFeedStep.BatchReady { mark, .. } => {
+                let dom = p2.take_dom_for_batch()
+                tbl_batches += 1u32
+                p2.return_dom_and_rewind(move dom, mark)
+            }
+            HtmlFeedStep.Done => break
+        }
+    }
+    assert tbl_batches == 1u32
+    let dom2 = p2.finish_dom()
+    let after_tbl = html_test_find_by_id(dom2, "after_tbl")
+    assert after_tbl != DOM_NONE
+    assert !html_test_has_child_tag(dom2, after_tbl, "b")
+    assert dom_text_content(dom2, after_tbl) == "clean"
+}
+
+test "test_reg180_foster_parent_guard_after_rewind" {
+    // Foster-parented content arriving in batch 1+ after return_dom_and_rewind must NOT mutate
+    // locked pre-batch ancestors (which would leave body.first_child dangling after batch 1 rewind).
+    let p = StreamingHtmlParser.new()
+    p.batch_row_limit = 2u32
+    p.feed_owned_str("<html><body><table><tbody><tr><td>r0</td></tr><tr><td>r1</td></tr><div id=\"foster\">FOSTER</div><tr><td>r2</td></tr><tr><td>r3</td></tr></tbody></table><p id=\"end\">END</p></body></html>")
+    let batch_count: u32 = 0u32
+    loop {
+        match p.step(true) {
+            HtmlFeedStep.NeedMore => break
+            HtmlFeedStep.BatchReady { mark, .. } => {
+                let dom = p.take_dom_for_batch()
+                let body_id = dom_find_body(dom)
+                let fc = dom.first_child(body_id)
+                assert fc != DOM_NONE && fc.to_u64() < dom.nodes.len()
+                assert dom.node_tag(fc) == "table"
+                batch_count += 1u32
+                p.return_dom_and_rewind(move dom, mark)
+            }
+            HtmlFeedStep.Done => break
+        }
+    }
+    assert batch_count == 2u32
+    let dom = p.finish_dom()
+    let body_id = dom_find_body(dom)
+    let kids = dom.node_children(body_id)
+    assert kids.len() == 2u64
+    assert dom.node_tag(kids[0]) == "table"
+    assert dom.node_tag(kids[1]) == "p"
+    assert dom_text_content(dom, kids[1]) == "END"
+}
+
+test "test_reg180_foster_text_does_not_merge_into_table_ws" {
+    // Non-whitespace text arriving after a whitespace text node inside <table>/<tbody> must not
+    // merge into the whitespace node; it must be foster-parented before <table>.
+    let p = StreamingHtmlParser.new()
+    let c1 = std.bytes.Bytes.new()
+    c1.push_str("<html><body><table><tbody>   ")
+    let c2 = std.bytes.Bytes.new()
+    c2.push_str("FOSTER<tr><td>cell</td></tr></tbody></table></body></html>")
+    p.feed_bytes(c1.view_of())
+    let _ = p.step(false)
+    p.feed_bytes(c2.view_of())
+    let _ = p.step(true)
+    let dom = p.finish_dom()
+    let body_id = dom_find_body(dom)
+    let kids = dom.node_children(body_id)
+    assert kids.len() == 2u64
+    assert dom.nodes[kids[0].to_u64()].kind == NodeKind.Text
+    assert dom_text_content(dom, kids[0]) == "FOSTER"
+    assert dom.node_tag(kids[1]) == "table"
+    assert !dom_text_content(dom, kids[1]).contains("FOSTER")
+}
+
+test "test_reg180_scan_remaining_tbody_omitted_close_tags" {
+    // scan_remaining_tbody_col_tokens must flush the previous cell BEFORE resetting cur_col on
+    // omitted </tr> or changing cur_colspan on omitted </td>.
+    let p = StreamingHtmlParser.new()
+    p.batch_row_limit = 2u32
+    let html = "<html><body><table><tbody><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr><tr><td>short<td>COL1_LONGEST_WORD<tr><td>COL0_NEXT<td>tiny<tr><td>COL0_KEEP_LONGER<td colspan=\"2\">WIDE_SPAN_MUST_NOT_BE_COL0<td>COL3_VAL</tr></tbody></table></body></html>"
+    p.feed_owned_str(html)
+    let saw_batch = false
+    loop {
+        match p.step(true) {
+            HtmlFeedStep.NeedMore | HtmlFeedStep.Done => break
+            HtmlFeedStep.BatchReady { .. } => {
+                saw_batch = true
+                let cols = p.scan_remaining_tbody_col_tokens()
+                assert cols.len() == 4u64
+                assert cols[0].0 == "COL0_KEEP_LONGER"
+                assert cols[1].0 == "COL1_LONGEST_WORD"
+                assert cols[2].0 == ""
+                assert cols[3].0 == "COL3_VAL"
+                break
+            }
+        }
+    }
+    assert saw_batch
+}
+
+test "test_reg180_rows_after_batch_ignores_quoted_tags" {
+    // rows_after_batch must skip quoted attribute values so "</tbody>" / "<table>" / '</table>'
+    // inside attributes do not prematurely terminate or corrupt the remaining row count.
+    let p = StreamingHtmlParser.new()
+    p.batch_row_limit = 2u32
+    let html = "<html><body><table><tbody><tr><td>0</td></tr><tr><td>1</td></tr><tr data-close=\"</tbody>\" data-tbl=\"<table>\"><td>2</td></tr><tr data-x='</table>'><td>3</td></tr><tr><td>4</td></tr></tbody></table></body></html>"
+    p.feed_owned_str(html)
+    let saw_batch = false
+    loop {
+        match p.step(true) {
+            HtmlFeedStep.NeedMore | HtmlFeedStep.Done => break
+            HtmlFeedStep.BatchReady { .. } => {
+                saw_batch = true
+                assert p.rows_after_batch() == 3u32
+                break
+            }
+        }
+    }
+    assert saw_batch
+}
+
+test "test_reg180_stream_body_base_idx_counts_all_elements" {
+    // return_dom_and_rewind for block streaming must advance stream_body_base_idx by the actual
+    // count of Element children under <body> (including <style> and void <hr>), not just end-tag blocks.
+    let p = StreamingHtmlParser.new()
+    p.batch_row_limit = 2u32
+    p.feed_owned_str("<html><body><style>p{color:red}</style><hr><p>b0</p><p>b1</p><p>b2</p><p>b3</p></body></html>")
+    let batches: Vec<u32> = []
+    loop {
+        match p.step(true) {
+            HtmlFeedStep.NeedMore | HtmlFeedStep.Done => break
+            HtmlFeedStep.BatchReady { base_elem_index, is_table_rows, mark, .. } => {
+                assert !is_table_rows
+                batches.push(base_elem_index)
+                let dom = p.take_dom_for_batch()
+                p.return_dom_and_rewind(move dom, mark)
+            }
+        }
+    }
+    assert batches.len() == 2u64
+    assert batches[0] == 0u32
+    assert batches[1] == 4u32
+    assert p.streamed_block_offset() == 6u32
+}
+
+test "test_reg180_try_activate_stream_tbody_blocks_second_table" {
+    // Once a first <tbody> has already streamed batches (stream_base_elem_idx > 0), a second
+    // <table>/<tbody> must NOT re-activate tbody streaming.
+    let p = StreamingHtmlParser.new()
+    p.batch_row_limit = 2u32
+    let html = "<html><body><table><tbody><tr><td>a0</td></tr><tr><td>a1</td></tr><tr><td>a2</td></tr></tbody></table><table id=\"t2\"><tbody><tr><td>b0</td></tr><tr><td>b1</td></tr><tr><td>b2</td></tr></tbody></table></body></html>"
+    p.feed_owned_str(html)
+    let batch_count: u32 = 0u32
+    loop {
+        match p.step(true) {
+            HtmlFeedStep.NeedMore | HtmlFeedStep.Done => break
+            HtmlFeedStep.BatchReady { is_table_rows, mark, .. } => {
+                assert is_table_rows
+                batch_count += 1u32
+                let dom = p.take_dom_for_batch()
+                p.return_dom_and_rewind(move dom, mark)
+            }
+        }
+    }
+    assert batch_count == 1u32
+    let dom = p.finish_dom()
+    let t2 = html_test_find_by_id(dom, "t2")
+    assert t2 != DOM_NONE
+    let t2_txt = dom_text_content(dom, t2)
+    assert t2_txt == "b0b1b2"
+}
+
+test "test_reg180_implicit_tbody_close_clears_stream_tbody" {
+    // When a second <tbody> implicitly closes an open <tbody> (with no </tbody> tag),
+    // stream_tbody_id must be cleared so the new <tbody> can activate streaming cleanly.
+    let p = StreamingHtmlParser.new()
+    p.batch_row_limit = 2u32
+    let html = "<html><body><table><tbody id=\"tb1\"><tr><td>a0</td></tr><tbody id=\"tb2\"><tr><td>b0</td></tr><tr><td>b1</td></tr><tr><td>b2</td></tr></tbody></table></body></html>"
+    p.feed_owned_str(html)
+    let saw_tb2_batch = false
+    loop {
+        match p.step(true) {
+            HtmlFeedStep.NeedMore | HtmlFeedStep.Done => break
+            HtmlFeedStep.BatchReady { container_id, is_table_rows, mark, .. } => {
+                assert is_table_rows
+                let dom = p.take_dom_for_batch()
+                assert dom.node_get_attr(container_id, "id") == .Some("tb2")
+                saw_tb2_batch = true
+                p.return_dom_and_rewind(move dom, mark)
+            }
+        }
+    }
+    assert saw_tb2_batch
+}
+
+test "test_reg180_pop_capped_top_decrements_svg_fo_depth" {
+    // Deeply nested <svg><foreignObject> above MAX_DOM_DEPTH must decrement svg_fo_depth when
+    // popped from capped_stack, restoring SVG case-sensitivity and is_svg for sibling SVG nodes.
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><body>")
+    for _ in 0u64..126u64 {
+        b.push_str("<div>")
+    }
+    b.push_str("<svg><foreignObject><p>hi</p></foreignObject><linearGradient id=\"g1\" viewBox=\"0 0 10 10\"></linearGradient></svg>")
+    for _ in 0u64..126u64 {
+        b.push_str("</div>")
+    }
+    b.push_str("</body></html>")
+    let dom = parse_html(b.into_str_lossy())
+    let g1 = html_test_find_by_id(dom, "g1")
+    assert g1 != DOM_NONE
+    assert dom.nodes[g1.to_u64()].is_svg
+    assert dom.node_tag(g1) == "linearGradient"
+    assert dom.node_get_attr(g1, "viewBox") == .Some("0 0 10 10")
+}
+
+test "test_reg180_td_class_fast_path_advances_stream_cur_col" {
+    // The <td class="..."> fast path must advance stream_cur_col and skip occupied rowspan columns.
+    let p1 = StreamingHtmlParser.new()
+    p1.feed_owned_str("<html><body><table><tbody><tr><td class=\"a\">1</td><td class=\"b\">2</td><td rowspan=\"2\">3</td></tr>")
+    let _ = p1.step(false)
+    assert p1.stream_cur_col == 3u32
+    assert p1.stream_rowspan_rem.len() == 3u64
+    assert p1.stream_rowspan_rem[0] == 0u32
+    assert p1.stream_rowspan_rem[1] == 0u32
+    assert p1.stream_rowspan_rem[2] == 1u32
+
+    let p2 = StreamingHtmlParser.new()
+    p2.feed_owned_str("<html><body><table><tbody><tr><td rowspan=\"2\">r0</td><td>r1</td></tr><tr><td class=\"x\">x</td></tr>")
+    let _ = p2.step(false)
+    assert p2.stream_cur_col == 2u32
+}
+
+test "test_reg180_stream_rowspan_rem_and_col_cap" {
+    // stream_rowspan_rem must be capped at 1000 columns and stream_cur_col capped at 100000.
+    let p1 = StreamingHtmlParser.new()
+    p1.feed_owned_str("<html><body><table><tbody><tr><td colspan=\"500\">a</td><td colspan=\"1000\" rowspan=\"2\">b</td></tr>")
+    let _ = p1.step(false)
+    assert p1.stream_rowspan_rem.len() == 1000u64
+
+    let p2 = StreamingHtmlParser.new()
+    p2.feed_owned_str("<html><body><table><tbody><tr><td colspan=\"1000\">a</td><td colspan=\"1000\">b</td><td colspan=\"1000\" rowspan=\"2\">c</td></tr>")
+    let _ = p2.step(false)
+    assert p2.stream_rowspan_rem.len() == 0u64
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><body><table><tbody><tr>")
+    for _ in 0u64..105u64 {
+        b.push_str("<td colspan=\"1000\">x</td>")
+    }
+    b.push_str("</tr>")
+    let p3 = StreamingHtmlParser.new()
+    p3.feed_owned_str(b.into_str_lossy())
+    let _ = p3.step(false)
+    assert p3.stream_cur_col == 100000u32
+}
+
+test "test_reg180_blocks_after_batch_last_child" {
+    // Exact 128-block streaming batch followed only by comment + </body></html>: blocks_after_batch
+    // returns 0 so body > p:last-child matches the 128th block (pushing it onto page 2).
+    let b1 = std.bytes.Bytes.new()
+    b1.push_str("<!doctype html><html><head><style>@page{size:400pt 600pt;margin:20pt}p{margin:0;height:3pt;font-size:2pt;line-height:2pt}body > p:last-child{height:300pt}</style></head><body>")
+    for i in 0u32..128u32 {
+        b1.push_str("<p>b${i}</p>")
+    }
+    b1.push_str("<!-- trailing --></body></html>")
+    let res1 = render_html_to_pdf(b1.into_str_lossy(), RenderOptions.default())
+    assert res1.page_count == 2u32
+
+    // With a 129th block after batch 0, blocks_after_batch returns 1 so the 128th block does NOT
+    // match :last-child (only the 129th does -> still 2 pages, not 3).
+    let b2 = std.bytes.Bytes.new()
+    b2.push_str("<!doctype html><html><head><style>@page{size:400pt 600pt;margin:20pt}p{margin:0;height:3pt;font-size:2pt;line-height:2pt}body > p:last-child{height:300pt}</style></head><body>")
+    for i in 0u32..129u32 {
+        b2.push_str("<p>b${i}</p>")
+    }
+    b2.push_str("</body></html>")
+    let res2 = render_html_to_pdf(b2.into_str_lossy(), RenderOptions.default())
+    assert res2.page_count == 2u32
+}
+
+test "test_streamed_colspan_attr_boundaries" {
+    let p = StreamingHtmlParser.new()
+    let html = "<tr><td data-colspan=\"2\">colzero000</td><td mycolspan=\"3\">colone111</td></tr><tr><td COLSPAN=\"2\">skipspan2</td><td>coltwo222</td></tr><tr><td data-x=\"colspan=5\" colspan=\"3\">skipspan3</td><td>colthree333</td></tr><tr><td colspan=\"2\">unclosedspan<td>unclosed2</td><td colspan=\"2\" colspan=\"4\">dupfirst</td><td>unclosed5</td></tr><tr><td colspan=\"100\">hugespan</td><td>afterhuge</td></tr></tbody></table>"
+    p.feed_owned_str(html)
+    let cols = p.scan_remaining_tbody_col_tokens()
+    assert cols.len() == 6u64
+    assert cols[0].0 == "colzero000"
+    assert cols[1].0 == "colone111"
+    assert cols[2].0 == "coltwo222"
+    assert cols[3].0 == "colthree333"
+    assert cols[4].0 == ""
+    assert cols[5].0 == "unclosed5"
+
+    let p2 = StreamingHtmlParser.new()
+    let html2 = "<tr><td>a</td><td>unclosedprevcell<tr><td>r0</td><td\tcolspan = '2'>r1</td><td>r3</td></tr></tbody></table>"
+    p2.feed_owned_str(html2)
+    let cols2 = p2.scan_remaining_tbody_col_tokens()
+    assert cols2.len() == 4u64
+    assert cols2[0].0 == "r0"
+    assert cols2[1].0 == "unclosedprevcell"
+    assert cols2[2].0 == ""
+    assert cols2[3].0 == "r3"
+}
+
+test "test_ghsa2_lead6_capped_stack_unmatched_end_tags_and_table_barrier" {
+    // 1. Verify O(1) capped_last tracking, HTML <table> scope barrier, and case-insensitive SVG closes.
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><body>")
+    for _ in 0u32..126u32 {
+        b.push_str("<div>")
+    }
+    b.push_str("<section><table><tbody><tr><td><span>")
+    let p = StreamingHtmlParser.new()
+    p.feed_owned_str(b.into_str_lossy())
+    let _ = p.step(false)
+    assert p.builder.open_stack.len() == MAX_DOM_DEPTH
+    assert p.builder.capped_stack.len() == 7u64
+    assert p.builder.capped_last_html_table == 2u32
+
+    // </section> must be blocked by the HTML <table> barrier at index 2 above <section> at index 1.
+    p.feed_owned_str("</section>")
+    let _ = p.step(false)
+    assert p.builder.capped_stack.len() == 7u64
+    assert p.builder.capped_last_html_table == 2u32
+
+    // </table> closes the table and everything inside it, clearing the HTML table barrier.
+    p.feed_owned_str("</table>")
+    let _ = p.step(false)
+    assert p.builder.capped_stack.len() == 2u64
+    assert p.builder.capped_last_html_table == DOM_NONE
+
+    // Now </section> succeeds and pops down to the single capped <div>.
+    p.feed_owned_str("</section>")
+    let _ = p.step(false)
+    assert p.builder.capped_stack.len() == 1u64
+
+    // SVG inside capped_stack: case-insensitive close of <linearGradient> must work, and an SVG
+    // <table> element (is_svg == true) must NOT act as an HTML table barrier.
+    p.feed_owned_str("<svg><linearGradient><table><g></LINEARGRADIENT>")
+    let _ = p.step(false)
+    assert p.builder.capped_stack.len() == 2u64
+    assert p.builder.svg_depth == 1u32
+    assert p.builder.capped_last_html_table == DOM_NONE
+
+    p.feed_owned_str("</svg>")
+    let _ = p.step(false)
+    assert p.builder.capped_stack.len() == 1u64
+    assert p.builder.svg_depth == 0u32
+
+    // 2. Scalability regression: deep capped_stack + thousands of unmatched end tags must stay O(N).
+    let big = std.bytes.Bytes.new()
+    big.push_str("<html><body>")
+    for _ in 0u32..3000u32 {
+        big.push_str("<div>")
+    }
+    for _ in 0u32..3000u32 {
+        big.push_str("</nonexistent>")
+    }
+    big.push_str("<p id=\"end_ok\">ok</p></body></html>")
+    let dom = parse_html(big.into_str_lossy())
+    assert html_test_find_by_id(dom, "end_ok") != DOM_NONE
+}
+
+test "test_ghsa2_lead7_attr_dedupe_generation_array" {
+    // 1. Semantics across < 16 -> >= 16 transition: HTML5 keeps first occurrence of duplicate attrs,
+    //    and generation counter increments across elements so next element is unaffected.
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><body><div id=\"e1\"")
+    for i in 0u32..40u32 {
+        b.push_str(" a${i}=\"first${i}\"")
+    }
+    // Duplicates from before threshold (a0, a5 uppercase, a15) and after threshold (a16, a39)
+    b.push_str(" a0=\"dup0\" A5=\"dup5\" a15=\"dup15\" a16=\"dup16\" a39=\"dup39\"></div>")
+    b.push_str("<div id=\"e2\"")
+    for i in 0u32..20u32 {
+        b.push_str(" a${i}=\"second${i}\"")
+    }
+    b.push_str(" a0=\"dup2\" a19=\"dup19\"></div></body></html>")
+    let dom = parse_html(b.into_str_lossy())
+    let e1 = html_test_find_by_id(dom, "e1")
+    let e2 = html_test_find_by_id(dom, "e2")
+    assert e1 != DOM_NONE && e2 != DOM_NONE
+    // e1 has `id` + 40 unique `a0..a39` = 41 attrs; e2 has `id` + 20 unique `a0..a19` = 21 attrs.
+    assert dom.nodes[e1.to_u64()].data_len == 41u32
+    assert dom.nodes[e2.to_u64()].data_len == 21u32
+    assert dom.node_get_attr(e1, "a0") == .Some("first0")
+    assert dom.node_get_attr(e1, "a5") == .Some("first5")
+    assert dom.node_get_attr(e1, "a15") == .Some("first15")
+    assert dom.node_get_attr(e1, "a16") == .Some("first16")
+    assert dom.node_get_attr(e1, "a39") == .Some("first39")
+    assert dom.node_get_attr(e2, "a0") == .Some("second0")
+    assert dom.node_get_attr(e2, "a19") == .Some("second19")
+
+    // 2. Generation counter wraparound at u32::MAX must clear attr_seen_gen and reset cleanly to 1.
+    let p = StreamingHtmlParser.new()
+    p.builder.attr_gen = 0xFFFF_FFFFu32
+    let w = std.bytes.Bytes.new()
+    w.push_str("<html><body><span id=\"wrap\"")
+    for i in 0u32..20u32 {
+        w.push_str(" k${i}=\"v${i}\"")
+    }
+    w.push_str(" k0=\"dup\" k19=\"dup\"></span></body></html>")
+    p.feed_owned_str(w.into_str_lossy())
+    let _ = p.step(true)
+    assert p.builder.attr_gen == 1u32
+    let wrap_dom = p.finish_dom()
+    let wid = html_test_find_by_id(wrap_dom, "wrap")
+    assert wid != DOM_NONE
+    assert wrap_dom.nodes[wid.to_u64()].data_len == 21u32
+    assert wrap_dom.node_get_attr(wid, "k0") == .Some("v0")
+
+    // 3. Scalability: 2000 unique + 2000 duplicate attrs on one element stays linear O(N).
+    let big = std.bytes.Bytes.new()
+    big.push_str("<html><body><div id=\"many\"")
+    for i in 0u32..2000u32 {
+        big.push_str(" p${i}=\"ok${i}\"")
+    }
+    for i in 0u32..2000u32 {
+        big.push_str(" p${i}=\"dup${i}\"")
+    }
+    big.push_str("></div></body></html>")
+    let big_dom = parse_html(big.into_str_lossy())
+    let mid = html_test_find_by_id(big_dom, "many")
+    assert mid != DOM_NONE
+    assert big_dom.nodes[mid.to_u64()].data_len == 2001u32
+    assert big_dom.node_get_attr(mid, "p0") == .Some("ok0")
+    assert big_dom.node_get_attr(mid, "p1999") == .Some("ok1999")
 }

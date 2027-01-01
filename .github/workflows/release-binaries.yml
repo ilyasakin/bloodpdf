@@ -6,15 +6,15 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Existing GitHub Release tag to attach native binaries to (e.g. v1.7.0)'
+        description: 'Existing GitHub Release tag to attach native binaries to (e.g. v1.8.2)'
         required: true
-        default: 'v1.7.0'
+        default: 'v1.8.2'
 
 permissions:
   contents: write
 
 env:
-  BLOOD_VERSION: v0.0.25
+  BLOOD_VERSION: v0.0.30
 
 jobs:
   build-unix:
@@ -26,16 +26,16 @@ jobs:
         include:
           - target: linux-x86_64
             runner: ubuntu-latest
-            blood_archive: blood-0.0.25-linux-x86_64.tar.gz
-            blood_sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+            blood_archive: blood-0.0.30-linux-x86_64.tar.gz
+            blood_sha256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
           - target: linux-arm64
             runner: ubuntu-24.04-arm
-            blood_archive: blood-0.0.25-linux-arm64.tar.gz
-            blood_sha256: 68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+            blood_archive: blood-0.0.30-linux-arm64.tar.gz
+            blood_sha256: db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
           - target: darwin-arm64
             runner: macos-latest
-            blood_archive: blood-0.0.25-macos-arm64.tar.gz
-            blood_sha256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+            blood_archive: blood-0.0.30-macos-arm64.tar.gz
+            blood_sha256: 302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed
     steps:
       - name: Resolve release tag
         id: tag
@@ -139,10 +139,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $archive = "$env:RUNNER_TEMP\blood-0.0.25-windows-x86_64.zip"
-          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/$env:BLOOD_VERSION/blood-0.0.25-windows-x86_64.zip" -OutFile $archive
+          $archive = "$env:RUNNER_TEMP\blood-0.0.30-windows-x86_64.zip"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/$env:BLOOD_VERSION/blood-0.0.30-windows-x86_64.zip" -OutFile $archive
           $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
-          $expected = "5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914"
+          $expected = "cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec"
           if ($actual -ne $expected) { throw "Checksum mismatch: $actual != $expected" }
           $dest = "$env:USERPROFILE\.blood"
           New-Item -ItemType Directory -Force -Path $dest | Out-Null
