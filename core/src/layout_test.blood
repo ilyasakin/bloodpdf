@@ -6778,9 +6778,9 @@ test "an SVG warns when content is lost with its paint or clip" {
     ] {
         assert lt_svg_warnings(node) == ["svg: ${want} is not supported"]
     }
-    for (attrs, warns) in [("viewBox='0 0 9 9' filter='blur(2px)'", true), ("viewBox='0 0 9 9' style='--a:blur(2px)' filter='var(--a, none)'", true), ("width='9' filter='blur(2px)'", false), ("style='filter:blur(2px)'", false), ("style='filter:none' filter='blur(2px)'", false)] {
+    for attrs in ["viewBox='0 0 9 9' filter='blur(2px)'", "viewBox='0 0 9 9' style='--a:blur(2px)' filter='var(--a, none)'", "width='9' filter='blur(2px)'", "style='filter:blur(2px)'", "style='filter:none' filter='blur(2px)'"] {
         let lo = lt_run_layout("<!DOCTYPE html><svg ${attrs}><rect width='9' height='9'/></svg>", 300.0, 300.0)
-        assert (lo.warnings == ["svg: <filter> is not supported"]) == warns
+        assert lo.warnings.is_empty()
     }
 }
 

@@ -13721,11 +13721,6 @@ priv fn css_compute_single_element(
     let computed = base
     let svg_decls: Vec<(str, str)> = []
     let defined_cp = css_apply_matched_list(mut computed, parent_style, mut matched_main, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut svg_decls, node.is_svg, ch_faces)
-    if node.is_svg && tree.node_get_attr(node_id, "filter") is .Some(f) {
-        // On its own the attribute isn't in the cascade, so it isn't painted. It is kept to warn about it.
-        let is_set = for (name, _) in svg_decls { if name == "filter" { break true } } else { false }
-        if !is_set { if css_resolve_var_chain_opt(f, tree, node_id, node_props) is .Some(v) { svg_decls.push(("filter-attr", v)) } }
-    }
     if !svg_decls.is_empty() {
         pool.svg_node_decls.insert(node_id, move svg_decls)
     }
