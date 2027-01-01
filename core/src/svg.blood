@@ -1508,7 +1508,7 @@ priv fn svg_collect_gradient_stops(dom: DomTree, node_id: u32, styled: StyledTre
             let final_a = svg_clamp_u8(base_c.a.to_f64() * sop)
             stops.push(GradientStop {
                 offset: f64_clamp(off, 0.0, 1.0)
-                color: Color.rgba(base_c.r, base_c.g, base_c.b, final_a)
+                color: base_c.with_alpha(final_a)
             })
         }
         cid = dom.next_sibling(cid)
@@ -2323,12 +2323,12 @@ priv fn svg_shape_text_chunk_item(
     let unpainted = !has_fill && !has_stroke && paint.is_empty()
     let font_id = reg.resolve(st.font_family, st.font_weight, st.font_style)
     let col = if has_fill {
-        Color.rgba(fill_c.r, fill_c.g, fill_c.b, svg_clamp_u8(fill_c.a.to_f64() * fill_alpha))
+        fill_c.with_alpha(svg_clamp_u8(fill_c.a.to_f64() * fill_alpha))
     } else {
         Color.transparent()
     }
     let stroke_col: Option<Color> = if has_stroke {
-        .Some(Color.rgba(stroke_c.r, stroke_c.g, stroke_c.b, svg_clamp_u8(stroke_c.a.to_f64() * stroke_alpha)))
+        .Some(stroke_c.with_alpha(svg_clamp_u8(stroke_c.a.to_f64() * stroke_alpha)))
     } else {
         .None
     }
@@ -3535,6 +3535,14 @@ priv fn svg_render_element(
     }
 
     if packed_str_has(";g;a;switch;", tag) {
+        // Inkscape's layers become PDF layers.
+        let layer = if tag == "g" && !st.is_measuring && svg_get_attr_ci(dom, node_id, "inkscape:groupmode") == .Some("layer") {
+            svg_get_attr_ci(dom, node_id, "inkscape:label") ?? ""
+        } else { "" }
+        if !layer.is_empty() {
+            let prints = svg_get_attr_ci(dom, node_id, "data-print") != .Some("false")
+            cmd_push(mut cmds, DrawCommand.BeginLayer { name: layer.clone(), prints })
+        }
         let group_start = cmds.len()
         let need_group = st.opacity < 1.0
         if need_group {
@@ -3549,6 +3557,7 @@ priv fn svg_render_element(
         if need_group {
             svg_end_opacity_group(mut cmds, group_start)
         }
+        if !layer.is_empty() { cmd_push(mut cmds, DrawCommand.EndLayer) }
     } else if tag == "svg" {
         let nx = svg_attr_len(dom, node_id, "x", vb_w, st.font_size)
         let ny = svg_attr_len(dom, node_id, "y", vb_h, st.font_size)
@@ -3685,7 +3694,7 @@ priv fn svg_render_element(
             let scale = svg_matrix_scale_factor(st.ctm)
             let fc = svg_resolve_paint_color(st.fill, st.color)
             let a = svg_clamp_u8(fc.a.to_f64() * st.opacity * st.fill_opacity)
-            let col = Color.rgba(fc.r, fc.g, fc.b, a)
+            let col = fc.with_alpha(a)
             let sigma_pt = blur_sigma * scale
             let rx_r = svg_attr_len_opt(dom, node_id, "rx", vb_w, st.font_size) ?? 0.0
             let radii = CornerRadii.uniform(rx_r * scale)

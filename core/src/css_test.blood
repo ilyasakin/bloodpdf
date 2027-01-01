@@ -5058,3 +5058,27 @@ test "test_reg190_layer_ranks_deep_name_no_collision" {
     let st3 = compute_styles(tree3, sheet3, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     assert st3.style_of(css_find_id(tree3, "t")).color == Color.rgb(0, 170, 0)
 }
+
+test "device-cmyk() keeps its ink amounts next to an sRGB fallback" {
+    let c = parse_color("device-cmyk(0 81% 81% 30%)") ?? Color.transparent()
+    assert c.is_cmyk()
+    assert c.ink_at(0) == 0u16 && c.ink_at(1) == 8100u16 && c.ink_at(2) == 8100u16 && c.ink_at(3) == 3000u16
+    assert c.with_alpha(0u8).ink == c.ink
+    assert Color.rgba(c.r, c.g, c.b, c.a) == Color.rgb(179, 34, 34)
+    assert parse_color("DEVICE-CMYK(0 0.81 0.81 0.3)") == .Some(c)
+    assert parse_color("device-cmyk(0, 0.81, 0.81, 0.3)") == .Some(c)
+    assert parse_color("device-cmyk(none 0.81 calc(0.8 + 0.01) 0.3 / 50%)") == .Some(c.with_alpha(128u8))
+    assert parse_color("device-cmyk(-1 2 0 0)") == parse_color("device-cmyk(0 1 0 0)")
+    assert parse_color("light-dark(device-cmyk(0 81% 81% 30%), red)") == .Some(c)
+
+    assert parse_color("device-cmyk(0 0 0)") is .None
+    assert parse_color("device-cmyk(0 0 0 0 0)") is .Some(_)
+    assert parse_color("device-cmyk(0, 81%, 81%, 30%)") is .None
+    assert parse_color("device-cmyk(0, 0, 0, 1, 0.5)") is .None
+    assert parse_color("device-cmyk(0 0 0 red)") is .None
+
+    // Mixes are computed from the fallback.
+    let mixed = parse_color("color-mix(in srgb, device-cmyk(0 0 0 1), white)") ?? Color.transparent()
+    assert !mixed.is_cmyk()
+    assert mixed.a == 255u8
+}

@@ -877,6 +877,8 @@ priv struct CssLinColor {
     lb: f64
     a: f64
     is_srgb: bool = false
+    // Only for a color that comes straight from device-cmyk(): a mix is computed in RGB.
+    ink: u64 = INK_NONE
 }
 
 priv fn css_lin_from_color(c: Color) -> CssLinColor {
@@ -886,6 +888,7 @@ priv fn css_lin_from_color(c: Color) -> CssLinColor {
         lb: c.b.to_f64() / 255.0
         a: c.a.to_f64() / 255.0
         is_srgb: true
+        ink: c.ink
     }
 }
 
@@ -907,12 +910,31 @@ priv fn css_lin_to_linear(c: CssLinColor) -> (f64, f64, f64) {
 
 priv fn css_lin_to_color(c: CssLinColor) -> Color {
     let (sr, sg, sb) = css_lin_to_srgb(c)
-    Color.rgba(
-        css_clamp_u8(sr * 255.0),
-        css_clamp_u8(sg * 255.0),
-        css_clamp_u8(sb * 255.0),
-        css_clamp_u8(c.a * 255.0),
-    )
+    Color {
+        r: css_clamp_u8(sr * 255.0)
+        g: css_clamp_u8(sg * 255.0)
+        b: css_clamp_u8(sb * 255.0)
+        a: css_clamp_u8(c.a * 255.0)
+        ink: c.ink
+    }
+}
+
+// CSS Color 5 §10: `device-cmyk(C M Y K [/ alpha])`, or `device-cmyk(C, M, Y, K)` with plain numbers.
+priv fn css_parse_device_cmyk(inner: str) -> Option<Color> {
+    let legacy = css_has_top_level_comma(inner)
+    let args = css_parse_func_color_args(inner)
+    if args.len() < 4 || args.len() > (if legacy { 4u64 } else { 5u64 }) { return .None }
+    let ink: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4u64 {
+        let .Some((v, is_pct)) = css_eval_color_calc(args[i]) else { return .None }
+        if legacy && is_pct { return .None }
+        ink[i] = if is_pct { v / 100.0 } else { v }
+    }
+    let a: u8 = if args.len() == 5 {
+        let .Some(av) = css_parse_alpha(args[4]) else { return .None }
+        av
+    } else { 255 }
+    .Some(Color.device_cmyk(ink, a))
 }
 
 // kind: 0=oklab, 1=oklch, 2=lab, 3=lch
@@ -980,7 +1002,7 @@ priv fn css_parse_lin_color(raw: str, current: Option<Color>, is_dark: bool, dep
         let open_opt: Option<u64> = try { .Some(std.text.find(t, "(")?) } catch { NotFound => .None }
         if open_opt is .Some(open) {
             let fname = css_slice(t, 0, open)
-            let fid = packed_str_idx(";color-mix;light-dark;rgb;rgba;hsl;hsla;hwb;oklab;oklch;lab;lch;color;", fname)
+            let fid = packed_str_idx(";color-mix;light-dark;rgb;rgba;hsl;hsla;hwb;oklab;oklch;lab;lch;color;device-cmyk;", fname)
             if fid >= 0 {
                 let raw_inner = css_slice(t, open + 1, t.len() - 1)
                 if fid == 0 {
@@ -996,6 +1018,10 @@ priv fn css_parse_lin_color(raw: str, current: Option<Color>, is_dark: bool, dep
                     return .Some(if is_dark { dark_c } else { light_c })
                 }
                 let inner = raw_inner.trim()
+                if fid == 12 {
+                    let .Some(c) = css_parse_device_cmyk(inner) else { return .None }
+                    return .Some(css_lin_from_color(c))
+                }
                 if inner.starts_with("from") && inner.len() > 4 && css_is_space(inner.byte(4)) {
                     let rel_kind: u8 = if fid <= 3 { 0u8 }
                         else if fid <= 5 { 1u8 }
@@ -1206,6 +1232,17 @@ priv fn css_rec2020_to_lin(v: f64) -> f64 {
 
 priv fn css_parse_color_function_lin(inner: str) -> Option<CssLinColor> {
     let args = css_parse_func_color_args(inner)
+    if !args.is_empty() && args[0].starts_with("--") {
+        // A spot color: `color(--name tint [/ alpha])`.
+        if args.len() < 2 || args.len() > 3 { return .None }
+        let .Some((v, is_pct)) = css_eval_color_calc(args[1]) else { return .None }
+        let a: u8 = if args.len() == 3 {
+            let .Some(av) = css_parse_alpha(args[2]) else { return .None }
+            av
+        } else { 255 }
+        let id = name_id(std.text.ascii_lower_str(args[0]))
+        return .Some(css_lin_from_color(Color.spot(id, if is_pct { v / 100.0 } else { v }, a)))
+    }
     if args.len() < 4 || args.len() > 5 { return .None }
     let sp = packed_str_idx(CSS_COLOR_FN_SPACES, std.text.ascii_lower_str(args[0]))
     if sp < 0 { return .None }
@@ -5548,6 +5585,25 @@ priv fn css_parse_counter_style_rule(prelude: str, body: str) -> Option<CssCount
     .Some(CssCounterStyle { name: name.clone(), system, symbols, prefix, suffix })
 }
 
+// `@color-profile --cut { separation: "CutContour"; alternate: device-cmyk(0 1 0 0) }` names a spot color.
+priv fn css_parse_spot_rule(prelude: str, body: str) -> Option<SpotInk> {
+    let ident = std.text.ascii_lower_str(prelude.trim())
+    if !ident.starts_with("--") { return .None }
+    let name = ""
+    let alternate = Color.device_cmyk([0.0, 0.0, 0.0, 1.0], 255u8)
+    for d in parse_inline_declarations(body) {
+        let p = std.text.ascii_lower_str(d.property.trim())
+        let v = d.value.trim()
+        if p == "separation" {
+            name = css_parse_quoted_string_opt(v) ?? ""
+        } else if p == "alternate" {
+            if parse_color(v) is .Some(c) && !c.is_spot() { alternate = c }
+        }
+    }
+    if name.is_empty() { return .None }
+    .Some(SpotInk { id: name_id(ident), name, alternate })
+}
+
 priv fn css_parse_block_into(
     src: str,
     layer_id: u32,
@@ -5562,6 +5618,7 @@ priv fn css_parse_block_into(
     mut font_faces: Vec<FontFaceRule>,
     mut property_defs: Vec<CssPropertyDef>,
     mut counter_styles: Vec<CssCounterStyle>,
+    mut spots: Vec<SpotInk>,
     mut next_order: u32,
     mut layer_map: Map<str, u32>,
     mut layer_order: Vec<str>,
@@ -5635,17 +5692,17 @@ priv fn css_parse_block_into(
             let body = css_slice(src, i + 1, close)
             i = if close < n { close + 1 } else { n }
 
-            match packed_str_idx(";@media;@supports;@layer;@page;@font-face;@property;@container;@counter-style;", at_name) {
+            match packed_str_idx(";@media;@supports;@layer;@page;@font-face;@property;@container;@counter-style;@color-profile;", at_name) {
                 0 => if css_media_matches_print_vp(prelude, vw_pt, vh_pt) {
-                    css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
+                    css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut spots, mut next_order, mut layer_map, mut layer_order, mut next_layer)
                 }
                 1 => if css_eval_supports(prelude) {
-                    css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
+                    css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut spots, mut next_order, mut layer_map, mut layer_order, mut next_layer)
                 }
                 2 => {
                     let full_pre = if prelude.is_empty() { "" } else if layer_name.is_empty() { prelude } else { "${layer_name}.${prelude}" }
                     let (lid, lname) = css_get_or_register_layer(mut layer_map, mut layer_order, mut next_layer, full_pre, layer_name)
-                    css_parse_block_into(body, lid, lname, mut active_cqs, vw_pt, vh_pt, depth + 1, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
+                    css_parse_block_into(body, lid, lname, mut active_cqs, vw_pt, vh_pt, depth + 1, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut spots, mut next_order, mut layer_map, mut layer_order, mut next_layer)
                 }
                 3 => {
                     let root_props = css_collect_root_custom_props(rules)
@@ -5658,11 +5715,12 @@ priv fn css_parse_block_into(
                     let (cname, ccond) = css_parse_container_prelude(prelude)
                     if !ccond.is_empty() {
                         active_cqs.push((cname, ccond))
-                        css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
+                        css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut spots, mut next_order, mut layer_map, mut layer_order, mut next_layer)
                         let _ = active_cqs.pop() ?? ("", "")
                     }
                 }
                 7 => if css_parse_counter_style_rule(prelude, body) is .Some(cs_r) { counter_styles.push(cs_r) }
+                8 => if css_parse_spot_rule(prelude, body) is .Some(sp) { spots.push(sp) }
                 _ => {}
             }
             continue
@@ -5774,16 +5832,17 @@ pub fn parse_stylesheet_with_order_vp(css: str, start_order: u32, vw_pt: f64, vh
     let font_faces: Vec<FontFaceRule> = []
     let property_defs: Vec<CssPropertyDef> = []
     let counter_styles: Vec<CssCounterStyle> = []
+    let spots: Vec<SpotInk> = []
     let order = start_order
     let layer_map: Map<str, u32> = Map.new()
     let layer_order: Vec<str> = []
     let next_layer: u32 = 1
     let empty_cqs: Vec<(str, str)> = []
     let total_decls: u64 = 0u64
-    css_parse_block_into(clean, 0, "", mut empty_cqs, vw_pt, vh_pt, 0, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut order, mut layer_map, mut layer_order, mut next_layer)
+    css_parse_block_into(clean, 0, "", mut empty_cqs, vw_pt, vh_pt, 0, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut spots, mut order, mut layer_map, mut layer_order, mut next_layer)
     css_assign_layer_ranks(layer_order.view_of(), mut rules)
     css_reparse_page_rules(rules.view_of(), mut page_rules, vw_pt, vh_pt)
-    (Stylesheet { rules, page_rules, font_faces, layer_order, property_defs, counter_styles }, order)
+    (Stylesheet { rules, page_rules, font_faces, layer_order, property_defs, counter_styles, spots }, order)
 }
 
 pub fn parse_stylesheet_for_viewport(css: str, vw_pt: f64, vh_pt: f64) -> Stylesheet {
@@ -5826,6 +5885,7 @@ pub fn merge_stylesheets(sheets: Vec<Stylesheet>) -> Stylesheet {
     let font_faces: Vec<FontFaceRule> = []
     let property_defs: Vec<CssPropertyDef> = []
     let counter_styles: Vec<CssCounterStyle> = []
+    let spots: Vec<SpotInk> = []
     let global_layer_map: Map<str, u32> = Map.new()
     let global_layer_order: Vec<str> = []
     let next_layer: u32 = 1
@@ -5877,10 +5937,13 @@ pub fn merge_stylesheets(sheets: Vec<Stylesheet>) -> Stylesheet {
         for cs_r in s.counter_styles {
             counter_styles.push(cs_r.clone())
         }
+        for sp in s.spots {
+            spots.push(sp.clone())
+        }
     }
     css_assign_layer_ranks(global_layer_order.view_of(), mut rules)
     css_reparse_page_rules(rules.view_of(), mut page_rules, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
-    Stylesheet { rules, page_rules, font_faces, layer_order: global_layer_order, property_defs, counter_styles }
+    Stylesheet { rules, page_rules, font_faces, layer_order: global_layer_order, property_defs, counter_styles, spots }
 }
 
 // ============================================================================
