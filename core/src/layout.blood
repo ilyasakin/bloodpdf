@@ -14751,6 +14751,16 @@ priv fn layout_block_apply_list_marker(
     if !marker_str.is_empty() {
         let m_y = first_bl_y
         let rtl_has_trail_sp = is_rtl && marker_str.ends_with(" ")
+        // A hebrew counter's letters and its ". " go into separate runs, split at `piece_end`: the
+        // shaper lays a run with Hebrew letters out right to left, which would put the ". " on the
+        // wrong side. Chrome draws the marker as an isolate in the item's direction: "א. " reads
+        // letter, ". " in an LTR item and ".א" in an RTL one. A value out of the hebrew range falls
+        // back to decimal digits and is drawn as a decimal marker.
+        let piece_end = if !has_custom_content && eff_ltype == ListStyleType.Hebrew && marker_str.ends_with(". ") && marker_str.len() >= 2u64 && text_has_rtl_chars(marker_str) {
+            if is_rtl { 1u64 } else { marker_str.len() - 2u64 }
+        } else {
+            0u64
+        }
         let draw_str = if is_rtl {
             if !has_custom_content && marker_str.ends_with(". ") && marker_str.len() >= 2u64 {
                 let bare = marker_str[0..(marker_str.len() - 2u64)]
@@ -14766,7 +14776,7 @@ priv fn layout_block_apply_list_marker(
         // fallback font for "Ա" and primary font for ". " instead of rendering tofu!
         let seg_fonts: Vec<u32> = []
         let seg_texts: Vec<str> = []
-        if fonts.text_all_in_font(m_font, draw_str) {
+        if piece_end == 0u64 && fonts.text_all_in_font(m_font, draw_str) {
             vpush_u32(mut seg_fonts, m_font)
             seg_texts.push(draw_str)
         } else {
@@ -14780,7 +14790,7 @@ priv fn layout_block_apply_list_marker(
                 if cur_fid == 0xFFFF_FFFFu32 {
                     cur_fid = rfid
                     cur_start = di
-                } else if rfid != cur_fid {
+                } else if rfid != cur_fid || di == piece_end {
                     vpush_u32(mut seg_fonts, cur_fid)
                     vpush_str(mut seg_texts, draw_str[cur_start..di].clone())
                     cur_fid = rfid
