@@ -129,6 +129,13 @@ pub struct LazyTableContext {
     pub late_running_elements: Vec<RunningElementEntry> = []
     pub collect_anchor_texts: bool = false
     pub anchor_texts: Map<str, str> = Map.new()
+    pub min_img_id: u32 = 0u32
+    pub marker_styles: Map<u32, u32> = Map.new()
+    pub first_line_styles: Map<u32, u32> = Map.new()
+    pub first_letter_styles: Map<u32, u32> = Map.new()
+    pub footnote_call_styles: Map<u32, u32> = Map.new()
+    pub footnote_marker_styles: Map<u32, u32> = Map.new()
+    pub counter_styles: Vec<CssCounterStyle> = []
 }
 
 pub struct RelayoutContext {
@@ -275,6 +282,7 @@ priv const SVG_STACK: u32 = 10u32 // An <svg> with a <foreignObject>. It is neve
 
 priv struct LayoutState {
     print_reflow: bool = false
+    min_img_id: u32 = 0u32
     in_block_fragmentation: bool = false
     record_relayout_nodes: bool = false
     grid_item_depth: u32 = 0u32
@@ -465,6 +473,7 @@ pub fn box_border(b: LayoutBox, edges: EdgePool) -> EdgeValues {
     edges.edges[b.edges_id.to_u64()].border
 }
 
+@inline(never)
 pub fn box_content_rect(b: LayoutBox, edges: EdgePool, extras: [LayoutExtra]) -> Rect {
     if b.line_w >= 0.0 {
         return Rect { x: b.rect.x + b.line_x, y: b.rect.y, w: b.line_w, h: b.rect.h }
@@ -498,6 +507,7 @@ pub fn box_extra_ensure(mut b: LayoutBox, mut extras: Vec<LayoutExtra>) -> u64 {
     }
 }
 
+@inline(never)
 pub fn box_set_content_rect(
     mut b: LayoutBox,
     cr: Rect,
@@ -853,6 +863,7 @@ priv fn blink_layout_unit_signed_pt(pt: f64) -> f64 {
     }
 }
 
+@inline(never)
 priv fn resolve_margin(s: ComputedStyle, container_w: f64) -> EdgeValues {
     EdgeValues {
         top: blink_layout_unit_signed_pt(s.margin_top.resolve(container_w))
@@ -1788,7 +1799,11 @@ pub fn merge_layout_warnings(mut out: Vec<str>, move warnings: Vec<str>) {
 }
 
 priv fn resolve_layout_image(mut state: LayoutState, src: str, background: bool) -> Option<DataUriPayload> {
-    let next_id = (state.images.len() + 1u64).to_u32()
+    let max_id: u32 = state.images.len().to_u32()
+    for im in state.images {
+        if im.id > max_id { max_id = im.id }
+    }
+    let next_id = std.num.max(max_id + 1u32, state.min_img_id)
     try {
         let payload = state.ext_images.resolve_src(next_id, src)?
         if payload.is_none() && !src.trim().is_empty() {
@@ -1959,6 +1974,7 @@ priv fn decode_bg_tiles_for_style(
     (move tiles, move ids)
 }
 
+@inline(never)
 priv fn attach_bg_image(mut state: LayoutState, mut fonts: FontRegistry, mut b: LayoutBox) -> () {
     let edges = state.edges.edges[b.edges_id.to_u64()]
     let (tiles, ids) = decode_bg_tiles_for_style(mut state, mut fonts, b.style_id, b.rect.w, b.rect.h, edges)
@@ -2574,6 +2590,7 @@ priv fn layout_pseudo_item_box(
     b
 }
 
+@inline(never)
 priv fn shift_box_tree(mut state: LayoutState, mut b: LayoutBox, dx: f64, dy: f64) -> () {
     shift_box_tree_pools(mut b, dx, dy, mut state.runs, mut state.extras)
 }
@@ -4200,7 +4217,8 @@ priv fn layout_svg_element(
             let fy = ((parse_attr_f64_opt(state.dom, fo_scan, "y") ?? 0.0) - svg_vby) * svg_sy
             let fw = (parse_attr_f64_opt(state.dom, fo_scan, "width") ?? 0.0) * svg_sx
             let fh = (parse_attr_f64_opt(state.dom, fo_scan, "height") ?? 0.0) * svg_sy
-            if fw > 0.0 && fh > 0.0 {
+            if fw > 0.0 && fh > 0.0 && state.layout_depth < MAX_LAYOUT_DEPTH && state.layout_stack + SVG_STACK <= LAYOUT_STACK_LIMIT {
+                state.layout_depth += 1u32
                 state.layout_stack += SVG_STACK
                 let fo_ch = state.dom.first_child(fo_scan)
                 let fo_cy = 0.0
@@ -4217,6 +4235,7 @@ priv fn layout_svg_element(
                     fo_ch = state.dom.next_sibling(fo_ch)
                 }
                 state.layout_stack -= SVG_STACK
+                state.layout_depth -= 1u32
             }
         }
         fo_scan = state.dom.next_sibling(fo_scan)
@@ -5840,12 +5859,12 @@ priv fn replace_ascii_fractions(s: str) -> str {
                 else if a == 50u8 && b == 51u8 { "⅔" }
                 else { "" }
             if !rep.is_empty() {
-                out.push_str(rep)
+                b_str(mut out, rep)
                 i += 3u64
                 continue
             }
         }
-        out.push_byte(s.byte(i))
+        b_byte(mut out, s.byte(i))
         i += 1u64
     }
     out.into_str_lossy()
@@ -7944,19 +7963,19 @@ priv fn encode_utf8_suffix(cps: [u32], count: u64) -> str {
     for i in start..n {
         let cp = cps[i]
         if cp < 0x80u32 {
-            out.push_byte(cp.to_u8())
+            b_byte(mut out, cp.to_u8())
         } else if cp < 0x800u32 {
-            out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
-            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+            b_byte(mut out, (0xC0u32 | (cp >> 6u32)).to_u8())
+            b_byte(mut out, (0x80u32 | (cp & 0x3Fu32)).to_u8())
         } else if cp < 0x10000u32 {
-            out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
-            out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+            b_byte(mut out, (0xE0u32 | (cp >> 12u32)).to_u8())
+            b_byte(mut out, (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            b_byte(mut out, (0x80u32 | (cp & 0x3Fu32)).to_u8())
         } else {
-            out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
-            out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
-            out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+            b_byte(mut out, (0xF0u32 | (cp >> 18u32)).to_u8())
+            b_byte(mut out, (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+            b_byte(mut out, (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            b_byte(mut out, (0x80u32 | (cp & 0x3Fu32)).to_u8())
         }
     }
     std.text.from_utf8_lossy(out.view_of())
@@ -12481,43 +12500,62 @@ priv fn mc_split_block_at(
     must_progress: bool,
 ) -> (Option<LayoutBox>, Option<LayoutBox>) {
     if item.kind == BoxKind.Table {
+        let tbl_bdr_collapse = state.styled.pool.styles[item.style_id.to_u64()].border_collapse
+        let spacing_v = if tbl_bdr_collapse == BorderCollapse.Separate { state.styled.pool.styles[item.style_id.to_u64()].border_spacing_v } else { 0.0 }
         let all_kids = std.mem.take(mut item.children)
+        let top_caps: Vec<LayoutBox> = []
+        let bot_caps: Vec<LayoutBox> = []
         let theads: Vec<LayoutBox> = []
         let tfoots: Vec<LayoutBox> = []
         let body_rows: Vec<LayoutBox> = []
         let body_sid = item.style_id
         let body_eid = item.edges_id
+        let body_extra_id = BOX_EXTRA_NONE
         let thead_h = 0.0
+        let top_cap_h = 0.0
         for ch in move all_kids {
             if ch.kind == BoxKind.TableHeaderGroup {
-                thead_h += ch.rect.h
+                thead_h += ch.rect.h + spacing_v
                 push_box(mut theads, move ch)
             } else if ch.kind == BoxKind.TableFooterGroup {
                 push_box(mut tfoots, move ch)
             } else if ch.kind == BoxKind.TableBodyGroup {
                 body_sid = ch.style_id
                 body_eid = ch.edges_id
+                if body_extra_id == BOX_EXTRA_NONE { body_extra_id = ch.extra_id }
                 let rks = std.mem.take(mut ch.children)
                 for r in move rks { push_box(mut body_rows, move r) }
             } else if ch.kind == BoxKind.TableRow {
                 push_box(mut body_rows, move ch)
+            } else {
+                let cst = state.styled.pool.styles[ch.style_id.to_u64()]
+                if cst.caption_side == CaptionSide.Bottom {
+                    push_box(mut bot_caps, move ch)
+                } else {
+                    top_cap_h += ch.rect.h
+                    push_box(mut top_caps, move ch)
+                }
             }
         }
         let nr = body_rows.len()
         if nr < 2u64 {
             // Put back unchanged
+            for tc in move top_caps { push_box(mut item.children, move tc) }
             for th in move theads { push_box(mut item.children, move th) }
-            for r in move body_rows { push_box(mut item.children, move r) }
+            let bg = make_layout_box(BoxKind.TableBodyGroup, Rect { x: item.rect.x, y: item.rect.y, w: item.rect.w, h: item.rect.h }, body_sid, body_eid, 0u32, 0u16, move body_rows)
+            bg.extra_id = body_extra_id
+            push_box(mut item.children, move bg)
             for tf in move tfoots { push_box(mut item.children, move tf) }
+            for bc in move bot_caps { push_box(mut item.children, move bc) }
             return (.Some(move item), .None)
         }
         let e = state.edges.edges[item.edges_id.to_u64()]
         let top_inset = e.border.top + e.padding.top
-        let used = top_inset + thead_h
+        let used = top_cap_h + top_inset + spacing_v + thead_h
         let fit: u64 = 0u64
         while fit < nr {
             if used + body_rows[fit].rect.h <= avail_h + 0.5 {
-                used += body_rows[fit].rect.h
+                used += body_rows[fit].rect.h + spacing_v
                 fit += 1u64
             } else {
                 break
@@ -12525,19 +12563,25 @@ priv fn mc_split_block_at(
         }
         if fit == 0u64 {
             if !must_progress {
+                for tc in move top_caps { push_box(mut item.children, move tc) }
                 for th in move theads { push_box(mut item.children, move th) }
-                let bg = make_layout_box(BoxKind.TableBodyGroup, Rect { x: item.rect.x, y: item.rect.y + top_inset + thead_h, w: item.rect.w, h: f64_max(0.0, item.rect.h - top_inset - thead_h) }, body_sid, body_eid, 0u32, 0u16, move body_rows)
+                let bg = make_layout_box(BoxKind.TableBodyGroup, Rect { x: item.rect.x, y: item.rect.y + top_cap_h + top_inset + thead_h, w: item.rect.w, h: f64_max(0.0, item.rect.h - top_cap_h - top_inset - thead_h) }, body_sid, body_eid, 0u32, 0u16, move body_rows)
+                bg.extra_id = body_extra_id
                 push_box(mut item.children, move bg)
                 for tf in move tfoots { push_box(mut item.children, move tf) }
+                for bc in move bot_caps { push_box(mut item.children, move bc) }
                 return (.None, .Some(move item))
             }
             fit = 1u64
         }
         if fit >= nr {
+            for tc in move top_caps { push_box(mut item.children, move tc) }
             for th in move theads { push_box(mut item.children, move th) }
-            let bg = make_layout_box(BoxKind.TableBodyGroup, Rect { x: item.rect.x, y: item.rect.y + top_inset + thead_h, w: item.rect.w, h: f64_max(0.0, item.rect.h - top_inset - thead_h) }, body_sid, body_eid, 0u32, 0u16, move body_rows)
+            let bg = make_layout_box(BoxKind.TableBodyGroup, Rect { x: item.rect.x, y: item.rect.y + top_cap_h + top_inset + thead_h, w: item.rect.w, h: f64_max(0.0, item.rect.h - top_cap_h - top_inset - thead_h) }, body_sid, body_eid, 0u32, 0u16, move body_rows)
+            bg.extra_id = body_extra_id
             push_box(mut item.children, move bg)
             for tf in move tfoots { push_box(mut item.children, move tf) }
+            for bc in move bot_caps { push_box(mut item.children, move bc) }
             return (.Some(move item), .None)
         }
         let head_rows: Vec<LayoutBox> = []
@@ -12552,41 +12596,58 @@ priv fn mc_split_block_at(
             push_box(mut tail_theads, clone_box_tree_pools(th, mut state.runs, mut state.extras))
         }
         let head_kids: Vec<LayoutBox> = []
-        let hy = item.rect.y + top_inset
+        let hy = item.rect.y
+        for tc in move top_caps {
+            shift_box_tree(mut state, mut tc, 0.0, hy - tc.rect.y)
+            hy += tc.rect.h
+            push_box(mut head_kids, move tc)
+        }
+        hy += top_inset + spacing_v
         for th in move theads {
             shift_box_tree(mut state, mut th, 0.0, hy - th.rect.y)
-            hy += th.rect.h
+            hy += th.rect.h + spacing_v
             push_box(mut head_kids, move th)
         }
         let h_body_y0 = hy
         for r in mut head_rows {
             shift_box_tree(mut state, mut r, 0.0, hy - r.rect.y)
-            hy += r.rect.h
+            hy += r.rect.h + spacing_v
         }
-        let h_body = make_layout_box(BoxKind.TableBodyGroup, Rect { x: item.rect.x, y: h_body_y0, w: item.rect.w, h: hy - h_body_y0 }, body_sid, body_eid, 0u32, 0u16, move head_rows)
+        let h_body = make_layout_box(BoxKind.TableBodyGroup, Rect { x: item.rect.x, y: h_body_y0, w: item.rect.w, h: f64_max(0.0, hy - h_body_y0 - spacing_v) }, body_sid, body_eid, 0u32, 0u16, move head_rows)
+        h_body.extra_id = body_extra_id
         push_box(mut head_kids, move h_body)
         let head_rect = Rect { x: item.rect.x, y: item.rect.y, w: item.rect.w, h: hy - item.rect.y }
         let head_box = mc_clone_slice_shell(mut state, item, head_rect, head_rect, true, false, move head_kids)
 
         let tail_kids: Vec<LayoutBox> = []
-        let keep_tail_top = !tail_theads.is_empty() || state.styled.pool.styles[item.style_id.to_u64()].border_collapse == BorderCollapse.Collapse
-        let ty = item.rect.y + (if keep_tail_top { top_inset } else { 0.0 })
+        let keep_tail_top = !tail_theads.is_empty() || tbl_bdr_collapse == BorderCollapse.Collapse
+        let ty = item.rect.y + (if keep_tail_top { top_inset } else { 0.0 }) + spacing_v
         for th in move tail_theads {
             shift_box_tree(mut state, mut th, 0.0, ty - th.rect.y)
-            ty += th.rect.h
+            ty += th.rect.h + spacing_v
             push_box(mut tail_kids, move th)
         }
         let t_body_y0 = ty
         for r in mut tail_rows {
             shift_box_tree(mut state, mut r, 0.0, ty - r.rect.y)
-            ty += r.rect.h
+            ty += r.rect.h + spacing_v
         }
-        let t_body = make_layout_box(BoxKind.TableBodyGroup, Rect { x: item.rect.x, y: t_body_y0, w: item.rect.w, h: ty - t_body_y0 }, body_sid, body_eid, 0u32, 0u16, move tail_rows)
+        let t_body = make_layout_box(BoxKind.TableBodyGroup, Rect { x: item.rect.x, y: t_body_y0, w: item.rect.w, h: f64_max(0.0, ty - t_body_y0 - spacing_v) }, body_sid, body_eid, 0u32, 0u16, move tail_rows)
+        if body_extra_id != BOX_EXTRA_NONE && body_extra_id.to_u64() < state.extras.len() {
+            let te_id = state.extras.len().to_u32()
+            state.extras.push(state.extras[body_extra_id.to_u64()].clone())
+            t_body.extra_id = te_id
+        }
         push_box(mut tail_kids, move t_body)
         for tf in move tfoots {
             shift_box_tree(mut state, mut tf, 0.0, ty - tf.rect.y)
-            ty += tf.rect.h
+            ty += tf.rect.h + spacing_v
             push_box(mut tail_kids, move tf)
+        }
+        for bc in move bot_caps {
+            shift_box_tree(mut state, mut bc, 0.0, ty - bc.rect.y)
+            ty += bc.rect.h
+            push_box(mut tail_kids, move bc)
         }
         let bot_inset = e.border.bottom + e.padding.bottom
         let tail_rect = Rect { x: item.rect.x, y: item.rect.y, w: item.rect.w, h: (ty - item.rect.y) + bot_inset }
@@ -12767,8 +12828,14 @@ priv fn mc_flush_float_tails(
     let vis_col_f = if is_rtl { (mc_cols.to_f64() - 1.0) - col_idx.to_f64() } else { col_idx.to_f64() }
     for ft in move tails {
         let ft_h = ft.rect.h
+        let ft_st = state.styled.pool.styles[ft.style_id.to_u64()]
+        let first_end = if !ft.children.is_empty() {
+            (ft.children[0].rect.y + ft.children[0].rect.h) - ft.rect.y
+        } else {
+            mc_float_min_head_h(ft, ft_st, state.edges)
+        }
         let can_next = allow_overflow_cols || col_idx + 1u64 < mc_cols
-        if can_next && ft_h > target_h + 0.5 && mc_can_fragment_float(ft, state.styled.pool.styles.view_of()) {
+        if can_next && ft_h > target_h + 0.5 && first_end <= target_h + 0.5 && mc_can_fragment_float(ft, state.styled.pool.styles.view_of()) {
             let (fh, ftail) = mc_split_float_at(mut state, move ft, target_h)
             let rel_x = fh.rect.x - content_x
             let target_x = content_x + vis_col_f * (mc_col_w + mc_gap) + rel_x
@@ -14091,7 +14158,7 @@ priv fn format_custom_counter_style(styles: [CssCounterStyle], name: str, val: i
                 let idx = ((val - 1) % n).to_u64()
                 let rep = ((val - 1) / n) + 1
                 let b = std.bytes.Bytes.new()
-                for _ in 0..rep { b.push_str(cs.symbols[idx]) }
+                for _ in 0..rep { b_str(mut b, cs.symbols[idx]) }
                 std.text.from_utf8_lossy(b.view_of())
             } else if cs.system == "alphabetic" {
                 if val < 1 || n < 2 { return .None }
@@ -14104,7 +14171,7 @@ priv fn format_custom_counter_style(styles: [CssCounterStyle], name: str, val: i
                 }
                 let b = std.bytes.Bytes.new()
                 let pi = parts.len()
-                while pi > 0 { pi -= 1; b.push_str(parts[pi]) }
+                while pi > 0 { pi -= 1; b_str(mut b, parts[pi]) }
                 std.text.from_utf8_lossy(b.view_of())
             } else if cs.system == "numeric" {
                 if n < 2 { return .None }
@@ -14119,9 +14186,9 @@ priv fn format_custom_counter_style(styles: [CssCounterStyle], name: str, val: i
                         v = v / n
                     }
                     let b = std.bytes.Bytes.new()
-                    if neg { b.push_byte('-') }
+                    if neg { b_byte(mut b, '-') }
                     let pi = parts.len()
-                    while pi > 0 { pi -= 1; b.push_str(parts[pi]) }
+                    while pi > 0 { pi -= 1; b_str(mut b, parts[pi]) }
                     std.text.from_utf8_lossy(b.view_of())
                 }
             } else {
@@ -15733,10 +15800,12 @@ priv fn split_inline_after_block(
 priv fn apply_after_pseudo_clearance(mut state: LayoutState, mut fonts: FontRegistry, mut frame: BlockFrame, f_sid: u32) -> () {
     let .Some(ps_sid) = get_after_style_id(state.styled, frame.node_id) else { return }
     let ps = state.styled.pool.styles[ps_sid.to_u64()]
-    let separates = ps.display == Display.Table
+    let ps_mt = ps.margin_top.resolve(frame.setup.cw)
+    let separates = (ps.display == Display.Table
         || ps.display == Display.Flex
         || ps.display == Display.Grid
-        || ps.display == Display.FlowRoot
+        || ps.display == Display.FlowRoot)
+        && std.f64.abs(ps_mt) < 0.001
     if !ps.has_content
         || (ps.clear == ClearKind.None && !separates)
         || ps.display == Display.None
@@ -15796,6 +15865,12 @@ priv fn layout_block_handle_oof_or_float(
         if has_meaningful_inline_atoms(frame.pending_inline.view_of()) {
             let cs_disp = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()].display
             if !is_inline_level_display(cs_disp) {
+                let pm = mark_item_layout(state)
+                let (pr_mark, pe_mark) = (state.runs.mark(), state.extras.len())
+                let saved_fn_calls: Vec<u32> = Vec.with_capacity<u32>(state.footnotes.len())
+                for fi in 0..state.footnotes.len() {
+                    saved_fn_calls.push(state.footnotes[fi].call_run_idx)
+                }
                 let probe_atoms = frame.pending_inline.clone()
                 let probe_fl = frame.active_floats.clone()
                 let probe_out: Vec<LayoutBox> = []
@@ -15805,6 +15880,17 @@ priv fn layout_block_handle_oof_or_float(
                     frame.setup.child_avail_h, rel_h_p, parent_rtl,
                     block_sid, .None, mut probe_fl, mut probe_out,
                 )
+                restore_counts(mut state, pm)
+                state.pending_abs.truncate(pm.abs)
+                state.pending_fixed.truncate(pm.fixed)
+                state.fixed_boxes.truncate(pm.fixed_boxes)
+                state.footnotes.truncate(pm.footnotes_len)
+                state.running_elements.truncate(pm.running_len)
+                for fi in 0..saved_fn_calls.len() {
+                    state.footnotes[fi].call_run_idx = saved_fn_calls[fi]
+                }
+                state.extras.truncate(pe_mark)
+                state.runs.rewind(pr_mark)
                 sy = sy + probe_lh
             }
         }
@@ -19260,6 +19346,8 @@ priv fn grid_height_in_row(
     state.pending_abs.truncate(mark.abs)
     state.pending_fixed.truncate(mark.fixed)
     state.fixed_boxes.truncate(mark.fixed_boxes)
+    state.footnotes.truncate(mark.footnotes_len)
+    state.running_elements.truncate(mark.running_len)
     state.extras.truncate(extras_mark)
     state.runs.rewind(run_mark)
     state.grid_rows_bottom + e.padding.bottom + e.border.bottom
@@ -19296,6 +19384,9 @@ priv struct ItemLayoutMark {
     abs: u64
     fixed: u64
     fixed_boxes: u64
+    footnotes_len: u64
+    running_len: u64
+    footnote_counter: u32
     counters: Vec<CounterEntry>
     counter_depth: u32
     quote_depth: u32
@@ -19306,6 +19397,7 @@ priv struct ItemLayoutMark {
 priv fn mark_item_layout(state: LayoutState) -> ItemLayoutMark {
     ItemLayoutMark {
         abs: state.pending_abs.len(), fixed: state.pending_fixed.len(), fixed_boxes: state.fixed_boxes.len()
+        footnotes_len: state.footnotes.len(), running_len: state.running_elements.len(), footnote_counter: state.footnote_counter
         counters: state.counters.clone(), counter_depth: state.counter_depth, quote_depth: state.quote_depth
         line_clamp: state.line_clamp_remaining, put_off: state.put_off
     }
@@ -19321,6 +19413,7 @@ priv fn restore_counts(mut state: LayoutState, mark: ItemLayoutMark) {
     state.counter_depth = mark.counter_depth
     state.quote_depth = mark.quote_depth
     state.line_clamp_remaining = mark.line_clamp
+    state.footnote_counter = mark.footnote_counter
 }
 
 // The height of an item in an area of the height `area_h`, when it was laid out without its percentages.
@@ -25858,6 +25951,68 @@ priv fn layout_table_row_cells(
     (move cells_out, cur_rh)
 }
 
+priv fn stretch_pct_block_children(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    mut pbox: LayoutBox,
+    target_h: f64,
+    depth: u32,
+) -> () {
+    if depth >= 16u32 || pbox.children.is_empty() { return }
+    let psid = pbox.style_id.to_u64()
+    if psid >= state.styled.pool.styles.len() { return }
+    let pst = state.styled.pool.styles[psid]
+    if pst.display == Display.Flex || pst.display == Display.InlineFlex
+        || pst.display == Display.Grid || pst.display == Display.InlineGrid
+    {
+        return
+    }
+    let pe = state.edges.edges[pbox.edges_id.to_u64()]
+    let inner_ch = f64_max(0.0, target_h - pe.border.top - pe.border.bottom - pe.padding.top - pe.padding.bottom)
+    if inner_ch <= 0.0 { return }
+    let cum_dy = 0.0
+    for child in mut pbox.children {
+        let ch_sid = child.style_id.to_u64()
+        if ch_sid >= state.styled.pool.styles.len() { continue }
+        let cs = state.styled.pool.styles[ch_sid]
+        if cs.position == Position.Absolute || cs.position == Position.Fixed || cs.float != FloatKind.None { continue }
+        if std.f64.abs(cum_dy) > 0.001 {
+            shift_box_tree(mut state, mut child, 0.0, cum_dy)
+        }
+        if !length_has_pct(cs.height) { continue }
+        let ch_e = state.edges.edges[child.edges_id.to_u64()]
+        let ch_v = ch_e.padding.top + ch_e.padding.bottom + ch_e.border.top + ch_e.border.bottom
+        let h_raw = cs.height.resolve(inner_ch)
+        let new_h = clamp_content_height(cs, to_content_h(cs, h_raw, ch_e.padding, ch_e.border), inner_ch, ch_e.padding, ch_e.border) + ch_v
+        if new_h > child.rect.h + 0.01 {
+            let delta = new_h - child.rect.h
+            stretch_box_height(mut state, mut fonts, mut child, new_h)
+            stretch_pct_block_children(mut state, mut fonts, mut child, new_h, depth + 1u32)
+            cum_dy += delta
+        } else if new_h < child.rect.h - 0.01 && cs.overflow != Overflow.Visible {
+            let delta = new_h - child.rect.h
+            child.rect.h = new_h
+            if child.extra_id != BOX_EXTRA_NONE {
+                let ex = child.extra_id.to_u64()
+                if ex < state.extras.len() {
+                    if state.extras[ex].content_rect_override is .Some(cr) {
+                        state.extras[ex].content_rect_override = .Some(Rect { x: cr.x, y: cr.y, w: cr.w, h: f64_max(0.0, new_h - ch_v) })
+                    }
+                }
+            }
+            stretch_pct_block_children(mut state, mut fonts, mut child, new_h, depth + 1u32)
+            cum_dy += delta
+        }
+    }
+    if cum_dy > 0.0 {
+        let grown_h = f64_min(target_h, pbox.rect.h + cum_dy)
+        if grown_h > pbox.rect.h {
+            pbox.rect.h = grown_h
+            attach_bg_image(mut state, mut fonts, mut pbox)
+        }
+    }
+}
+
 priv fn stretch_table_cell_pct_children(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -25869,43 +26024,10 @@ priv fn stretch_table_cell_pct_children(
         return
     }
     let cst = state.styled.pool.styles[csid]
-    if cst.display == Display.Flex || cst.display == Display.InlineFlex
-        || cst.display == Display.Grid || cst.display == Display.InlineGrid
-    {
-        return
-    }
     if cst.height.is_auto() && cst.min_height.is_auto() {
         return
     }
-    let ce = state.edges.edges[cbox.edges_id.to_u64()]
-    let cell_ch = f64_max(0.0, target_h - ce.border.top - ce.border.bottom - ce.padding.top - ce.padding.bottom)
-    if cell_ch <= 0.0 {
-        return
-    }
-    let max_grow = 0.0
-    for child in mut cbox.children {
-        let ch_sid = child.style_id.to_u64()
-        if ch_sid >= state.styled.pool.styles.len() { continue }
-        let cs = state.styled.pool.styles[ch_sid]
-        if cs.position == Position.Absolute || cs.position == Position.Fixed || cs.float != FloatKind.None { continue }
-        if !length_has_pct(cs.height) { continue }
-        let ch_e = state.edges.edges[child.edges_id.to_u64()]
-        let ch_v = ch_e.padding.top + ch_e.padding.bottom + ch_e.border.top + ch_e.border.bottom
-        let h_raw = cs.height.resolve(cell_ch)
-        let new_h = clamp_content_height(cs, to_content_h(cs, h_raw, ch_e.padding, ch_e.border), cell_ch, ch_e.padding, ch_e.border) + ch_v
-        if new_h > child.rect.h + 0.01 {
-            let grow = new_h - child.rect.h
-            stretch_box_height(mut state, mut fonts, mut child, new_h)
-            max_grow = f64_max(max_grow, grow)
-        }
-    }
-    if max_grow > 0.0 {
-        let grown_h = f64_min(target_h, cbox.rect.h + max_grow)
-        if grown_h > cbox.rect.h {
-            cbox.rect.h = grown_h
-            attach_bg_image(mut state, mut fonts, mut cbox)
-        }
-    }
+    stretch_pct_block_children(mut state, mut fonts, mut cbox, target_h, 0u32)
 }
 
 priv fn place_aligned_table_cell(
@@ -26063,9 +26185,16 @@ priv fn lazy_ctx_into_layout_state(
         node_style: move node_style
         before_styles: move before_styles
         after_styles: move after_styles
+        marker_styles: std.mem.replace(mut lazy.marker_styles, Map.new<u32, u32>())
+        first_line_styles: std.mem.replace(mut lazy.first_line_styles, Map.new<u32, u32>())
+        first_letter_styles: std.mem.replace(mut lazy.first_letter_styles, Map.new<u32, u32>())
+        footnote_call_styles: std.mem.replace(mut lazy.footnote_call_styles, Map.new<u32, u32>())
+        footnote_marker_styles: std.mem.replace(mut lazy.footnote_marker_styles, Map.new<u32, u32>())
+        counter_styles: std.mem.take(mut lazy.counter_styles)
         rem_pt: dom.root_font_size * 0.75
     }
     LayoutState {
+        min_img_id: lazy.min_img_id
         dom: move dom
         styled: move styled
         edges: std.mem.replace(mut edge_pool, move sp.edge_pool)
@@ -26152,11 +26281,18 @@ priv fn layout_state_back_to_lazy_ctx(
         drain_pending_list(mut state, mut fonts, move root_abs, icb_rect, false, false, BOX_FLAG_ICB_ABS, mut lazy.late_icb_abs)
     }
     lazy.unresolved = state.unresolved
+    lazy.min_img_id = state.min_img_id
     lazy.dom = move state.dom
     lazy.warnings = move state.warnings
     lazy.node_style = move state.styled.node_style
     let sb = std.mem.replace(mut lazy.before_styles, move state.styled.before_styles)
     let sa = std.mem.replace(mut lazy.after_styles, move state.styled.after_styles)
+    lazy.marker_styles = move state.styled.marker_styles
+    lazy.first_line_styles = move state.styled.first_line_styles
+    lazy.first_letter_styles = move state.styled.first_letter_styles
+    lazy.footnote_call_styles = move state.styled.footnote_call_styles
+    lazy.footnote_marker_styles = move state.styled.footnote_marker_styles
+    lazy.counter_styles = move state.styled.counter_styles
     let ssp = std.mem.replace(mut style_pool, move state.styled.pool)
     let sep = std.mem.replace(mut edge_pool, move state.edges)
     run_pool = move state.runs
@@ -28540,6 +28676,12 @@ priv fn layout_document_impl(
             node_style: move state.styled.node_style
             before_styles: move state.styled.before_styles
             after_styles: move state.styled.after_styles
+            marker_styles: move state.styled.marker_styles
+            first_line_styles: move state.styled.first_line_styles
+            first_letter_styles: move state.styled.first_letter_styles
+            footnote_call_styles: move state.styled.footnote_call_styles
+            footnote_marker_styles: move state.styled.footnote_marker_styles
+            counter_styles: move state.styled.counter_styles
             viewport_w
             viewport_h
             initial_cb: state.initial_cb
