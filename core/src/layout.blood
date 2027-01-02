@@ -225,6 +225,33 @@ priv struct IntrinsicWidths {
     trailing_break: bool = false
 }
 
+// Which element was measured, with its id and whether its own width was left out, and with which style.
+@derive(Copy, Eq)
+priv struct MeasuredKey {
+    key: u32 = DOM_NONE
+    sid: u32 = 0u32
+    epoch: u32 = 0u32
+}
+
+priv struct MeasuredWidths {
+    // How deep a measurement can be at this element without leaving out content below it.
+    deepest: std.cell.Cell<u32>
+    of: std.cell.Cell<MeasuredKey>
+    widths: std.cell.Cell<IntrinsicWidths>
+}
+
+// Nested flex and grid containers ask for the same widths at every level, for the content of each item again. Measuring
+// doesn't change the layout, so it is the slots that can be set through a read of the state.
+priv const MAX_WIDTH_SLOTS: u64 = 1024u64
+
+priv fn width_slots(nodes: u64) -> Vec<MeasuredWidths> {
+    let n: u64 = 16u64
+    while n < nodes * 2u64 && n < MAX_WIDTH_SLOTS { n = n * 2u64 }
+    let slots: Vec<MeasuredWidths> = Vec.with_capacity(n)
+    for _ in 0..n { slots.push(MeasuredWidths { deepest: std.cell.Cell.new(0u32), of: std.cell.Cell.new(MeasuredKey {}), widths: std.cell.Cell.new(IntrinsicWidths { min_w: 0.0, max_w: 0.0 }) }) }
+    move slots
+}
+
 priv fn atomic_intrinsic(min_w: f64, max_w: f64) -> IntrinsicWidths {
     IntrinsicWidths { min_w, max_w, first_w: min_w, last_w: 0.0, unbroken: false, leading_break: true }
 }
@@ -369,6 +396,12 @@ priv struct LayoutState {
     flex_depth: u32 = 0u32
     measured: Map<u32, u32> = Map.new<u32, u32>()
     measurements: Vec<Vec<ColumnItemHeight>> = []
+    // Widths by element, kept from the first flex or grid container on. They count as long as no style changed since.
+    widths: Vec<MeasuredWidths> = []
+    style_epoch: u32 = 0u32
+    // How many levels deeper the widths being measured would still be the same. Below zero they count only here:
+    // content nested too deep was left out, or generated content depends on counters, which go on counting.
+    levels_left: std.cell.Cell<i32> = std.cell.Cell.new(0i32)
     // How many flex items around this one are laid out twice for the container queries in them.
     twice_depth: u32 = 0u32
     line_clamp_remaining: i32 = -1i32
@@ -663,8 +696,6 @@ priv fn vpush_placed_grid(mut dst: Vec<PlacedGridItem>, v: PlacedGridItem) -> ()
 priv fn vpush_bidi_item(mut dst: Vec<BidiVisItem>, move v: BidiVisItem) -> () { dst.push(move v) }
 @inline(never)
 priv fn vpush_counter(mut dst: Vec<CounterEntry>, move v: CounterEntry) -> () { dst.push(move v) }
-@inline(never)
-priv fn vpush_track_kind(mut dst: Vec<TrackBreadthKind>, v: TrackBreadthKind) -> () { dst.push(v) }
 @inline(never)
 priv fn vpush_len(mut dst: Vec<Length>, v: Length) -> () { dst.push(v) }
 @inline(never)
@@ -1775,6 +1806,7 @@ priv fn enter_node(mut state: LayoutState, node_id: u32, sid: u32, cw: f64, ch_o
         restyle_subtree_for_containers(
             state.dom, mut state.styled, node_id, state.active_containers.view_of(), state.viewport_w, state.viewport_h
         )
+        state.style_epoch += 1u32
     }
     (is_container, counters_enter_node(mut state, state.styled.pool.styles[sid.to_u64()], node_id))
 }
@@ -2590,6 +2622,7 @@ priv fn eval_pseudo_content_ro(state: LayoutState, ps: ComputedStyle, tokens: [C
     let out = ""
     let qd = state.quote_depth
     for i in 0..tokens.len() {
+        if !(tokens[i] is ContentToken.Text { .. } || tokens[i] is ContentToken.Attr { .. }) { state.levels_left.set(-1i32) }
         eval_pseudo_token_common(state, ps, tokens[i], node_id, false, true, mut qd, mut out)
     }
     out
@@ -3626,6 +3659,7 @@ priv fn measure_node_intrinsic_impl(
     depth: u32,
     ignore_self_width: bool,
 ) -> IntrinsicWidths {
+    state.levels_left.set(std.num.min(state.levels_left.get(), 48i32 - depth.to_i32()))
     if depth > 48u32 {
         return IntrinsicWidths { min_w: 0.0, max_w: 0.0, unbroken: true }
     }
@@ -3649,7 +3683,39 @@ priv fn measure_node_intrinsic_impl(
     if s.display == Display.None || (depth > 0u32 && (s.position == Position.Absolute || s.position == Position.Fixed)) {
         return IntrinsicWidths { min_w: 0.0, max_w: 0.0, unbroken: true }
     }
+    if state.widths.is_empty() { return measure_element_intrinsic(state, fonts, node_id, depth, ignore_self_width) }
+    let key = node_id * 2u32 + (if ignore_self_width { 1u32 } else { 0u32 })
+    let slot = key.to_u64() & (state.widths.len() - 1u64)
+    let of = MeasuredKey { key, sid, epoch: state.style_epoch }
+    let around = state.levels_left.get()
+    if state.widths[slot].of.get() == of && depth <= state.widths[slot].deepest.get() {
+        state.levels_left.set(std.num.min(around, (state.widths[slot].deepest.get() - depth).to_i32()))
+        return state.widths[slot].widths.get()
+    }
+    state.levels_left.set(48i32 - depth.to_i32())
+    let widths = measure_element_intrinsic(state, fonts, node_id, depth, ignore_self_width)
+    let left = state.levels_left.get()
+    if left >= 0i32 {
+        state.widths[slot].of.set(of)
+        state.widths[slot].deepest.set(depth + left.to_u32())
+        state.widths[slot].widths.set(widths)
+    }
+    state.levels_left.set(std.num.min(around, left))
+    widths
+}
 
+@inline(never)
+priv fn measure_element_intrinsic(
+    state: LayoutState,
+    fonts: FontRegistry,
+    node_id: u32,
+    depth: u32,
+    ignore_self_width: bool,
+) -> IntrinsicWidths {
+    let node = state.dom.nodes[node_id.to_u64()]
+    let tag = state.dom.node_tag(node_id)
+    let sid = state.styled.node_style_id(node_id)
+    let s = state.styled.pool.styles[sid.to_u64()]
     let pad = resolve_padding(s, 0.0)
     let border = resolve_border(s)
     let margin = resolve_margin(s, 0.0)
@@ -15474,6 +15540,7 @@ priv fn push_block_frame_or_leaf(
     let resolved_sid = resolve_flow_length_exprs(mut state, orig_sid, avail_w, avail_h)
     if resolved_sid != orig_sid {
         state.styled.node_style[node_id.to_u64()] = resolved_sid
+        state.style_epoch += 1u32
     }
     let setup = compute_block_setup(state, fonts, node_id, avail_w, avail_h, forced_outer_w, forced_outer_h, !parent_floats.is_empty())
     let href = effective_href(state.dom, node_id, inherited_href)
@@ -16733,6 +16800,7 @@ priv fn drop_indefinite_pct_height(mut state: LayoutState, node_id: u32) -> () {
     }
     if state.grid_item_depth > 0u32 { state.dropped_pct.push((node_id, sid)) }
     state.styled.node_style[node_id.to_u64()] = style_without_pct_height(mut state, sid, false)
+    state.style_epoch += 1u32
 }
 
 // Past LAYOUT_STACK_LIMIT, content is laid out as plain blocks, so that it is printed without
@@ -16779,12 +16847,14 @@ priv fn flatten_deep_box(mut state: LayoutState, node_id: u32, in_flow: bool = f
     state.flattened.push((node_id, sid))
     state.flattened_running = state.flattened_running || state.in_running_layout
     state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move st)
+    state.style_epoch += 1u32
 }
 
 priv fn restore_flattened(mut state: LayoutState, mark: u64) -> () {
     while state.flattened.len() > mark {
         let (node_id, sid) = state.flattened[state.flattened.len() - 1u64]
         state.styled.node_style[node_id.to_u64()] = sid
+        state.style_epoch += 1u32
         state.flattened.truncate(state.flattened.len() - 1u64)
     }
 }
@@ -17555,6 +17625,7 @@ priv fn layout_flex_box(
     state.layout_depth = state.layout_depth + 1u32
     state.layout_stack += FLEX_STACK
     state.flex_depth += 1u32
+    if state.widths.is_empty() { state.widths = width_slots(state.dom.nodes.len()) }
     let b = layout_flex_box_impl(mut state, mut fonts, node_id, avail_w, avail_h, inherited_href, forced_outer_w, forced_outer_h)
     leave_flex_box(mut state)
     state.layout_stack -= FLEX_STACK
@@ -18390,6 +18461,7 @@ priv fn layout_flex_box_impl(
         let resolved_csid = resolve_flow_length_exprs_axis(mut state, csid, cw, child_avail_h, !is_row)
         if resolved_csid != csid {
             state.styled.node_style[cid.to_u64()] = resolved_csid
+            state.style_epoch += 1u32
             csid = resolved_csid
         }
         let cs = state.styled.pool.styles[csid.to_u64()].clone()
@@ -19634,7 +19706,7 @@ priv fn expand_grid_auto_repeats(
 
 priv fn grid_auto_track_for_signed_idx(signed_idx: i64, explicit_count: u64, auto_tracks: [GridTrackSize]) -> GridTrackSize {
     if auto_tracks.is_empty() {
-        return GridTrackSize { kind: TrackSizeKind.Auto, value: 0.0, min_pt: 0.0, max_val: 0.0, max_is_fr: false, min_kind: TrackBreadthKind.Auto, max_kind: TrackBreadthKind.Auto }
+        return GRID_TRACK_AUTO
     }
     let m = auto_tracks.len().to_i64()
     if signed_idx < 0 {
@@ -19839,104 +19911,119 @@ priv fn grid_justify_stretches(eff_j: JustifyItems, is_replaced: bool) -> bool {
     eff_j == JustifyItems.Stretch || ((eff_j == JustifyItems.Normal || eff_j == JustifyItems.Auto) && !is_replaced)
 }
 
-// CSS Grid §11.5.1 DistributeSpaceToTracks: distribute `extra` across `indices`,
-// capping each track at its finite growth limit (when `cap_at_gl` is true) and
-// redistributing capped excess to remaining uncapped tracks. When `use_fr` is true,
-// distribute proportionally to `fr_vals`.
-priv fn grid_distribute_to_tracks(
-    mut sizes: Vec<f64>,
-    indices: [u64],
-    gl: [f64],
-    gl_inf: [bool],
-    has_def_max: [bool],
-    fr_vals: [f64],
-    extra: f64,
-    cap_at_gl: bool,
-    use_fr: bool,
-) -> () {
+priv const GRID_TRACK_AUTO: GridTrackSize = GridTrackSize { kind: TrackSizeKind.Auto, value: 0.0, min_pt: 0.0, max_val: 0.0, max_is_fr: false, min_kind: TrackBreadthKind.Auto, max_kind: TrackBreadthKind.Auto }
+
+// A column or row of a grid while it gets its size (CSS Grid §11), and where it ends up.
+@derive(Copy)
+priv struct GridTrack {
+    // The base size, which is the size once all steps are done.
+    size: f64 = 0.0
+    // The growth limit, unless there is none.
+    limit: f64 = 0.0
+    no_limit: bool = false
+    // The largest size is set and doesn't depend on content.
+    set_max: bool = false
+    min: TrackBreadthKind
+    max: TrackBreadthKind
+    // The most that a `fit-content()` track takes.
+    is_fit: bool
+    fit: f64 = 0.0
+    is_fr: bool = false
+    fr: f64 = 0.0
+    // An `auto-fit` track without items takes no room.
+    collapsed: bool
+    // Left out of the free space that is being shared out.
+    done: bool = false
+    // The height that content needs from the top of the grid, and what a row grows for it after all rows have their size.
+    need: f64 = 0.0
+    grown: f64 = 0.0
+    // Where the track starts.
+    at: f64 = 0.0
+}
+
+// A track with the sizes that don't depend on its content.
+priv fn GridTrack.of(tr: GridTrackSize, collapsed: bool, avail: Option<f64>) -> GridTrack {
+    let (min, min_v, min_pct, max, max_v, max_pct, is_fit) = grid_track_minmax_spec(tr)
+    let t = GridTrack { min, max, is_fit, collapsed }
+    if collapsed { return t }
+    t.size = grid_eval_breadth(min, min_v, min_pct, avail) ?? 0.0
+    let most = grid_eval_breadth(max, max_v, max_pct, avail)
+    if is_fit {
+        // CSS Grid §7.2.1: an unresolved % in `fit-content(%)` behaves as `auto` without a limit.
+        t.fit = most ?? 1.0e9
+        t.no_limit = true
+    } else if most is .Some(mx) {
+        t.limit = f64_max(t.size, mx)
+        t.set_max = true
+    } else {
+        t.no_limit = true
+        t.is_fr = max == TrackBreadthKind.Fr
+        if t.is_fr { t.fr = f64_max(0.0, max_v) }
+    }
+    t
+}
+
+priv fn GridTrack.weight(t: GridTrack, by_fr: bool) -> f64 { if by_fr { f64_max(0.0001, t.fr) } else { 1.0 } }
+
+// How far the track can grow, where no limit counts as no growth.
+priv fn GridTrack.reach(t: GridTrack) -> f64 { if t.no_limit { t.size } else { f64_max(t.size, t.limit) } }
+
+priv fn GridTrack.full(t: GridTrack) -> f64 { t.size + t.grown }
+
+// Counts content towards the growth limit.
+priv fn GridTrack.raise_limit(mut t: GridTrack, by_content: f64) -> () {
+    t.limit = if t.no_limit { by_content } else { f64_max(t.limit, by_content) }
+    t.no_limit = false
+}
+
+// CSS Grid §11.5.1 DistributeSpaceToTracks: shares `extra` out over `indices`, by their `fr` factors or equally.
+// With `cap_at_limit` a track stops at its growth limit and the others take the rest.
+priv fn grid_distribute_to_tracks(mut tracks: Vec<GridTrack>, indices: [u64], extra: f64, cap_at_limit: bool, by_fr: bool) -> () {
     let rem = extra
     if rem <= 0.001 || indices.is_empty() { return }
-    let n = indices.len()
-    let done: Vec<bool> = Vec.filled<bool>(n, false)
-    if cap_at_gl {
-        for _iter in 0..(n + 1u64) {
+    if cap_at_limit {
+        for i in indices { tracks[i].done = false }
+        for _iter in 0..(indices.len() + 1u64) {
             let weight_sum = 0.0
-            for k in 0..n {
-                if done[k] { continue }
-                let idx = indices[k]
-                if !gl_inf[idx] && sizes[idx] >= gl[idx] - 0.0001 {
-                    done[k] = true
-                    continue
-                }
-                weight_sum = weight_sum + (if use_fr { f64_max(0.0001, fr_vals[idx]) } else { 1.0 })
+            for i in indices {
+                let t = tracks[i]
+                if t.done { continue }
+                if !t.no_limit && t.size >= t.limit - 0.0001 { tracks[i].done = true; continue }
+                weight_sum += t.weight(by_fr)
             }
             if weight_sum <= 0.0 || rem <= 0.001 { break }
             let hit_any = false
             let consumed = 0.0
-            for k in 0..n {
-                if done[k] { continue }
-                let idx = indices[k]
-                let w = if use_fr { f64_max(0.0001, fr_vals[idx]) } else { 1.0 }
-                let share = rem * (w / weight_sum)
-                if !gl_inf[idx] && sizes[idx] + share >= gl[idx] - 0.0001 {
-                    let add = f64_max(0.0, gl[idx] - sizes[idx])
-                    sizes[idx] = gl[idx]
-                    consumed = consumed + add
-                    done[k] = true
+            for i in indices {
+                let t = tracks[i]
+                if !t.done && !t.no_limit && t.size + rem * (t.weight(by_fr) / weight_sum) >= t.limit - 0.0001 {
+                    consumed += f64_max(0.0, t.limit - t.size)
+                    tracks[i].size = t.limit
+                    tracks[i].done = true
                     hit_any = true
                 }
             }
             if hit_any {
-                rem = rem - consumed
+                rem -= consumed
             } else {
-                for k in 0..n {
-                    if !done[k] {
-                        let idx = indices[k]
-                        let w = if use_fr { f64_max(0.0001, fr_vals[idx]) } else { 1.0 }
-                        sizes[idx] = sizes[idx] + rem * (w / weight_sum)
-                    }
+                for i in indices {
+                    if !tracks[i].done { tracks[i].size += rem * (tracks[i].weight(by_fr) / weight_sum) }
                 }
                 rem = 0.0
                 break
             }
         }
     }
-    if rem > 0.001 {
-        let weight_sum = 0.0
-        for k in 0..n {
-            let idx = indices[k]
-            if !has_def_max[idx] {
-                weight_sum = weight_sum + (if use_fr { f64_max(0.0001, fr_vals[idx]) } else { 1.0 })
-            }
-        }
-        if weight_sum > 0.0 {
-            for k in 0..n {
-                let idx = indices[k]
-                if !has_def_max[idx] {
-                    let w = if use_fr { f64_max(0.0001, fr_vals[idx]) } else { 1.0 }
-                    sizes[idx] = sizes[idx] + rem * (w / weight_sum)
-                }
-            }
-        } else {
-            let all_w = 0.0
-            for k in 0..n {
-                let idx = indices[k]
-                all_w = all_w + (if use_fr { f64_max(0.0001, fr_vals[idx]) } else { 1.0 })
-            }
-            if all_w > 0.0 {
-                for k in 0..n {
-                    let idx = indices[k]
-                    let w = if use_fr { f64_max(0.0001, fr_vals[idx]) } else { 1.0 }
-                    sizes[idx] = sizes[idx] + rem * (w / all_w)
-                }
-            }
-        }
-    }
+    if rem <= 0.001 { return }
+    // What is left goes to the tracks without a set largest size, or to all if there are none.
+    let all = for i in indices { if !tracks[i].set_max { break false } } else { true }
+    let weight_sum = 0.0
+    for i in indices { if all || !tracks[i].set_max { weight_sum += tracks[i].weight(by_fr) } }
+    for i in indices { if all || !tracks[i].set_max { tracks[i].size += rem * (tracks[i].weight(by_fr) / weight_sum) } }
 }
 
 priv fn grid_build_subgrid_tracks(
-    parent_sizes: [f64],
-    parent_collapsed: [bool],
+    parent: [GridTrack],
     start: u64,
     span: u64,
     start_extra: f64,
@@ -19947,7 +20034,7 @@ priv fn grid_build_subgrid_tracks(
     let active_idx: Vec<u64> = []
     for d in 0..span {
         let t = start + d
-        if t < parent_sizes.len() && !parent_collapsed[t] {
+        if t < parent.len() && !parent[t].collapsed {
             vpush_u64(mut active_idx, t)
         }
     }
@@ -19955,7 +20042,7 @@ priv fn grid_build_subgrid_tracks(
     let k_len = active_idx.len()
     let half_gap_diff = (parent_gap - sub_gap) * 0.5
     for k in 0..k_len {
-        let sz = parent_sizes[active_idx[k]]
+        let sz = parent[active_idx[k]].size
         if k == 0u64 { sz = sz - start_extra }
         if k + 1u64 == k_len { sz = sz - end_extra }
         if k > 0u64 { sz = sz + half_gap_diff }
@@ -19984,21 +20071,15 @@ priv fn grid_slice_line_names(parent_names: [Vec<str>], start: u64, span: u64) -
 
 // CSS Grid §11.7.1: Iterative FindFrSize freeze loop with max(1.0, sum_fr) divisor (GRD-02, GRD-03, GRD-12).
 priv fn grid_expand_fr_tracks(
-    mut sizes: Vec<f64>,
-    is_fr: [bool],
-    fr_vals: [f64],
-    collapsed: [bool],
+    mut tracks: Vec<GridTrack>,
     avail_space: f64,
     total_gaps: f64,
 ) -> () {
-    let n = sizes.len()
-    let frozen: Vec<bool> = Vec.filled<bool>(n, true)
+    let n = tracks.len()
     let any_fr = false
     for i in 0..n {
-        if !collapsed[i] && is_fr[i] {
-            frozen[i] = false
-            any_fr = true
-        }
+        tracks[i].done = tracks[i].collapsed || !tracks[i].is_fr
+        if !tracks[i].done { any_fr = true }
     }
     if !any_fr {
         return
@@ -20008,11 +20089,11 @@ priv fn grid_expand_fr_tracks(
         let leftover = avail_space - total_gaps
         let flex_sum = 0.0
         for i in 0..n {
-            if collapsed[i] { continue }
-            if frozen[i] {
-                leftover = leftover - sizes[i]
+            if tracks[i].collapsed { continue }
+            if tracks[i].done {
+                leftover = leftover - tracks[i].size
             } else {
-                flex_sum = flex_sum + f64_max(0.0, fr_vals[i])
+                flex_sum = flex_sum + tracks[i].fr
             }
         }
         if leftover <= 0.0 || flex_sum <= 0.0 {
@@ -20023,8 +20104,8 @@ priv fn grid_expand_fr_tracks(
         fr_size = leftover / denom
         let froze_any = false
         for i in 0..n {
-            if !frozen[i] && f64_max(0.0, fr_vals[i]) * fr_size < sizes[i] - 0.0001 {
-                frozen[i] = true
+            if !tracks[i].done && tracks[i].fr * fr_size < tracks[i].size - 0.0001 {
+                tracks[i].done = true
                 froze_any = true
             }
         }
@@ -20038,11 +20119,11 @@ priv fn grid_expand_fr_tracks(
     let rem_leftover = avail_space - total_gaps
     let unfrozen_cnt: u64 = 0u64
     for i in 0..n {
-        if collapsed[i] { continue }
-        if frozen[i] {
-            rem_leftover = rem_leftover - sizes[i]
+        if tracks[i].collapsed { continue }
+        if tracks[i].done {
+            rem_leftover = rem_leftover - tracks[i].size
         } else {
-            rem_flex = rem_flex + f64_max(0.0, fr_vals[i])
+            rem_flex = rem_flex + tracks[i].fr
             unfrozen_cnt += 1u64
         }
     }
@@ -20052,9 +20133,9 @@ priv fn grid_expand_fr_tracks(
         let left_fr = rem_flex
         let seen_u: u64 = 0u64
         for i in 0..n {
-            if !collapsed[i] && !frozen[i] {
+            if !tracks[i].collapsed && !tracks[i].done {
                 seen_u += 1u64
-                let fv = f64_max(0.0, fr_vals[i])
+                let fv = tracks[i].fr
                 let share_lu = if seen_u == unfrozen_cnt || left_fr <= fv {
                     left_lu
                 } else {
@@ -20063,17 +20144,17 @@ priv fn grid_expand_fr_tracks(
                 left_lu = left_lu - share_lu
                 left_fr = left_fr - fv
                 let cand = share_lu.to_f64() * (0.75 / 64.0)
-                if cand > sizes[i] {
-                    sizes[i] = cand
+                if cand > tracks[i].size {
+                    tracks[i].size = cand
                 }
             }
         }
     } else {
         for i in 0..n {
-            if !collapsed[i] && is_fr[i] {
-                let cand = blink_layout_unit_trunc_pt(f64_max(0.0, fr_vals[i]) * fr_size)
-                if cand > sizes[i] {
-                    sizes[i] = cand
+            if !tracks[i].collapsed && tracks[i].is_fr {
+                let cand = blink_layout_unit_trunc_pt(tracks[i].fr * fr_size)
+                if cand > tracks[i].size {
+                    tracks[i].size = cand
                 }
             }
         }
@@ -20473,7 +20554,7 @@ priv fn grid_finalize_col_tracks_for_areas(
 ) -> u64 {
     if col_tracks.is_empty() && !s.grid_template_areas.is_empty() && !s.grid_template_areas[0].is_empty() {
         for _ in 0..s.grid_template_areas[0].len() {
-            vpush_grid_track(mut col_tracks, GridTrackSize { kind: TrackSizeKind.Auto, value: 0.0, min_pt: 0.0, max_val: 0.0, max_is_fr: false, min_kind: TrackBreadthKind.Auto, max_kind: TrackBreadthKind.Auto })
+            vpush_grid_track(mut col_tracks, GRID_TRACK_AUTO)
             vpush_bool(mut col_is_autofit, false)
         }
     }
@@ -20482,7 +20563,7 @@ priv fn grid_finalize_col_tracks_for_areas(
         let def_tr = if !grid_auto_cols.is_empty() {
             grid_auto_cols[0]
         } else {
-            GridTrackSize { kind: TrackSizeKind.Auto, value: 0.0, min_pt: 0.0, max_val: 0.0, max_is_fr: false, min_kind: TrackBreadthKind.Auto, max_kind: TrackBreadthKind.Auto }
+            GRID_TRACK_AUTO
         }
         vpush_grid_track(mut col_tracks, def_tr)
         vpush_bool(mut col_is_autofit, false)
@@ -20490,99 +20571,23 @@ priv fn grid_finalize_col_tracks_for_areas(
     explicit_cols
 }
 
-priv fn grid_compute_collapsed_cols(
-    num_cols: u64,
-    has_auto_fit: bool,
-    col_is_autofit: [bool],
-    placed: [PlacedGridItem],
-    s_col_gap: f64,
-) -> (Vec<bool>, u64, f64) {
-    let col_collapsed: Vec<bool> = Vec.filled<bool>(num_cols, false)
+// The columns of a grid before their content counts, how many of them take room, and the gaps between those.
+priv fn grid_col_tracks(
+    sizes: [GridTrackSize], has_auto_fit: bool, is_autofit: [bool], placed: [PlacedGridItem], gap: f64, avail: Option<f64>,
+) -> (Vec<GridTrack>, u64, f64) {
+    let n = sizes.len()
+    let used: Vec<bool> = if has_auto_fit { Vec.filled<bool>(n, false) } else { [] }
     if has_auto_fit {
-        let col_used: Vec<bool> = Vec.filled<bool>(num_cols, false)
-        for pi in 0..placed.len() {
-            for dc in 0..placed[pi].col_span {
-                if placed[pi].col + dc < num_cols {
-                    col_used[placed[pi].col + dc] = true
-                }
-            }
-        }
-        for c in 0..num_cols {
-            if col_is_autofit[c] && !col_used[c] { col_collapsed[c] = true }
-        }
+        for p in placed { for c in p.col..std.num.min(n, p.col + p.col_span) { used[c] = true } }
     }
-    let active_cols: u64 = 0
-    for c in 0..num_cols {
-        if !col_collapsed[c] { active_cols = active_cols + 1u64 }
+    let cols: Vec<GridTrack> = Vec.with_capacity<GridTrack>(n)
+    let active: u64 = 0
+    for c in 0..n {
+        let collapsed = has_auto_fit && is_autofit[c] && !used[c]
+        if !collapsed { active += 1u64 }
+        cols.push(GridTrack.of(sizes[c], collapsed, avail))
     }
-    let total_col_gaps = if active_cols > 1u64 { s_col_gap * (active_cols - 1u64).to_f64() } else { 0.0 }
-    (move col_collapsed, active_cols, total_col_gaps)
-}
-
-priv struct GridColTrackSpec {
-    min_kinds: Vec<TrackBreadthKind>
-    max_kinds: Vec<TrackBreadthKind>
-    is_fit: Vec<bool>
-    fit_limit: Vec<f64>
-    max_is_fr: Vec<bool>
-    fr_vals: Vec<f64>
-    base: Vec<f64>
-    gl: Vec<f64>
-    gl_inf: Vec<bool>
-    has_def_max: Vec<bool>
-}
-
-priv fn grid_init_col_track_spec(
-    col_tracks: [GridTrackSize],
-    col_collapsed: [bool],
-    cw_opt: Option<f64>,
-) -> GridColTrackSpec {
-    let num_cols = col_tracks.len()
-    let min_kinds: Vec<TrackBreadthKind> = Vec.with_capacity<TrackBreadthKind>(num_cols)
-    let max_kinds: Vec<TrackBreadthKind> = Vec.with_capacity<TrackBreadthKind>(num_cols)
-    let is_fit: Vec<bool> = Vec.filled<bool>(num_cols, false)
-    let fit_limit: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
-    let max_is_fr: Vec<bool> = Vec.filled<bool>(num_cols, false)
-    let fr_vals: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
-    let base: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
-    let gl: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
-    let gl_inf: Vec<bool> = Vec.filled<bool>(num_cols, false)
-    let has_def_max: Vec<bool> = Vec.filled<bool>(num_cols, false)
-
-    for c in 0..num_cols {
-        let (min_k, min_v, min_pct, max_k, max_v, max_pct, fit) = grid_track_minmax_spec(col_tracks[c])
-        min_kinds.push(min_k)
-        max_kinds.push(max_k)
-        is_fit[c] = fit
-        if col_collapsed[c] { continue }
-        let b_sz = grid_eval_breadth(min_k, min_v, min_pct, cw_opt) ?? 0.0
-        base[c] = b_sz
-        if fit {
-            fit_limit[c] = grid_eval_breadth(max_k, max_v, max_pct, cw_opt) ?? (if cw_opt.is_some() { max_v } else { 1.0e9 })
-            gl_inf[c] = true
-        } else if grid_eval_breadth(max_k, max_v, max_pct, cw_opt) is .Some(mx) {
-            gl[c] = f64_max(b_sz, mx)
-            has_def_max[c] = true
-        } else if max_k == TrackBreadthKind.Fr {
-            max_is_fr[c] = true
-            fr_vals[c] = f64_max(0.0, max_v)
-            gl_inf[c] = true
-        } else {
-            gl_inf[c] = true
-        }
-    }
-    GridColTrackSpec {
-        min_kinds: move min_kinds
-        max_kinds: move max_kinds
-        is_fit: move is_fit
-        fit_limit: move fit_limit
-        max_is_fr: move max_is_fr
-        fr_vals: move fr_vals
-        base: move base
-        gl: move gl
-        gl_inf: move gl_inf
-        has_def_max: move has_def_max
-    }
+    (move cols, active, if active > 1u64 { gap * (active - 1u64).to_f64() } else { 0.0 })
 }
 
 priv fn grid_collect_sorted_span_col_idxs(placed: [PlacedGridItem]) -> Vec<u64> {
@@ -20604,173 +20609,96 @@ priv fn grid_collect_sorted_span_col_idxs(placed: [PlacedGridItem]) -> Vec<u64> 
 }
 
 priv fn grid_span_distribute_base_need(
-    mut base: Vec<f64>,
-    gl: [f64],
-    gl_inf: [bool],
-    has_def_max: [bool],
-    fr_vals: [f64],
-    fr_tracks: [u64],
-    intr_min_tracks: [u64],
-    pass_fr: u32,
-    need: f64,
+    mut tracks: Vec<GridTrack>, fr_tracks: [u64], intr_min_tracks: [u64], pass_fr: u32, need: f64,
 ) -> () {
-    if need > 0.001 {
-        if pass_fr == 1u32 && !fr_tracks.is_empty() {
-            grid_distribute_to_tracks(mut base, fr_tracks, gl, gl_inf, has_def_max, fr_vals, need, false, true)
-        } else if !intr_min_tracks.is_empty() {
-            grid_distribute_to_tracks(mut base, intr_min_tracks, gl, gl_inf, has_def_max, fr_vals, need, true, false)
+    if pass_fr == 1u32 && !fr_tracks.is_empty() {
+        grid_distribute_to_tracks(mut tracks, fr_tracks, need, false, true)
+    } else {
+        grid_distribute_to_tracks(mut tracks, intr_min_tracks, need, true, false)
+    }
+}
+
+priv fn grid_span_distribute_limits(
+    mut tracks: Vec<GridTrack>, intr_max_tracks: [u64], start: u64, span: u64, sp_gaps: f64, item_max: f64,
+) -> () {
+    let sum = 0.0
+    for i in start..std.num.min(tracks.len(), start + span) {
+        if !tracks[i].collapsed { sum += tracks[i].reach() }
+    }
+    let need = f64_max(0.0, item_max - (sum + sp_gaps))
+    if need <= 0.001 { return }
+    // Tracks without a growth limit take it, if there are any. What a `fit-content()` track can't
+    // take goes to the others.
+    let no_limit = for i in intr_max_tracks { if tracks[i].no_limit { break true } } else { false }
+    for i in intr_max_tracks { tracks[i].done = no_limit && !tracks[i].no_limit }
+    while need > 0.001 {
+        let open_cnt: u64 = 0
+        for i in intr_max_tracks { if !tracks[i].done { open_cnt += 1u64 } }
+        if open_cnt == 0u64 {
+            if !no_limit { break }
+            no_limit = false
+            for i in intr_max_tracks { tracks[i].done = tracks[i].is_fit && tracks[i].fit <= tracks[i].reach() + 0.001 }
+            continue
+        }
+        let add = need / open_cnt.to_f64()
+        for i in intr_max_tracks {
+            let t = tracks[i]
+            if t.done { continue }
+            let took = if t.is_fit { f64_clamp(t.fit - t.reach(), 0.0, add) } else { add }
+            tracks[i].done = took < add
+            tracks[i].limit = t.reach() + took
+            tracks[i].no_limit = false
+            need -= took
         }
     }
 }
 
-priv fn grid_span_distribute_gl(
-    mut gl: Vec<f64>,
-    mut gl_inf: Vec<bool>,
-    base: [f64],
-    is_fit: [bool],
-    fit_limit: [f64],
-    col_collapsed: [bool],
-    intr_max_tracks: [u64],
-    p_col: u64,
-    p_col_span: u64,
-    sp_gaps: f64,
-    item_max_c: f64,
-) -> () {
-    let num_cols = base.len()
-    let sum_gl2 = 0.0
-    for dc in 0..p_col_span {
-        let c = p_col + dc
-        if c < num_cols && !col_collapsed[c] {
-            sum_gl2 = sum_gl2 + (if gl_inf[c] { base[c] } else { f64_max(base[c], gl[c]) })
-        }
-    }
-    let gl_need = f64_max(0.0, item_max_c - (sum_gl2 + sp_gaps))
-    if gl_need > 0.001 {
-        // Tracks without a growth limit take it, if there are any. What a `fit-content()` track can't
-        // take goes to the others.
-        let no_limit = for c in intr_max_tracks { if gl_inf[c] { break true } } else { false }
-        let open: Vec<bool> = []
-        for c in intr_max_tracks { vpush_bool(mut open, gl_inf[c] || !no_limit) }
-        while gl_need > 0.001 {
-            let open_cnt: u64 = 0
-            for o in open { if o { open_cnt += 1u64 } }
-            if open_cnt == 0u64 {
-                if !no_limit { break }
-                no_limit = false
-                for k in 0..open.len() {
-                    let c = intr_max_tracks[k]
-                    open[k] = !is_fit[c] || fit_limit[c] > (if gl_inf[c] { base[c] } else { f64_max(base[c], gl[c]) }) + 0.001
-                }
-                continue
-            }
-            let add = gl_need / open_cnt.to_f64()
-            for k in 0..intr_max_tracks.len() {
-                if !open[k] { continue }
-                let c = intr_max_tracks[k]
-                let base_gl = if gl_inf[c] { base[c] } else { f64_max(base[c], gl[c]) }
-                let took = if is_fit[c] { f64_clamp(fit_limit[c] - base_gl, 0.0, add) } else { add }
-                if took < add { open[k] = false }
-                gl[c] = base_gl + took
-                gl_inf[c] = false
-                gl_need = gl_need - took
-            }
-        }
+// A growth limit is never below the size.
+priv fn grid_lift_limits(mut tracks: Vec<GridTrack>, start: u64, end: u64) -> () {
+    for i in start..std.num.min(end, tracks.len()) {
+        let t = tracks[i]
+        if !t.collapsed && !t.no_limit && t.limit < t.size { tracks[i].limit = t.size }
     }
 }
 
-priv fn grid_clamp_col_gl_range(
-    mut gl: Vec<f64>,
-    gl_inf: [bool],
-    base: [f64],
-    col_collapsed: [bool],
-    start_c: u64,
-    end_c: u64,
-) -> () {
-    let lim = std.num.min(end_c, base.len())
-    for c in start_c..lim {
-        if !col_collapsed[c] && !gl_inf[c] && gl[c] < base[c] {
-            gl[c] = base[c]
-        }
+// Once content has been counted, a track without a growth limit doesn't grow beyond its size.
+priv fn grid_finalize_limits(mut tracks: Vec<GridTrack>) -> () {
+    for i in 0..tracks.len() {
+        let t = tracks[i]
+        if !t.collapsed && !t.is_fr { tracks[i].limit = t.reach(); tracks[i].no_limit = false }
     }
 }
 
-priv fn grid_finalize_non_fr_gl(
-    mut gl: Vec<f64>,
-    mut gl_inf: Vec<bool>,
-    base: [f64],
-    is_fr: [bool],
-    collapsed: [bool],
-) -> () {
-    for i in 0..base.len() {
-        if !collapsed[i] && !is_fr[i] {
-            if gl_inf[i] || gl[i] < base[i] {
-                gl[i] = base[i]
-                gl_inf[i] = false
-            }
-        }
-    }
-}
-
-priv fn grid_maximize_tracks(
-    mut sizes: Vec<f64>,
-    gl: [f64],
-    is_fr: [bool],
-    collapsed: [bool],
-    avail: f64,
-    total_gaps: f64,
-) -> () {
+priv fn grid_maximize_tracks(mut tracks: Vec<GridTrack>, avail: f64, total_gaps: f64) -> () {
     for _step in 0..32u32 {
         let sum = total_gaps
         let grow_cnt: u64 = 0
-        for i in 0..sizes.len() {
-            if collapsed[i] { continue }
-            sum = sum + sizes[i]
-            if !is_fr[i] && gl[i] > sizes[i] + 0.001 {
-                grow_cnt = grow_cnt + 1u64
-            }
+        for t in tracks {
+            if t.collapsed { continue }
+            sum += t.size
+            if !t.is_fr && t.limit > t.size + 0.001 { grow_cnt += 1u64 }
         }
         let free = avail - sum
         if free <= 0.001 || grow_cnt == 0u64 { break }
         let share = free / grow_cnt.to_f64()
-        let grew_any = false
-        for i in 0..sizes.len() {
-            if !collapsed[i] && !is_fr[i] && gl[i] > sizes[i] + 0.001 {
-                let add = f64_min(share, gl[i] - sizes[i])
-                sizes[i] = sizes[i] + add
-                grew_any = true
-            }
+        for i in 0..tracks.len() {
+            let t = tracks[i]
+            if !t.collapsed && !t.is_fr && t.limit > t.size + 0.001 { tracks[i].size += f64_min(share, t.limit - t.size) }
         }
-        if !grew_any { break }
     }
 }
 
-priv fn grid_expand_indefinite_fr(
-    mut sizes: Vec<f64>,
-    is_fr: [bool],
-    fr_vals: [f64],
-    collapsed: [bool],
-) -> () {
+priv fn grid_expand_indefinite_fr(mut tracks: Vec<GridTrack>) -> () {
     let flex_unit = 0.0
-    let has_any = false
-    for i in 0..sizes.len() {
-        if !collapsed[i] && is_fr[i] && fr_vals[i] > 0.0 {
-            has_any = true
-            flex_unit = f64_max(flex_unit, sizes[i] / fr_vals[i])
-        }
-    }
-    if has_any && flex_unit > 0.0 {
-        for i in 0..sizes.len() {
-            if !collapsed[i] && is_fr[i] && fr_vals[i] > 0.0 {
-                sizes[i] = f64_max(sizes[i], flex_unit * fr_vals[i])
-            }
-        }
+    for t in tracks { if t.fr > 0.0 { flex_unit = f64_max(flex_unit, t.size / t.fr) } }
+    for i in 0..tracks.len() {
+        if tracks[i].fr > 0.0 { tracks[i].size = f64_max(tracks[i].size, flex_unit * tracks[i].fr) }
     }
 }
 
 priv fn grid_apply_subgrid_cols_to_style(
     mut sub_st: ComputedStyle,
-    col_w: [f64],
-    col_collapsed: [bool],
+    cols: [GridTrack],
     col_line_names: [Vec<str>],
     p_col: u64,
     p_col_span: u64,
@@ -20789,7 +20717,7 @@ priv fn grid_apply_subgrid_cols_to_style(
     let l_extra = sub_mar.left + sub_bdr.left + sub_pad.left
     let r_extra = sub_mar.right + sub_bdr.right + sub_pad.right
     sub_st.grid_template_columns = grid_build_subgrid_tracks(
-        col_w, col_collapsed, p_col, p_col_span,
+        cols, p_col, p_col_span,
         if s_is_rtl { r_extra } else { l_extra },
         if s_is_rtl { l_extra } else { r_extra },
         eff_col_gap, eff_sub_cgap,
@@ -21209,6 +21137,7 @@ priv fn measure_grid_intrinsic(
     ignore_self_width: bool,
     depth: u32,
 ) -> IntrinsicWidths {
+    state.levels_left.set(std.num.min(state.levels_left.get(), 31i32 - depth.to_i32()))
     if depth >= 32u32 {
         return IntrinsicWidths { min_w: h_chrome + h_margin, max_w: h_chrome + h_margin }
     }
@@ -21275,80 +21204,65 @@ priv fn measure_grid_intrinsic(
         mut col_tracks, mut col_is_autofit, mut placed,
     )
 
-    let (col_collapsed, _, total_col_gaps) = grid_compute_collapsed_cols(num_cols, has_auto_fit, col_is_autofit.view_of(), placed.view_of(), s_col_gap)
+    // An indefinite container width: percentages are `auto` (CSS Grid §7.2.1).
+    let (mins, _, total_col_gaps) = grid_col_tracks(col_tracks.view_of(), has_auto_fit, col_is_autofit.view_of(), placed.view_of(), s_col_gap, .None)
+    // Once for min-content and once for max-content.
+    let maxs = mins.clone()
 
-    // Pre-measure every placed item once: (item_min_c, item_max_c, item_min_auto).
-    let item_min_cs: Vec<f64> = Vec.with_capacity<f64>(placed.len())
-    let item_max_cs: Vec<f64> = Vec.with_capacity<f64>(placed.len())
-    let item_min_autos: Vec<f64> = Vec.with_capacity<f64>(placed.len())
-    for pi in 0..placed.len() {
-        let (mn_c, mx_c, mn_a) = measure_grid_item_contrib(state, fonts, placed[pi], .None, grid_before_txt, grid_after_txt, depth + 1u32)
-        vpush_f64(mut item_min_cs, mn_c)
-        vpush_f64(mut item_max_cs, mx_c)
-        vpush_f64(mut item_min_autos, mn_a)
+    // Every item is measured once: its min-content and max-content width and its automatic minimum.
+    let widths: Vec<(f64, f64, f64)> = Vec.with_capacity<(f64, f64, f64)>(placed.len())
+    for p in placed {
+        widths.push(measure_grid_item_contrib(state, fonts, p, .None, grid_before_txt, grid_after_txt, depth + 1u32))
     }
-
-    // Track specs (indefinite container width => % resolves as intrinsic auto per CSS Grid §7.2.1).
-    let ts = grid_init_col_track_spec(col_tracks.view_of(), col_collapsed.view_of(), .None)
-    let col_min = ts.base.clone()
-    let col_min_gl = ts.gl.clone()
-    let col_min_gl_inf = ts.gl_inf.clone()
-    let col_max = ts.base
-    let col_max_gl = ts.gl
-    let col_max_gl_inf = ts.gl_inf
 
     // Non-spanning item contributions (min-content & max-content constraints per CSS Grid §11.5).
     for pi in 0..placed.len() {
         let p = placed[pi]
-        if p.col_span != 1u64 || p.col >= num_cols || col_collapsed[p.col] { continue }
+        if p.col_span != 1u64 || p.col >= num_cols || mins[p.col].collapsed { continue }
         let c = p.col
-        let min_k = ts.min_kinds[c]
-        let max_k = ts.max_kinds[c]
-        let item_min_c = item_min_cs[pi]
-        let item_max_c = item_max_cs[pi]
-        let item_min_auto = item_min_autos[pi]
+        let min_k = mins[c].min
+        let max_k = mins[c].max
+        let (item_min_c, item_max_c, item_min_auto) = widths[pi]
         let min_w_auto = p.is_anon_text || state.styled.pool.styles[p.style_id.to_u64()].min_width.is_auto()
 
         if min_k == TrackBreadthKind.MinContent {
-            col_min[c] = f64_max(col_min[c], item_min_c)
+            mins[c].size = f64_max(mins[c].size, item_min_c)
         } else if min_k == TrackBreadthKind.Auto || min_k == TrackBreadthKind.Percent || min_k == TrackBreadthKind.Calc {
-            let eff_auto = if ts.has_def_max[c] && min_w_auto {
-                f64_min(item_min_auto, col_min_gl[c])
+            let eff_auto = if mins[c].set_max && min_w_auto {
+                f64_min(item_min_auto, mins[c].limit)
             } else { item_min_auto }
-            col_min[c] = f64_max(col_min[c], eff_auto)
+            mins[c].size = f64_max(mins[c].size, eff_auto)
         } else if min_k == TrackBreadthKind.MaxContent {
-            col_min[c] = f64_max(col_min[c], item_max_c)
+            mins[c].size = f64_max(mins[c].size, item_max_c)
         }
 
         if min_k == TrackBreadthKind.MinContent {
-            col_max[c] = f64_max(col_max[c], item_min_c)
+            maxs[c].size = f64_max(maxs[c].size, item_min_c)
         } else if min_k == TrackBreadthKind.Auto || min_k == TrackBreadthKind.Percent || min_k == TrackBreadthKind.Calc || min_k == TrackBreadthKind.MaxContent {
-            let eff_max_b = if ts.is_fit[c] {
-                f64_min(item_max_c, f64_max(item_min_c, ts.fit_limit[c]))
-            } else if ts.has_def_max[c] && min_w_auto {
-                f64_min(item_max_c, col_max_gl[c])
+            let eff_max_b = if mins[c].is_fit {
+                f64_min(item_max_c, f64_max(item_min_c, mins[c].fit))
+            } else if mins[c].set_max && min_w_auto {
+                f64_min(item_max_c, maxs[c].limit)
             } else { item_max_c }
-            col_max[c] = f64_max(col_max[c], eff_max_b)
-        } else if ts.max_is_fr[c] {
-            col_max[c] = f64_max(col_max[c], item_max_c)
+            maxs[c].size = f64_max(maxs[c].size, eff_max_b)
+        } else if mins[c].is_fr {
+            maxs[c].size = f64_max(maxs[c].size, item_max_c)
         }
 
-        if ts.is_fit[c] || grid_breadth_is_intrinsic(max_k, false) {
-            let contrib = if ts.is_fit[c] {
-                f64_min(item_max_c, f64_max(item_min_c, ts.fit_limit[c]))
+        if mins[c].is_fit || grid_breadth_is_intrinsic(max_k, false) {
+            let contrib = if mins[c].is_fit {
+                f64_min(item_max_c, f64_max(item_min_c, mins[c].fit))
             } else if max_k == TrackBreadthKind.MinContent {
                 item_min_c
             } else {
                 item_max_c
             }
-            if col_min_gl_inf[c] { col_min_gl[c] = contrib; col_min_gl_inf[c] = false }
-            else { col_min_gl[c] = f64_max(col_min_gl[c], contrib) }
-            if col_max_gl_inf[c] { col_max_gl[c] = contrib; col_max_gl_inf[c] = false }
-            else { col_max_gl[c] = f64_max(col_max_gl[c], contrib) }
+            mins[c].raise_limit(contrib)
+            maxs[c].raise_limit(contrib)
         }
     }
-    grid_clamp_col_gl_range(mut col_min_gl, col_min_gl_inf.view_of(), col_min.view_of(), col_collapsed.view_of(), 0u64, num_cols)
-    grid_clamp_col_gl_range(mut col_max_gl, col_max_gl_inf.view_of(), col_max.view_of(), col_collapsed.view_of(), 0u64, num_cols)
+    grid_lift_limits(mut mins, 0u64, num_cols)
+    grid_lift_limits(mut maxs, 0u64, num_cols)
 
     // Spanning item contributions (sorted by span length ascending, CSS Grid §11.5).
     let span_col_idxs = grid_collect_sorted_span_col_idxs(placed.view_of())
@@ -21368,76 +21282,67 @@ priv fn measure_grid_intrinsic(
             let sum_def_max = 0.0
             for dc in 0..p.col_span {
                 let c = p.col + dc
-                if c >= num_cols || col_collapsed[c] { continue }
+                if c >= num_cols || mins[c].collapsed { continue }
                 active_in_span = active_in_span + 1u64
-                if ts.max_is_fr[c] { spans_fr = true; vpush_u64(mut fr_tracks, c) }
-                sum_min_b = sum_min_b + col_min[c]
-                sum_max_b = sum_max_b + col_max[c]
-                if ts.has_def_max[c] { sum_def_max = sum_def_max + col_min_gl[c] } else { all_def_max = false }
-                let mk = ts.min_kinds[c]
+                if mins[c].is_fr { spans_fr = true; vpush_u64(mut fr_tracks, c) }
+                sum_min_b = sum_min_b + mins[c].size
+                sum_max_b = sum_max_b + maxs[c].size
+                if mins[c].set_max { sum_def_max = sum_def_max + mins[c].limit } else { all_def_max = false }
+                let mk = mins[c].min
                 if grid_breadth_is_intrinsic(mk, false) {
                     vpush_u64(mut intr_min_tracks, c)
                     if mk == TrackBreadthKind.MaxContent { vpush_u64(mut maxc_min_tracks, c) }
                 }
-                if ts.is_fit[c] || grid_breadth_is_intrinsic(ts.max_kinds[c], false) {
+                if mins[c].is_fit || grid_breadth_is_intrinsic(mins[c].max, false) {
                     vpush_u64(mut intr_max_tracks, c)
                 }
             }
             if (pass_fr == 0u32 && spans_fr) || (pass_fr == 1u32 && !spans_fr) { continue }
             if intr_min_tracks.is_empty() && intr_max_tracks.is_empty() && fr_tracks.is_empty() { continue }
             let sp_gaps = if active_in_span > 1u64 { s_col_gap * (active_in_span - 1u64).to_f64() } else { 0.0 }
-            let item_max_c = item_max_cs[pi]
+            let (_, item_max_c, min_auto) = widths[pi]
             let min_w_auto = p.is_anon_text || state.styled.pool.styles[p.style_id.to_u64()].min_width.is_auto()
             let item_min_auto = if all_def_max && min_w_auto {
-                f64_min(item_min_autos[pi], sum_def_max + sp_gaps)
-            } else { item_min_autos[pi] }
+                f64_min(min_auto, sum_def_max + sp_gaps)
+            } else { min_auto }
             let item_max_cap = if all_def_max && min_w_auto {
                 f64_min(item_max_c, sum_def_max + sp_gaps)
             } else { item_max_c }
 
-            grid_span_distribute_base_need(
-                mut col_min, col_min_gl.view_of(), col_min_gl_inf.view_of(), ts.has_def_max.view_of(), ts.fr_vals.view_of(),
-                fr_tracks.view_of(), intr_min_tracks.view_of(), pass_fr, f64_max(0.0, item_min_auto - (sum_min_b + sp_gaps)),
-            )
+            grid_span_distribute_base_need(mut mins, fr_tracks.view_of(), intr_min_tracks.view_of(), pass_fr, item_min_auto - (sum_min_b + sp_gaps))
             if !maxc_min_tracks.is_empty() {
                 let sum_b2 = 0.0
                 for dc in 0..p.col_span {
                     let c = p.col + dc
-                    if c < num_cols && !col_collapsed[c] { sum_b2 = sum_b2 + col_min[c] }
+                    if c < num_cols && !mins[c].collapsed { sum_b2 = sum_b2 + mins[c].size }
                 }
-                let maxc_need = f64_max(0.0, item_max_c - (sum_b2 + sp_gaps))
-                if maxc_need > 0.001 {
-                    grid_distribute_to_tracks(mut col_min, maxc_min_tracks.view_of(), col_min_gl.view_of(), col_min_gl_inf.view_of(), ts.has_def_max.view_of(), ts.fr_vals.view_of(), maxc_need, true, false)
-                }
+                grid_distribute_to_tracks(mut mins, maxc_min_tracks.view_of(), item_max_c - (sum_b2 + sp_gaps), true, false)
             }
-            grid_span_distribute_base_need(
-                mut col_max, col_max_gl.view_of(), col_max_gl_inf.view_of(), ts.has_def_max.view_of(), ts.fr_vals.view_of(),
-                fr_tracks.view_of(), intr_min_tracks.view_of(), pass_fr, f64_max(0.0, item_max_cap - (sum_max_b + sp_gaps)),
-            )
+            grid_span_distribute_base_need(mut maxs, fr_tracks.view_of(), intr_min_tracks.view_of(), pass_fr, item_max_cap - (sum_max_b + sp_gaps))
             if !spans_fr && !intr_max_tracks.is_empty() {
-                grid_span_distribute_gl(mut col_max_gl, mut col_max_gl_inf, col_max.view_of(), ts.is_fit.view_of(), ts.fit_limit.view_of(), col_collapsed.view_of(), intr_max_tracks.view_of(), p.col, p.col_span, sp_gaps, item_max_c)
+                grid_span_distribute_limits(mut maxs, intr_max_tracks.view_of(), p.col, p.col_span, sp_gaps, item_max_c)
             }
-            grid_clamp_col_gl_range(mut col_min_gl, col_min_gl_inf.view_of(), col_min.view_of(), col_collapsed.view_of(), p.col, p.col + p.col_span)
-            grid_clamp_col_gl_range(mut col_max_gl, col_max_gl_inf.view_of(), col_max.view_of(), col_collapsed.view_of(), p.col, p.col + p.col_span)
+            grid_lift_limits(mut mins, p.col, p.col + p.col_span)
+            grid_lift_limits(mut maxs, p.col, p.col + p.col_span)
         }
     }
 
     // Maximize non-fr tracks for max-content constraint (indefinite free space -> grow to growth limit).
     for c in 0..num_cols {
-        if !col_collapsed[c] && !ts.max_is_fr[c] && !col_max_gl_inf[c] && col_max_gl[c] > col_max[c] {
-            col_max[c] = col_max_gl[c]
+        if !mins[c].collapsed && !mins[c].is_fr && !maxs[c].no_limit && maxs[c].limit > maxs[c].size {
+            maxs[c].size = maxs[c].limit
         }
     }
 
     // CSS Grid §11.7.1: Indefinite free-space `fr` expansion for max-content constraint.
-    grid_expand_indefinite_fr(mut col_max, ts.max_is_fr.view_of(), ts.fr_vals.view_of(), col_collapsed.view_of())
+    grid_expand_indefinite_fr(mut maxs)
 
     let sum_min = 0.0
     let sum_max = 0.0
     for c in 0..num_cols {
-        if !col_collapsed[c] {
-            sum_min = sum_min + col_min[c]
-            sum_max = sum_max + f64_max(col_min[c], col_max[c])
+        if !mins[c].collapsed {
+            sum_min = sum_min + mins[c].size
+            sum_max = sum_max + f64_max(mins[c].size, maxs[c].size)
         }
     }
     let min_inner = sum_min + total_col_gaps
@@ -21468,6 +21373,7 @@ priv fn layout_grid_box(
     }
     state.layout_depth = state.layout_depth + 1u32
     state.layout_stack += GRID_STACK
+    if state.widths.is_empty() { state.widths = width_slots(state.dom.nodes.len()) }
     let b = layout_grid_box_impl(mut state, mut fonts, node_id, avail_w, avail_h, inherited_href, forced_outer_w, forced_outer_h)
     state.layout_stack -= GRID_STACK
     state.layout_depth = state.layout_depth - 1u32
@@ -21475,9 +21381,29 @@ priv fn layout_grid_box(
 }
 
 // Where the tracks of a grid start, and the length from there to the end of the last one.
-priv fn track_span(at: [f64], sizes: [f64]) -> (f64, f64) {
-    let last = at.len() - 1u64
-    (at[0], at[last] + sizes[last] - at[0])
+priv fn track_span(tracks: [GridTrack]) -> (f64, f64) {
+    let (first, last) = (tracks[0], tracks[tracks.len() - 1u64])
+    (first.at, last.at + last.full() - first.at)
+}
+
+// What the items of a row that stand on one baseline take above and below it.
+@derive(Copy)
+priv struct RowBaseline {
+    above: f64 = 0.0
+    below: f64 = 0.0
+    // Without the content that can be cut off.
+    least_below: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct GridItemSize {
+    area_w: f64
+    avail_h: f64 = 0.0
+    // With margins.
+    h: f64 = 0.0
+    min_h: f64 = 0.0
+    baseline: f64 = 0.0
+    need: f64 = 0.0
 }
 
 priv fn layout_grid_box_impl(
@@ -21630,27 +21556,15 @@ priv fn layout_grid_box_impl(
     )
 
     // GRD-10: Collapse every unoccupied auto-fit column individually (including leading/middle tracks).
-    let (col_collapsed, active_cols, total_col_gaps) = grid_compute_collapsed_cols(num_cols, has_auto_fit, col_is_autofit.view_of(), placed.view_of(), s_col_gap)
-
     // CSS Grid §11 Track Sizing Algorithm for Columns (GRD-02, GRD-03, GRD-04, GRD-07, GRD-09, GRD-12)
     // Step 1: Initialize Track Sizes (percentages & calc() resolve against full container `cw` — GRD-09, R2-GRD-08)
-    let ts = grid_init_col_track_spec(col_tracks.view_of(), col_collapsed.view_of(), .Some(cw))
-    let col_w = ts.base
-    let col_gl = ts.gl
-    let col_gl_inf = ts.gl_inf
-    let col_min_kinds = ts.min_kinds
-    let col_max_kinds = ts.max_kinds
-    let col_is_fit = ts.is_fit
-    let col_fit_limit = ts.fit_limit
-    let col_max_is_fr = ts.max_is_fr
-    let col_fr_vals = ts.fr_vals
-    let col_has_def_max = ts.has_def_max
+    let (cols, active_cols, total_col_gaps) = grid_col_tracks(col_tracks.view_of(), has_auto_fit, col_is_autofit.view_of(), placed.view_of(), s_col_gap, .Some(cw))
 
     // Step 2a: Intrinsic contributions of non-spanning items (col_span == 1)
     let has_intrinsic_col = for c in 0..num_cols {
-        if !col_collapsed[c]
-            && (col_min_kinds[c] == TrackBreadthKind.Auto || col_min_kinds[c] == TrackBreadthKind.MinContent
-                || col_min_kinds[c] == TrackBreadthKind.MaxContent || col_gl_inf[c])
+        if !cols[c].collapsed
+            && (cols[c].min == TrackBreadthKind.Auto || cols[c].min == TrackBreadthKind.MinContent
+                || cols[c].min == TrackBreadthKind.MaxContent || cols[c].no_limit)
         {
             break true
         }
@@ -21660,46 +21574,41 @@ priv fn layout_grid_box_impl(
     if has_intrinsic_col {
         for pi in 0..placed.len() {
             let p = placed[pi]
-            if p.col_span != 1u64 || p.col >= num_cols || col_collapsed[p.col] { continue }
+            if p.col_span != 1u64 || p.col >= num_cols || cols[p.col].collapsed { continue }
             let c = p.col
-            let min_k = col_min_kinds[c]
-            let max_k = col_max_kinds[c]
+            let min_k = cols[c].min
+            let max_k = cols[c].max
             let needs_min = min_k == TrackBreadthKind.Auto || min_k == TrackBreadthKind.MinContent || min_k == TrackBreadthKind.MaxContent
-            let needs_max = col_is_fit[c] || max_k == TrackBreadthKind.Auto || max_k == TrackBreadthKind.MinContent || max_k == TrackBreadthKind.MaxContent
+            let needs_max = cols[c].is_fit || max_k == TrackBreadthKind.Auto || max_k == TrackBreadthKind.MinContent || max_k == TrackBreadthKind.MaxContent
             if !needs_min && !needs_max { continue }
             let (item_min_c, item_max_c, item_min_auto) = measure_grid_item_contrib(state, fonts, p, .Some(cw), grid_before_txt, grid_after_txt, 0u32)
             if min_k == TrackBreadthKind.MinContent {
-                col_w[c] = f64_max(col_w[c], item_min_c)
+                cols[c].size = f64_max(cols[c].size, item_min_c)
             } else if min_k == TrackBreadthKind.Auto {
                 // R2-GRD-09 (CSS Grid §6.6): clamp automatic minimum contribution to definite track max breadth!
-                let eff_auto = if col_has_def_max[c]
+                let eff_auto = if cols[c].set_max
                     && (p.is_anon_text || state.styled.pool.styles[p.style_id.to_u64()].min_width.is_auto())
                 {
-                    f64_min(item_min_auto, col_gl[c])
+                    f64_min(item_min_auto, cols[c].limit)
                 } else {
                     item_min_auto
                 }
-                col_w[c] = f64_max(col_w[c], eff_auto)
+                cols[c].size = f64_max(cols[c].size, eff_auto)
             } else if min_k == TrackBreadthKind.MaxContent {
-                col_w[c] = f64_max(col_w[c], item_max_c)
+                cols[c].size = f64_max(cols[c].size, item_max_c)
             }
             if needs_max {
-                let contrib = if col_is_fit[c] {
-                    f64_min(item_max_c, col_fit_limit[c])
+                let contrib = if cols[c].is_fit {
+                    f64_min(item_max_c, cols[c].fit)
                 } else if max_k == TrackBreadthKind.MinContent {
                     item_min_c
                 } else {
                     item_max_c
                 }
-                if col_gl_inf[c] {
-                    col_gl[c] = contrib
-                    col_gl_inf[c] = false
-                } else {
-                    col_gl[c] = f64_max(col_gl[c], contrib)
-                }
+                cols[c].raise_limit(contrib)
             }
         }
-        grid_clamp_col_gl_range(mut col_gl, col_gl_inf.view_of(), col_w.view_of(), col_collapsed.view_of(), 0u64, num_cols)
+        grid_lift_limits(mut cols, 0u64, num_cols)
 
         // Step 2b: Intrinsic contributions of multi-column spanning items (CSS Grid §11.5)
         let span_col_idxs = grid_collect_sorted_span_col_idxs(placed.view_of())
@@ -21717,25 +21626,25 @@ priv fn layout_grid_box_impl(
                 let sum_def_max = 0.0
                 for dc in 0..p.col_span {
                     let c = p.col + dc
-                    if c >= num_cols || col_collapsed[c] { continue }
+                    if c >= num_cols || cols[c].collapsed { continue }
                     active_in_span = active_in_span + 1u64
-                    if col_max_is_fr[c] {
+                    if cols[c].is_fr {
                         spans_fr = true
                         vpush_u64(mut fr_tracks, c)
                     }
-                    sum_base = sum_base + col_w[c]
-                    if col_has_def_max[c] {
-                        sum_def_max = sum_def_max + col_gl[c]
+                    sum_base = sum_base + cols[c].size
+                    if cols[c].set_max {
+                        sum_def_max = sum_def_max + cols[c].limit
                     } else {
                         all_def_max = false
                     }
-                    let mk = col_min_kinds[c]
+                    let mk = cols[c].min
                     if mk == TrackBreadthKind.Auto || mk == TrackBreadthKind.MinContent || mk == TrackBreadthKind.MaxContent {
                         vpush_u64(mut intr_min_tracks, c)
                         if mk == TrackBreadthKind.MaxContent { vpush_u64(mut maxc_min_tracks, c) }
                     }
-                    let xk = col_max_kinds[c]
-                    if col_is_fit[c] || xk == TrackBreadthKind.Auto || xk == TrackBreadthKind.MinContent || xk == TrackBreadthKind.MaxContent {
+                    let xk = cols[c].max
+                    if cols[c].is_fit || xk == TrackBreadthKind.Auto || xk == TrackBreadthKind.MinContent || xk == TrackBreadthKind.MaxContent {
                         vpush_u64(mut intr_max_tracks, c)
                     }
                 }
@@ -21750,54 +21659,48 @@ priv fn layout_grid_box_impl(
                 } else {
                     item_min_auto_raw
                 }
-                grid_span_distribute_base_need(
-                    mut col_w, col_gl.view_of(), col_gl_inf.view_of(), col_has_def_max.view_of(), col_fr_vals.view_of(),
-                    fr_tracks.view_of(), intr_min_tracks.view_of(), pass_fr, f64_max(0.0, item_min_auto - (sum_base + sp_gaps)),
-                )
+                grid_span_distribute_base_need(mut cols, fr_tracks.view_of(), intr_min_tracks.view_of(), pass_fr, item_min_auto - (sum_base + sp_gaps))
                 if !maxc_min_tracks.is_empty() {
                     let sum_b2 = 0.0
                     for dc in 0..p.col_span {
                         let c = p.col + dc
-                        if c < num_cols && !col_collapsed[c] { sum_b2 = sum_b2 + col_w[c] }
+                        if c < num_cols && !cols[c].collapsed { sum_b2 = sum_b2 + cols[c].size }
                     }
-                    let maxc_need = f64_max(0.0, item_max_c - (sum_b2 + sp_gaps))
-                    if maxc_need > 0.001 {
-                        grid_distribute_to_tracks(mut col_w, maxc_min_tracks.view_of(), col_gl.view_of(), col_gl_inf.view_of(), col_has_def_max.view_of(), col_fr_vals.view_of(), maxc_need, true, false)
-                    }
+                    grid_distribute_to_tracks(mut cols, maxc_min_tracks.view_of(), item_max_c - (sum_b2 + sp_gaps), true, false)
                 }
                 if !spans_fr && !intr_max_tracks.is_empty() {
-                    grid_span_distribute_gl(mut col_gl, mut col_gl_inf, col_w.view_of(), col_is_fit.view_of(), col_fit_limit.view_of(), col_collapsed.view_of(), intr_max_tracks.view_of(), p.col, p.col_span, sp_gaps, item_max_c)
+                    grid_span_distribute_limits(mut cols, intr_max_tracks.view_of(), p.col, p.col_span, sp_gaps, item_max_c)
                 }
-                grid_clamp_col_gl_range(mut col_gl, col_gl_inf.view_of(), col_w.view_of(), col_collapsed.view_of(), p.col, p.col + p.col_span)
+                grid_lift_limits(mut cols, p.col, p.col + p.col_span)
             }
         }
     }
 
     // Step 2c: Finalize infinite growth limits on non-fr tracks
-    grid_finalize_non_fr_gl(mut col_gl, mut col_gl_inf, col_w.view_of(), col_max_is_fr.view_of(), col_collapsed.view_of())
+    grid_finalize_limits(mut cols)
 
     // Step 3: Maximize Tracks (§11.6) — grow non-fr tracks equally up to their growth_limit
-    grid_maximize_tracks(mut col_w, col_gl.view_of(), col_max_is_fr.view_of(), col_collapsed.view_of(), cw, total_col_gaps)
+    grid_maximize_tracks(mut cols, cw, total_col_gaps)
 
     // Step 4: Expand Flexible Tracks (§11.7 FindFrSize freeze loop — GRD-02, GRD-03, GRD-12)
-    grid_expand_fr_tracks(mut col_w, col_max_is_fr.view_of(), col_fr_vals.view_of(), col_collapsed.view_of(), cw, total_col_gaps)
+    grid_expand_fr_tracks(mut cols, cw, total_col_gaps)
 
     // Step 5: Stretch `auto` Tracks (§11.8 StretchAutoTracks — GRD-04)
     if s_justify_content == JustifyContent.Normal || s_justify_content == JustifyContent.Stretch {
         let sum_w = total_col_gaps
         let auto_cnt: u64 = 0
         for c in 0..num_cols {
-            if col_collapsed[c] { continue }
-            sum_w = sum_w + col_w[c]
-            if !col_is_fit[c] && col_max_kinds[c] == TrackBreadthKind.Auto {
+            if cols[c].collapsed { continue }
+            sum_w = sum_w + cols[c].size
+            if !cols[c].is_fit && cols[c].max == TrackBreadthKind.Auto {
                 auto_cnt = auto_cnt + 1u64
             }
         }
         if auto_cnt > 0u64 && cw > sum_w + 0.001 {
             let add_each = (cw - sum_w) / auto_cnt.to_f64()
             for c in 0..num_cols {
-                if !col_collapsed[c] && !col_is_fit[c] && col_max_kinds[c] == TrackBreadthKind.Auto {
-                    col_w[c] = col_w[c] + add_each
+                if !cols[c].collapsed && !cols[c].is_fit && cols[c].max == TrackBreadthKind.Auto {
+                    cols[c].size = cols[c].size + add_each
                 }
             }
         }
@@ -21805,7 +21708,7 @@ priv fn layout_grid_box_impl(
 
     let total_gw = total_col_gaps
     for c in 0..num_cols {
-        if !col_collapsed[c] { total_gw = total_gw + col_w[c] }
+        if !cols[c].collapsed { total_gw = total_gw + cols[c].size }
     }
     let raw_free_gw = cw - total_gw
     let free_gw = f64_max(0.0, raw_free_gw)
@@ -21827,38 +21730,24 @@ priv fn layout_grid_box_impl(
     }
     let eff_col_gap = s_col_gap + jc_extra_gap
 
-    let col_x: Vec<f64> = Vec.with_capacity<f64>(num_cols)
-    if s_is_rtl {
-        let cx = border.left + pad.left + cw - jc_start
-        let seen_active: u64 = 0
-        for c in 0..num_cols {
-            if col_collapsed[c] {
-                vpush_f64(mut col_x, cx)
-            } else {
-                if seen_active > 0u64 { cx = cx - eff_col_gap }
-                cx = cx - col_w[c]
-                vpush_f64(mut col_x, cx)
-                seen_active = seen_active + 1u64
+    let cx = if s_is_rtl { border.left + pad.left + cw - jc_start } else { border.left + pad.left + jc_start }
+    let is_first_col = true
+    for c in 0..num_cols {
+        if !cols[c].collapsed {
+            if s_is_rtl {
+                if !is_first_col { cx = cx - eff_col_gap }
+                cx = cx - cols[c].size
+            } else if !is_first_col {
+                cx = cx + eff_col_gap
             }
+            is_first_col = false
         }
-    } else {
-        let cx = border.left + pad.left + jc_start
-        let seen_active: u64 = 0
-        for c in 0..num_cols {
-            if col_collapsed[c] {
-                vpush_f64(mut col_x, cx)
-            } else {
-                if seen_active > 0u64 { cx = cx + eff_col_gap }
-                vpush_f64(mut col_x, cx)
-                cx = cx + col_w[c]
-                seen_active = seen_active + 1u64
-            }
-        }
+        cols[c].at = cx
+        if !s_is_rtl { cx = cx + cols[c].size }
     }
 
     let item_boxes: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(placed.len())
-    let item_span_ws: Vec<f64> = Vec.with_capacity<f64>(placed.len())
-    let item_avail_hs: Vec<f64> = Vec.with_capacity<f64>(placed.len())
+    let sizes: Vec<GridItemSize> = Vec.with_capacity<GridItemSize>(placed.len())
     let dropped_mark = state.dropped_pct.len()
     let item_marks: Vec<ItemLayoutMark> = Vec.with_capacity<ItemLayoutMark>(placed.len() + 1u64)
     for i in 0..placed.len() {
@@ -21869,15 +21758,15 @@ priv fn layout_grid_box_impl(
         let active_span_cnt: u64 = 0
         for dc in 0..p.col_span {
             let c = p.col + dc
-            if c < num_cols && !col_collapsed[c] {
-                span_w = span_w + col_w[c]
+            if c < num_cols && !cols[c].collapsed {
+                span_w = span_w + cols[c].size
                 active_span_cnt = active_span_cnt + 1u64
             }
         }
         if active_span_cnt > 1u64 {
             span_w = span_w + eff_col_gap * (active_span_cnt - 1u64).to_f64()
         }
-        vpush_f64(mut item_span_ws, span_w)
+        sizes.push(GridItemSize { area_w: span_w })
         let item_avail_h = child_avail_h
         let b = if p.is_anon_text {
             let st_now = state.styled.pool.styles[p.style_id.to_u64()]
@@ -21954,7 +21843,7 @@ priv fn layout_grid_box_impl(
             let saved_sub_sid = p.style_id
             if is_subgrid_c {
                 let sub_st = state.styled.pool.get(saved_sub_sid)
-                grid_apply_subgrid_cols_to_style(mut sub_st, col_w.view_of(), col_collapsed.view_of(), col_line_names.view_of(), p.col, p.col_span, span_w, eff_col_gap, s_is_rtl)
+                grid_apply_subgrid_cols_to_style(mut sub_st, cols.view_of(), col_line_names.view_of(), p.col, p.col_span, span_w, eff_col_gap, s_is_rtl)
                 state.styled.node_style[p.node_id.to_u64()] = state.styled.pool.intern(move sub_st)
             }
             if without_pct {
@@ -21981,116 +21870,55 @@ priv fn layout_grid_box_impl(
             laid
         }
         item_boxes.push(.Some(move b))
-        vpush_f64(mut item_avail_hs, item_avail_h)
+        sizes[i].avail_h = item_avail_h
     }
     push_item_mark(mut item_marks, state)
     // The second layout knows more heights, so it starts from the original percentages.
     for i in dropped_mark..state.dropped_pct.len() {
         let (id, sid) = state.dropped_pct[i]
         state.styled.node_style[id.to_u64()] = sid
+        state.style_epoch += 1u32
     }
     state.dropped_pct.truncate(dropped_mark)
 
-    // R2-GRD-16: Collapse unoccupied auto-fit rows
-    let row_collapsed: Vec<bool> = Vec.filled<bool>(num_rows, false)
-    if has_row_auto_fit {
-        let row_used: Vec<bool> = Vec.filled<bool>(num_rows, false)
-        for pi in 0..placed.len() {
-            for dr in 0..placed[pi].row_span {
-                if placed[pi].row + dr < num_rows {
-                    row_used[placed[pi].row + dr] = true
-                }
-            }
-        }
-        for r in 0..num_rows {
-            let is_af = if r >= row_offset && (r - row_offset) < row_is_autofit_tpl.len() {
-                row_is_autofit_tpl[r - row_offset]
-            } else {
-                false
-            }
-            if is_af && !row_used[r] {
-                row_collapsed[r] = true
-            }
-        }
-    }
-    let active_rows: u64 = 0
-    for r in 0..num_rows {
-        if !row_collapsed[r] { active_rows = active_rows + 1u64 }
-    }
-
     // CSS Grid §11 Track Sizing Algorithm for Rows (GRD-02, GRD-05, R2-GRD-10, R2-GRD-11, R2-GRD-12, R2-GRD-16)
-    let row_h: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let row_gl: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let row_gl_inf: Vec<bool> = Vec.filled<bool>(num_rows, false)
-    let row_min_kinds: Vec<TrackBreadthKind> = Vec.with_capacity<TrackBreadthKind>(num_rows)
-    let row_max_kinds: Vec<TrackBreadthKind> = Vec.with_capacity<TrackBreadthKind>(num_rows)
-    let row_is_fit: Vec<bool> = Vec.filled<bool>(num_rows, false)
-    let row_fit_limit: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let row_is_fr: Vec<bool> = Vec.filled<bool>(num_rows, false)
-    let row_fr_vals: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let row_is_auto: Vec<bool> = Vec.filled<bool>(num_rows, false)
+    // Step 1: Initialize Row Track Sizes. An `auto-fit` row without items is left out.
     let has_def_ch = definite_ch.is_some()
-
-    // Step 1: Initialize Row Track Sizes
+    let row_used: Vec<bool> = if has_row_auto_fit { Vec.filled<bool>(num_rows, false) } else { [] }
+    if has_row_auto_fit {
+        for p in placed { for r in p.row..std.num.min(num_rows, p.row + p.row_span) { row_used[r] = true } }
+    }
+    let rows: Vec<GridTrack> = Vec.with_capacity<GridTrack>(num_rows)
+    let active_rows: u64 = 0
+    let any_fr = false
     for r in 0..num_rows {
-        let tr_opt = grid_row_track_at(r, row_offset, grid_tpl_rows.view_of(), grid_auto_rows.view_of())
-        if tr_opt is .Some(tr) {
-            let (min_k, min_v, min_pct, max_k, max_v, max_pct, is_fit) = grid_track_minmax_spec(tr)
-            vpush_track_kind(mut row_min_kinds, min_k)
-            vpush_track_kind(mut row_max_kinds, max_k)
-            row_is_fit[r] = is_fit
-            if row_collapsed[r] { continue }
-            let b_sz = grid_eval_breadth(min_k, min_v, min_pct, definite_ch) ?? 0.0
-            row_h[r] = b_sz
-            if is_fit {
-                // CSS Grid §7.2.1: unresolved % in fit-content(%) on auto-height row behaves as unclamped auto.
-                row_fit_limit[r] = grid_eval_breadth(max_k, max_v, max_pct, definite_ch) ?? 1.0e9
-                row_gl_inf[r] = true
-            } else if grid_eval_breadth(max_k, max_v, max_pct, definite_ch) is .Some(mx) {
-                row_gl[r] = f64_max(b_sz, mx)
-            } else if max_k == TrackBreadthKind.Fr {
-                row_is_fr[r] = true
-                row_fr_vals[r] = f64_max(0.0, max_v)
-                row_gl_inf[r] = true
-            } else {
-                row_gl_inf[r] = true
-                if max_k == TrackBreadthKind.Auto { row_is_auto[r] = true }
-            }
-        } else {
-            vpush_track_kind(mut row_min_kinds, TrackBreadthKind.Auto)
-            vpush_track_kind(mut row_max_kinds, TrackBreadthKind.Auto)
-            if !row_collapsed[r] {
-                row_gl_inf[r] = true
-                row_is_auto[r] = true
-            }
-        }
+        let collapsed = has_row_auto_fit && !row_used[r] && r >= row_offset && r - row_offset < row_is_autofit_tpl.len() && row_is_autofit_tpl[r - row_offset]
+        let tr = grid_row_track_at(r, row_offset, grid_tpl_rows.view_of(), grid_auto_rows.view_of()) ?? GRID_TRACK_AUTO
+        rows.push(GridTrack.of(tr, collapsed, definite_ch))
+        if !collapsed { active_rows += 1u64 }
+        any_fr = any_fr || rows[r].is_fr
     }
 
-    // R2-GRD-12: Compute per-row baseline metrics for single-row baseline-aligned items
-    let row_max_bl: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let row_max_under: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let row_min_under: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let item_baselines: Vec<f64> = Vec.filled<f64>(placed.len(), 0.0)
+    // R2-GRD-12: what baseline-aligned items take in each row, if there are any.
+    let baselines: Vec<RowBaseline> = []
 
     // Step 2a: Non-spanning items (row_span == 1)
-    let item_h: Vec<f64> = Vec.filled<f64>(placed.len(), 0.0)
-    let item_min_h: Vec<f64> = Vec.filled<f64>(placed.len(), 0.0)
     for i in 0..placed.len() {
         let p = placed[i]
         let .Some(ib) = item_boxes[i] else { continue }
         let edges = state.edges.edges[ib.edges_id.to_u64()]
-        item_h[i] = ib.rect.h + edges.margin.top + edges.margin.bottom
+        sizes[i].h = ib.rect.h + edges.margin.top + edges.margin.bottom
         let spans_flexible = p.row_span > 1u64 && for dr in 0..p.row_span {
-            if p.row + dr < num_rows && row_is_fr[p.row + dr] { break true }
+            if p.row + dr < num_rows && rows[p.row + dr].is_fr { break true }
         } else { false }
-        item_min_h[i] = if p.is_anon_text { item_h[i] } else {
+        sizes[i].min_h = if p.is_anon_text { sizes[i].h } else {
             let is_rep = !p.is_pseudo && is_replaced_elem(state.dom.node_tag(p.node_id), state.dom.nodes[p.node_id.to_u64()].is_svg)
-            grid_item_min_height(state.styled.pool.styles[p.style_id.to_u64()], edges, item_h[i], is_rep, spans_flexible)
+            grid_item_min_height(state.styled.pool.styles[p.style_id.to_u64()], edges, sizes[i].h, is_rep, spans_flexible)
         }
     }
     for i in 0..placed.len() {
         let p = placed[i]
-        if p.row_span != 1u64 || p.row >= num_rows || row_collapsed[p.row] { continue }
+        if p.row_span != 1u64 || p.row >= num_rows || rows[p.row].collapsed { continue }
         let r = p.row
         if item_boxes[i] is .Some(ib) {
             let im = box_margin(ib, state.edges)
@@ -22099,59 +21927,47 @@ priv fn layout_grid_box_impl(
             let eff_a_bl = if p.is_anon_text { s_align_items } else { resolve_item_align(s_align_items, ps_bl.align_self) }
             if eff_a_bl == AlignItems.Baseline && (p.is_anon_text || (!is_row_subgrid(ps_bl) && !ps_bl.margin_top.is_auto() && !ps_bl.margin_bottom.is_auto())) {
                 let bl_raw = flex_item_baseline_offset(ib, im, state.runs, state.styled.pool.styles.view_of())
-                item_baselines[i] = bl_raw
+                sizes[i].baseline = bl_raw
                 let bl = bl_raw + im.top
-                row_max_bl[r] = f64_max(row_max_bl[r], bl)
-                row_max_under[r] = f64_max(row_max_under[r], ih - bl)
+                if baselines.is_empty() { baselines = Vec.filled<RowBaseline>(num_rows, RowBaseline {}) }
+                baselines[r].above = f64_max(baselines[r].above, bl)
+                baselines[r].below = f64_max(baselines[r].below, ih - bl)
                 // Content that can be cut off only counts for as far as there is room.
-                let least = if (has_def_ch || row_is_fit[r]) && row_min_kinds[r] == TrackBreadthKind.Auto { item_min_h[i] } else { ih }
-                row_min_under[r] = f64_max(row_min_under[r], least - bl)
+                let least = if (has_def_ch || rows[r].is_fit) && rows[r].min == TrackBreadthKind.Auto { sizes[i].min_h } else { ih }
+                baselines[r].least_below = f64_max(baselines[r].least_below, least - bl)
             }
-            let min_k = row_min_kinds[r]
-            let max_k = row_max_kinds[r]
+            let min_k = rows[r].min
+            let max_k = rows[r].max
             if grid_breadth_is_intrinsic(min_k, has_def_ch) {
-                let min_ih = if min_k == TrackBreadthKind.Auto { item_min_h[i] } else { ih }
-                let eff_ih = if min_k == TrackBreadthKind.Auto && !row_is_fit[r] && !row_gl_inf[r] && grid_breadth_is_definite(max_k, has_def_ch)
+                let min_ih = if min_k == TrackBreadthKind.Auto { sizes[i].min_h } else { ih }
+                let eff_ih = if min_k == TrackBreadthKind.Auto && rows[r].set_max
                     && (p.is_anon_text || ps_bl.min_height.is_auto())
                 {
-                    f64_min(min_ih, row_gl[r])
+                    f64_min(min_ih, rows[r].limit)
                 } else {
                     min_ih
                 }
-                row_h[r] = f64_max(row_h[r], eff_ih)
+                rows[r].size = f64_max(rows[r].size, eff_ih)
             }
-            if row_is_fit[r] || grid_breadth_is_intrinsic(max_k, has_def_ch) {
-                let contrib = if row_is_fit[r] { f64_min(ih, row_fit_limit[r]) } else { ih }
-                if row_gl_inf[r] {
-                    row_gl[r] = contrib
-                    row_gl_inf[r] = false
-                } else {
-                    row_gl[r] = f64_max(row_gl[r], contrib)
-                }
+            if rows[r].is_fit || grid_breadth_is_intrinsic(max_k, has_def_ch) {
+                let contrib = if rows[r].is_fit { f64_min(ih, rows[r].fit) } else { ih }
+                rows[r].raise_limit(contrib)
             }
         }
     }
-    for r in 0..num_rows {
-        if !row_collapsed[r] && (row_max_bl[r] > 0.0 || row_max_under[r] > 0.0) {
-            let bl_need = row_max_bl[r] + row_max_under[r]
-            if grid_breadth_is_intrinsic(row_min_kinds[r], has_def_ch) {
-                let eff_bl = if !row_is_fit[r] && !row_gl_inf[r] && grid_breadth_is_definite(row_max_kinds[r], has_def_ch) {
-                    f64_min(row_max_bl[r] + row_min_under[r], row_gl[r])
-                } else {
-                    row_max_bl[r] + row_min_under[r]
-                }
-                row_h[r] = f64_max(row_h[r], eff_bl)
-            }
-            if row_is_fit[r] || grid_breadth_is_intrinsic(row_max_kinds[r], has_def_ch) {
-                let most = if row_is_fit[r] { f64_min(bl_need, row_fit_limit[r]) } else { bl_need }
-                if row_gl_inf[r] { row_gl[r] = most; row_gl_inf[r] = false }
-                else { row_gl[r] = f64_max(row_gl[r], most) }
-            }
+    for r in 0..baselines.len() {
+        let b = baselines[r]
+        if rows[r].collapsed || (b.above <= 0.0 && b.below <= 0.0) { continue }
+        if grid_breadth_is_intrinsic(rows[r].min, has_def_ch) {
+            let least = b.above + b.least_below
+            rows[r].size = f64_max(rows[r].size, if rows[r].set_max { f64_min(least, rows[r].limit) } else { least })
         }
-        if !row_collapsed[r] && !row_gl_inf[r] && row_gl[r] < row_h[r] {
-            row_gl[r] = row_h[r]
+        if rows[r].is_fit || grid_breadth_is_intrinsic(rows[r].max, has_def_ch) {
+            let most = b.above + b.below
+            rows[r].raise_limit(if rows[r].is_fit { f64_min(most, rows[r].fit) } else { most })
         }
     }
+    grid_lift_limits(mut rows, 0u64, num_rows)
 
     // Step 2a-subgrid: Upward row track sizing for subgrids (`grid-template-rows: subgrid`).
     // Feed each subgrid grandchild's measured height (plus subgrid border/padding/margin on
@@ -22164,7 +21980,7 @@ priv fn layout_grid_box_impl(
         let sub_active_rows: Vec<u64> = []
         for dr in 0..p.row_span {
             let r = p.row + dr
-            if r < num_rows && !row_collapsed[r] { vpush_u64(mut sub_active_rows, r) }
+            if r < num_rows && !rows[r].collapsed { vpush_u64(mut sub_active_rows, r) }
         }
         let n_sr = sub_active_rows.len()
         if n_sr == 0u64 { continue }
@@ -22199,34 +22015,25 @@ priv fn layout_grid_box_impl(
                 if lr > 0u64 { adj = adj - half_gap_diff }
                 if lr + 1u64 < n_sr { adj = adj - half_gap_diff }
                 adj = f64_max(0.0, adj)
-                let min_k = row_min_kinds[r]
-                let max_k = row_max_kinds[r]
+                let min_k = rows[r].min
+                let max_k = rows[r].max
                 if grid_breadth_is_intrinsic(min_k, has_def_ch) {
-                    let eff_adj = if min_k == TrackBreadthKind.Auto && !row_is_fit[r] && !row_gl_inf[r] && grid_breadth_is_definite(max_k, has_def_ch) {
-                        f64_min(adj, row_gl[r])
+                    let eff_adj = if min_k == TrackBreadthKind.Auto && rows[r].set_max {
+                        f64_min(adj, rows[r].limit)
                     } else {
                         adj
                     }
-                    row_h[r] = f64_max(row_h[r], eff_adj)
+                    rows[r].size = f64_max(rows[r].size, eff_adj)
                 }
-                if row_is_fit[r] || grid_breadth_is_intrinsic(max_k, has_def_ch) {
-                    let contrib = if row_is_fit[r] { f64_min(adj, row_fit_limit[r]) } else { adj }
-                    if row_gl_inf[r] {
-                        row_gl[r] = contrib
-                        row_gl_inf[r] = false
-                    } else {
-                        row_gl[r] = f64_max(row_gl[r], contrib)
-                    }
+                if rows[r].is_fit || grid_breadth_is_intrinsic(max_k, has_def_ch) {
+                    let contrib = if rows[r].is_fit { f64_min(adj, rows[r].fit) } else { adj }
+                    rows[r].raise_limit(contrib)
                 }
             }
         }
     }
 
     // Step 2b: Multi-row spanning items (CSS Grid §11.5: cap at growth limits & redistribute excess)
-    let row_has_def_max: Vec<bool> = Vec.filled<bool>(num_rows, false)
-    for r in 0..num_rows {
-        row_has_def_max[r] = !row_collapsed[r] && !row_is_fit[r] && !row_gl_inf[r] && grid_breadth_is_definite(row_max_kinds[r], has_def_ch)
-    }
     let span_row_idxs: Vec<u64> = []
     for i in 0..placed.len() {
         let p = placed[i]
@@ -22262,11 +22069,11 @@ priv fn layout_grid_box_impl(
             let intr_max_rows: Vec<u64> = []
             for dr in 0..p.row_span {
                 let r = p.row + dr
-                if r >= num_rows || row_collapsed[r] { continue }
+                if r >= num_rows || rows[r].collapsed { continue }
                 active_sp = active_sp + 1u64
-                sum_r = sum_r + row_h[r]
-                if row_is_fr[r] { spans_fr = true }
-                if row_is_fit[r] || grid_breadth_is_intrinsic(row_max_kinds[r], has_def_ch) {
+                sum_r = sum_r + rows[r].size
+                if rows[r].is_fr { spans_fr = true }
+                if rows[r].is_fit || grid_breadth_is_intrinsic(rows[r].max, has_def_ch) {
                     vpush_u64(mut intr_max_rows, r)
                 }
             }
@@ -22275,22 +22082,22 @@ priv fn layout_grid_box_impl(
             let intr_min_rows: Vec<u64> = []
             for dr in 0..p.row_span {
                 let r = p.row + dr
-                if r < num_rows && !row_collapsed[r] && grid_breadth_is_intrinsic(row_min_kinds[r], has_def_ch) && row_is_fr[r] == spans_fr {
+                if r < num_rows && !rows[r].collapsed && grid_breadth_is_intrinsic(rows[r].min, has_def_ch) && rows[r].is_fr == spans_fr {
                     vpush_u64(mut intr_min_rows, r)
-                    if row_min_kinds[r] != TrackBreadthKind.Auto { only_auto = false }
+                    if rows[r].min != TrackBreadthKind.Auto { only_auto = false }
                 }
             }
-            let excess = (if only_auto { item_min_h[i] } else { ih }) - sum_r - sp_gaps
-            grid_distribute_to_tracks(mut row_h, intr_min_rows.view_of(), row_gl.view_of(), row_gl_inf.view_of(), row_has_def_max.view_of(), row_fr_vals.view_of(), excess, !spans_fr, spans_fr)
+            let excess = (if only_auto { sizes[i].min_h } else { ih }) - sum_r - sp_gaps
+            grid_distribute_to_tracks(mut rows, intr_min_rows.view_of(), excess, !spans_fr, spans_fr)
             if !spans_fr && !intr_max_rows.is_empty() {
-                grid_span_distribute_gl(mut row_gl, mut row_gl_inf, row_h.view_of(), row_is_fit.view_of(), row_fit_limit.view_of(), row_collapsed.view_of(), intr_max_rows.view_of(), p.row, p.row_span, sp_gaps, ih)
+                grid_span_distribute_limits(mut rows, intr_max_rows.view_of(), p.row, p.row_span, sp_gaps, ih)
             }
-            grid_clamp_col_gl_range(mut row_gl, row_gl_inf.view_of(), row_h.view_of(), row_collapsed.view_of(), p.row, p.row + p.row_span)
+            grid_lift_limits(mut rows, p.row, p.row + p.row_span)
         }
     }
 
     // Step 2c: Finalize infinite growth limits on non-fr rows
-    grid_finalize_non_fr_gl(mut row_gl, mut row_gl_inf, row_h.view_of(), row_is_fr.view_of(), row_collapsed.view_of())
+    grid_finalize_limits(mut rows)
 
     let total_row_gaps = if active_rows > 1u64 { s_row_gap * (active_rows - 1u64).to_f64() } else { 0.0 }
 
@@ -22300,70 +22107,70 @@ priv fn layout_grid_box_impl(
     let sized_ch = definite_ch
     let content_ch: Option<f64> = .None
     if definite_ch.is_none() {
-        let base_h = row_h.clone()
+        let base_sizes: Vec<f64> = []
+        if any_fr { for row in rows { base_sizes.push(row.size) } }
         // Indefinite container height: free space is indefinite, so non-fr tracks grow to their finite growth limits!
         for r in 0..num_rows {
-            if !row_collapsed[r] && !row_is_fr[r] && !row_gl_inf[r] && row_gl[r] > row_h[r] {
-                row_h[r] = row_gl[r]
+            if !rows[r].collapsed && !rows[r].is_fr && !rows[r].no_limit && rows[r].limit > rows[r].size {
+                rows[r].size = rows[r].limit
             }
         }
         // §11.7: one `fr` is as high as the content of the flexible rows needs.
         let fr_size = 0.0
         for r in 0..num_rows {
-            if !row_collapsed[r] && row_is_fr[r] { fr_size = f64_max(fr_size, row_h[r] / f64_max(1.0, row_fr_vals[r])) }
+            if !rows[r].collapsed && rows[r].is_fr { fr_size = f64_max(fr_size, rows[r].size / f64_max(1.0, rows[r].fr)) }
         }
         for i in 0..placed.len() {
-            let room = item_h[i]
+            let room = sizes[i].h
             let fr_sum = 0.0
             for dr in 0..placed[i].row_span {
                 let r = placed[i].row + dr
-                if r >= num_rows || row_collapsed[r] { continue }
+                if r >= num_rows || rows[r].collapsed { continue }
                 if dr > 0u64 { room = room - s_row_gap }
-                if row_is_fr[r] { fr_sum = fr_sum + row_fr_vals[r] } else { room = room - row_h[r] }
+                if rows[r].is_fr { fr_sum = fr_sum + rows[r].fr } else { room = room - rows[r].size }
             }
             if fr_sum > 0.0 { fr_size = f64_max(fr_size, room / f64_max(1.0, fr_sum)) }
         }
         for r in 0..num_rows {
-            if !row_collapsed[r] && row_is_fr[r] { row_h[r] = f64_max(row_h[r], row_fr_vals[r] * fr_size) }
+            if !rows[r].collapsed && rows[r].is_fr { rows[r].size = f64_max(rows[r].size, rows[r].fr * fr_size) }
         }
         let natural_h = total_row_gaps
         for r in 0..num_rows {
-            if !row_collapsed[r] { natural_h = natural_h + row_h[r] }
+            if !rows[r].collapsed { natural_h = natural_h + rows[r].size }
         }
         let limited_h = clamp_content_height(state.styled.pool.styles[sid.to_u64()], natural_h, avail_h, pad, border)
         // The column sees to the height.
         if in_column { limited_h = f64_max(limited_h, natural_h) }
         content_ch = .Some(natural_h)
-        let any_fr = for f in row_is_fr { if f { break true } } else { false }
         let fr_total = 0.0
-        for r in 0..num_rows { if row_is_fr[r] && !row_collapsed[r] { fr_total += row_fr_vals[r] } }
+        for r in 0..num_rows { if rows[r].is_fr && !rows[r].collapsed { fr_total += rows[r].fr } }
         if std.f64.abs(limited_h - natural_h) > 0.01 || (any_fr && fr_total < 1.0) {
             sized_ch = .Some(limited_h)
-            if any_fr { row_h = move base_h }
+            for r in 0..base_sizes.len() { rows[r].size = base_sizes[r] }
         }
     }
 
     // Step 3: Maximize Tracks (§11.6 — R2-GRD-10)
     if sized_ch is .Some(dch) {
-        grid_maximize_tracks(mut row_h, row_gl.view_of(), row_is_fr.view_of(), row_collapsed.view_of(), dch, total_row_gaps)
+        grid_maximize_tracks(mut rows, dch, total_row_gaps)
         // Step 4: Iterative FindFrSize over ALL rows (including grid-auto-rows!)
-        grid_expand_fr_tracks(mut row_h, row_is_fr.view_of(), row_fr_vals.view_of(), row_collapsed.view_of(), dch, total_row_gaps)
+        grid_expand_fr_tracks(mut rows, dch, total_row_gaps)
         // Step 5: Stretch `auto` rows
         if (s_align_content == AlignContent.Normal || s_align_content == AlignContent.Stretch) && active_rows > 0u64 {
             let used_h = total_row_gaps
             let auto_cnt: u64 = 0
             for r in 0..num_rows {
-                if row_collapsed[r] { continue }
-                used_h = used_h + row_h[r]
-                if row_is_auto[r] {
+                if rows[r].collapsed { continue }
+                used_h = used_h + rows[r].size
+                if rows[r].max == TrackBreadthKind.Auto && !rows[r].is_fit {
                     auto_cnt = auto_cnt + 1u64
                 }
             }
             if auto_cnt > 0u64 && dch > used_h + 0.01 {
                 let add_each = (dch - used_h) / auto_cnt.to_f64()
                 for r in 0..num_rows {
-                    if !row_collapsed[r] && row_is_auto[r] {
-                        row_h[r] = row_h[r] + add_each
+                    if !rows[r].collapsed && rows[r].max == TrackBreadthKind.Auto && !rows[r].is_fit {
+                        rows[r].size = rows[r].size + add_each
                     }
                 }
             }
@@ -22372,7 +22179,7 @@ priv fn layout_grid_box_impl(
 
     let total_gh = total_row_gaps
     for r in 0..num_rows {
-        if !row_collapsed[r] { total_gh = total_gh + row_h[r] }
+        if !rows[r].collapsed { total_gh = total_gh + rows[r].size }
     }
     let raw_free_gh = if sized_ch is .Some(dch) { dch - total_gh } else { 0.0 }
     let free_gh = f64_max(0.0, raw_free_gh)
@@ -22397,16 +22204,13 @@ priv fn layout_grid_box_impl(
     // the item, counted from the top of the grid.
     let grid_st = state.styled.pool.styles[sid.to_u64()]
     let grid_h_auto = grid_st.height.is_auto() || state.auto_height_node == node_id
-    let item_needs: Vec<f64> = Vec.filled<f64>(placed.len(), 0.0)
-    let row_grown: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let row_needs: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
     // The rows of a measured grid that are as high as an item with an automatic height.
     let auto_rows: Vec<u64> = []
     if state.measured_grid == node_id {
         for p in placed {
             let r = p.row
-            if p.row_span != 1u64 || r >= num_rows || row_collapsed[r] { continue }
-            if !row_is_fit[r] && !grid_breadth_is_intrinsic(row_max_kinds[r], has_def_ch) { continue }
+            if p.row_span != 1u64 || r >= num_rows || rows[r].collapsed { continue }
+            if !rows[r].is_fit && !grid_breadth_is_intrinsic(rows[r].max, has_def_ch) { continue }
             if p.is_anon_text || p.is_pseudo || state.styled.pool.styles[p.style_id.to_u64()].height.is_auto() { vpush_u64(mut auto_rows, r) }
         }
     }
@@ -22414,56 +22218,49 @@ priv fn layout_grid_box_impl(
     for i in 0..placed.len() {
         let p = placed[i]
         let r = p.row
-        if p.row_span != 1u64 || r >= num_rows || row_collapsed[r] { continue }
-        let (min_k, max_k) = (row_min_kinds[r], row_max_kinds[r])
-        let by_content = row_is_fit[r] || grid_breadth_is_intrinsic(min_k, has_def_ch) || grid_breadth_is_intrinsic(max_k, has_def_ch)
+        if p.row_span != 1u64 || r >= num_rows || rows[r].collapsed { continue }
+        let (min_k, max_k) = (rows[r].min, rows[r].max)
+        let by_content = rows[r].is_fit || grid_breadth_is_intrinsic(min_k, has_def_ch) || grid_breadth_is_intrinsic(max_k, has_def_ch)
         if !by_content && grid_breadth_is_definite(max_k, has_def_ch) { continue }
         if !grid_h_auto && grid_breadth_is_definite(min_k, has_def_ch) { continue }
         let .Some(ib) = item_boxes[i] else { continue }
-        let .Some(need) = grid_item_need(mut state, mut fonts, p, ib, item_span_ws[i], row_h[r], r, auto_rows.view_of(), href) else { continue }
-        item_needs[i] = need
+        let .Some(need) = grid_item_need(mut state, mut fonts, p, ib, sizes[i].area_w, rows[r].size, r, auto_rows.view_of(), href) else { continue }
+        sizes[i].need = need
         // It counts from the top of the grid, and a row can start above that.
-        if need > row_h[r] + 0.01 || (ac_start < 0.0 && need > 0.0) {
-            row_needs[r] = f64_max(row_needs[r], need)
+        if need > rows[r].size + 0.01 || (ac_start < 0.0 && need > 0.0) {
+            rows[r].need = f64_max(rows[r].need, need)
             any_need = true
         }
     }
     if any_need {
         let (end, last) = (0.0f64, 0u64)
         for r in 0..num_rows {
-            if !row_collapsed[r] { end = f64_max(end + row_h[r], row_needs[r]) + eff_row_gap }
+            if !rows[r].collapsed { end = f64_max(end + rows[r].size, rows[r].need) + eff_row_gap }
         }
         for p in placed { last = std.num.max(last, p.row) }
-        let rows = grid_rows_that_grow(state, node_id, end - eff_row_gap)
-        if rows != RowsThatGrow.All {
-            let first_kept = if rows == RowsThatGrow.Last { last } else { num_rows }
-            for i in 0..placed.len() { if placed[i].row < first_kept { item_needs[i] = 0.0 } }
-            for r in 0..first_kept { row_needs[r] = 0.0 }
+        let grows = grid_rows_that_grow(state, node_id, end - eff_row_gap)
+        if grows != RowsThatGrow.All {
+            let first_kept = if grows == RowsThatGrow.Last { last } else { num_rows }
+            for i in 0..placed.len() { if placed[i].row < first_kept { sizes[i].need = 0.0 } }
+            for r in 0..first_kept { rows[r].need = 0.0 }
         }
     }
 
-    let row_y: Vec<f64> = Vec.with_capacity<f64>(num_rows)
     let ry = border.top + pad.top + ac_start
     let grown_h = 0.0
-    let base_row_h = row_h.clone()
-    let seen_active_r: u64 = 0
+    let is_first_row = true
     for r in 0..num_rows {
-        if row_collapsed[r] {
-            vpush_f64(mut row_y, ry)
-        } else {
-            if seen_active_r > 0u64 { ry = ry + eff_row_gap }
-            vpush_f64(mut row_y, ry)
-            // A row can start above the grid, so one without a need has to be left out.
-            if row_needs[r] > 0.0 { row_grown[r] = f64_max(0.0, row_needs[r] - ry - row_h[r]) }
-            row_h[r] = row_h[r] + row_grown[r]
-            grown_h += row_grown[r]
-            ry = ry + row_h[r]
-            seen_active_r = seen_active_r + 1u64
-        }
+        if rows[r].collapsed { rows[r].at = ry; continue }
+        if !is_first_row { ry = ry + eff_row_gap }
+        is_first_row = false
+        rows[r].at = ry
+        // A row can start above the grid, so one without a need has to be left out.
+        if rows[r].need > 0.0 { rows[r].grown = f64_max(0.0, rows[r].need - ry - rows[r].size) }
+        grown_h += rows[r].grown
+        ry = ry + rows[r].full()
     }
     // Flexible rows that fill `min-height` don't count, but other rows that are stretched to it do.
     let content_h = content_ch ?? 0.0
-    let any_fr = for f in row_is_fr { if f { break true } } else { false }
     let auto_ch = (if any_fr { content_h } else { f64_max(content_h, total_gh) }) + grown_h
 
     let first_positioned = take_positioned(mut state, item_marks[0])
@@ -22473,15 +22270,15 @@ priv fn layout_grid_box_impl(
         let bm = box_margin(b, state.edges)
         let ps = state.styled.pool.styles[p.style_id.to_u64()]
         let is_rep = !p.is_anon_text && !p.is_pseudo && is_replaced_elem(state.dom.node_tag(p.node_id), state.dom.nodes[p.node_id.to_u64()].is_svg)
-        let span_w = item_span_ws[i]
+        let span_w = sizes[i].area_w
         let span_h = 0.0
         let span_grown = 0.0
         let active_r_sp: u64 = 0
         for dr in 0..p.row_span {
             let r = p.row + dr
-            if r < num_rows && !row_collapsed[r] {
-                span_h = span_h + row_h[r]
-                span_grown += row_grown[r]
+            if r < num_rows && !rows[r].collapsed {
+                span_h = span_h + rows[r].full()
+                span_grown += rows[r].grown
                 active_r_sp = active_r_sp + 1u64
             }
         }
@@ -22525,8 +22322,8 @@ priv fn layout_grid_box_impl(
             // got from around it. The rows of a subgrid have set sizes here, also when those around it can grow.
             let has_own_h = has_def_ch && !grid_h_auto
             let uses_calc = ps.calc_height.is_some() && !is_rep && b.kind == BoxKind.Block && p.row_span == 1u64
-                && state.subgrid_depth == 0u32 && p.row < num_rows && !row_is_fit[p.row] && row_h[p.row] >= row_gl[p.row] - 0.01
-                && grid_breadth_is_definite(row_min_kinds[p.row], has_own_h) && grid_breadth_is_definite(row_max_kinds[p.row], has_own_h)
+                && state.subgrid_depth == 0u32 && p.row < num_rows && !rows[p.row].is_fit && rows[p.row].full() >= rows[p.row].limit - 0.01
+                && grid_breadth_is_definite(rows[p.row].min, has_own_h) && grid_breadth_is_definite(rows[p.row].max, has_own_h)
             let clamped_h = stretched_content_height(ps, raw_ch, span_h, ipad, ibdr, uses_calc) + ivc
             // The area sets the height, also when the content needs more. A table is never lower than its
             // rows, an image and `calc-size()` have a height, and what could be scrolled is printed in full. So is
@@ -22534,9 +22331,9 @@ priv fn layout_grid_box_impl(
             let keeps_h = b.kind == BoxKind.Table || scrolls_down(ps) || (p.row_span > 1u64 && ps.break_inside == BreakValue.Avoid)
             let least_h = if uses_calc { 0.0 } else if is_rep || ps.calc_height.is_some() {
                 clamp_content_height(ps, b.rect.h - ivc, span_h, ipad, ibdr) + ivc
-            } else if keeps_h { b.rect.h } else { item_needs[i] }
+            } else if keeps_h { b.rect.h } else { sizes[i].need }
             // A row subgrid is as high as its rows, whatever height it asks for.
-            let target_h = if is_subgrid_r { f64_max(item_needs[i], raw_ch + ivc) } else if want_stretch { f64_max(least_h, clamped_h) } else { b.rect.h }
+            let target_h = if is_subgrid_r { f64_max(sizes[i].need, raw_ch + ivc) } else if want_stretch { f64_max(least_h, clamped_h) } else { b.rect.h }
             let changes = std.f64.abs(target_h - b.rect.h) > 0.01
             relayout = (is_subgrid_r && state.subgrid_depth < MAX_SUBGRID_DEPTH)
                 || ((changes || uses_calc || ps.container_type == ContainerType.Size) && !p.is_pseudo && state.grid_item_depth < MAX_TWICE_DEPTH
@@ -22544,7 +22341,7 @@ priv fn layout_grid_box_impl(
             relayout = relayout || was_put_off || item_marks[i].twice
             if relayout && puts_off { relayout = false; state.put_off += 1u32 }
             if relayout { forced_h = .Some(target_h) } else if changes { stretch_box_height(mut state, mut fonts, mut b, target_h) }
-        } else if has_pct && std.f64.abs(item_avail_hs[i] - span_h) > 0.01 {
+        } else if has_pct && std.f64.abs(sizes[i].avail_h - span_h) > 0.01 {
             let e = state.edges.edges[b.edges_id.to_u64()]
             let own_h = pct_item_height(ps, e, b.rect.h, span_h)
             aligned_h = .Some(pct_item_height(ps, e, b.rect.h, area_h))
@@ -22561,7 +22358,7 @@ priv fn layout_grid_box_impl(
             if is_subgrid_c || is_subgrid_r {
                 let sub_st = state.styled.pool.get(saved_sub_sid)
                 if is_subgrid_c {
-                    grid_apply_subgrid_cols_to_style(mut sub_st, col_w.view_of(), col_collapsed.view_of(), col_line_names.view_of(), p.col, p.col_span, span_w, eff_col_gap, s_is_rtl)
+                    grid_apply_subgrid_cols_to_style(mut sub_st, cols.view_of(), col_line_names.view_of(), p.col, p.col_span, span_w, eff_col_gap, s_is_rtl)
                 }
                 if is_subgrid_r {
                     let sub_pad = resolve_padding(sub_st, span_w)
@@ -22575,7 +22372,7 @@ priv fn layout_grid_box_impl(
                     let t_extra = sub_mar.top + sub_bdr.top + sub_pad.top
                     let b_extra = sub_mar.bottom + sub_bdr.bottom + sub_pad.bottom
                     sub_st.grid_template_rows = grid_build_subgrid_tracks(
-                        base_row_h.view_of(), row_collapsed.view_of(), p.row, p.row_span,
+                        rows.view_of(), p.row, p.row_span,
                         t_extra, b_extra, eff_row_gap, eff_sub_rgap,
                     )
                     sub_st.grid_row_line_names = grid_slice_line_names(row_line_names.view_of(), p.row, p.row_span)
@@ -22597,7 +22394,7 @@ priv fn layout_grid_box_impl(
         let y_off = if p.row_span == 1u64 && !mt_auto && !mb_auto && eff_align == AlignItems.Baseline {
             // The second layout can move the baseline down.
             let bl = flex_item_baseline_offset(b, bm, state.runs, state.styled.pool.styles.view_of())
-            f64_max(bm.top, row_max_bl[p.row] - f64_max(item_baselines[i], bl))
+            f64_max(bm.top, baselines[p.row].above - f64_max(sizes[i].baseline, bl))
         } else {
             flex_cross_offset(mt_auto, mb_auto, eff_align, area_h, aligned_h ?? b.rect.h, bm.top, bm.bottom, false, false)
         }
@@ -22621,8 +22418,8 @@ priv fn layout_grid_box_impl(
                 _ => if s_is_rtl { span_w - b.rect.w - bm.right } else { bm.left }
             }
         }
-        let tx = (if s_is_rtl { col_x[p.col + p.col_span - 1u64] } else { col_x[p.col] }) + x_off
-        let ty = row_y[p.row] + y_off
+        let tx = (if s_is_rtl { cols[p.col + p.col_span - 1u64].at } else { cols[p.col].at }) + x_off
+        let ty = rows[p.row].at + y_off
         shift_box_tree(mut state, mut b, tx - b.rect.x, ty - b.rect.y)
         if ps_pos == Position.Static && ps_z != Z_INDEX_AUTO {
             let eidx = box_extra_ensure(mut b, mut state.extras)
@@ -22698,15 +22495,15 @@ priv fn layout_grid_box_impl(
                                 let r0 = std.num.min(r0_a + row_offset, if num_rows > 0u64 { num_rows - 1u64 } else { 0u64 })
                                 let r1 = std.num.min(r1_a + row_offset, if num_rows > 0u64 { num_rows - 1u64 } else { 0u64 })
                                 if s_is_rtl {
-                                    cb_x0 = col_x[c1]
-                                    cb_x1 = col_x[c0] + col_w[c0]
+                                    cb_x0 = cols[c1].at
+                                    cb_x1 = cols[c0].at + cols[c0].size
                                 } else {
-                                    cb_x0 = col_x[c0]
-                                    cb_x1 = col_x[c1] + col_w[c1]
+                                    cb_x0 = cols[c0].at
+                                    cb_x1 = cols[c1].at + cols[c1].size
                                 }
                                 if num_rows > 0u64 {
-                                    cb_y0 = row_y[r0]
-                                    cb_y1 = row_y[r1] + row_h[r1]
+                                    cb_y0 = rows[r0].at
+                                    cb_y1 = rows[r1].at + rows[r1].full()
                                 }
                                 has_grid_cb = true
                                 break
@@ -22743,9 +22540,9 @@ priv fn layout_grid_box_impl(
                                 if ls < 0 || ls.to_u64() > num_cols {
                                     if s_is_rtl { pad_x1 } else { pad_x0 }
                                 } else if ls.to_u64() == num_cols {
-                                    if s_is_rtl { col_x[num_cols - 1u64] } else { col_x[num_cols - 1u64] + col_w[num_cols - 1u64] }
+                                    if s_is_rtl { cols[num_cols - 1u64].at } else { cols[num_cols - 1u64].at + cols[num_cols - 1u64].size }
                                 } else {
-                                    if s_is_rtl { col_x[ls.to_u64()] + col_w[ls.to_u64()] } else { col_x[ls.to_u64()] }
+                                    if s_is_rtl { cols[ls.to_u64()].at + cols[ls.to_u64()].size } else { cols[ls.to_u64()].at }
                                 }
                             } else {
                                 if s_is_rtl { pad_x1 } else { pad_x0 }
@@ -22754,9 +22551,9 @@ priv fn layout_grid_box_impl(
                                 if le < 0 || le.to_u64() > num_cols {
                                     if s_is_rtl { pad_x0 } else { pad_x1 }
                                 } else if le == 0 {
-                                    if s_is_rtl { col_x[0] + col_w[0] } else { col_x[0] }
+                                    if s_is_rtl { cols[0].at + cols[0].size } else { cols[0].at }
                                 } else {
-                                    if s_is_rtl { col_x[le.to_u64() - 1u64] } else { col_x[le.to_u64() - 1u64] + col_w[le.to_u64() - 1u64] }
+                                    if s_is_rtl { cols[le.to_u64() - 1u64].at } else { cols[le.to_u64() - 1u64].at + cols[le.to_u64() - 1u64].size }
                                 }
                             } else {
                                 if s_is_rtl { pad_x0 } else { pad_x1 }
@@ -22787,13 +22584,13 @@ priv fn layout_grid_box_impl(
                             }
                             if ls_opt is .Some(ls) {
                                 if ls < 0 || ls.to_u64() > num_rows { cb_y0 = pad_y0 }
-                                else if ls.to_u64() == num_rows { cb_y0 = row_y[num_rows - 1u64] + row_h[num_rows - 1u64] }
-                                else { cb_y0 = row_y[ls.to_u64()] }
+                                else if ls.to_u64() == num_rows { cb_y0 = rows[num_rows - 1u64].at + rows[num_rows - 1u64].full() }
+                                else { cb_y0 = rows[ls.to_u64()].at }
                             }
                             if le_opt is .Some(le) {
                                 if le < 0 || le.to_u64() > num_rows { cb_y1 = pad_y1 }
-                                else if le == 0 { cb_y1 = row_y[0] }
-                                else { cb_y1 = row_y[le.to_u64() - 1u64] + row_h[le.to_u64() - 1u64] }
+                                else if le == 0 { cb_y1 = rows[0].at }
+                                else { cb_y1 = rows[le.to_u64() - 1u64].at + rows[le.to_u64() - 1u64].full() }
                             }
                         }
                     }
@@ -22844,8 +22641,8 @@ priv fn layout_grid_box_impl(
         box_w, auto_ch, used_ch, avail_h, v_chrome, is_abs_cb, abs_mark, fixed_mark, href, move children_boxes,
     )
     if !str_empty(state.measure_attr) && num_cols > 0u64 {
-        let (x, w) = track_span(col_x.view_of(), col_w.view_of())
-        let (y, h): (f64, f64) = if num_rows > 0u64 { track_span(row_y.view_of(), row_h.view_of()) } else { (border.top + pad.top, 0.0) }
+        let (x, w) = track_span(cols.view_of())
+        let (y, h): (f64, f64) = if num_rows > 0u64 { track_span(rows.view_of()) } else { (border.top + pad.top, 0.0) }
         let i = box_measure_ensure(mut res_grid, mut state.edges)
         state.edges.measures[i].content = .Some(Rect { x, y, w, h })
     }
@@ -28923,6 +28720,7 @@ priv fn layout_anonymous_block_into(
     if prev == DOM_NONE { state.dom.nodes[parent_id.to_u64()].first_child = first } else { state.dom.nodes[prev.to_u64()].next_sibling = first }
     state.dom.nodes[last.to_u64()].next_sibling = end
     state.dom.nodes.truncate(node_id)
+    state.style_epoch += 1u32
     state.styled.node_style.truncate(node_id)
     if out.len() == first_new { return }
     let own = ""
@@ -29842,6 +29640,7 @@ priv fn layout_element_push_non_block(
     let sid = resolve_flow_length_exprs(mut state, orig_sid, eff_w, eff_h)
     if sid != orig_sid {
         state.styled.node_style[node_id.to_u64()] = sid
+        state.style_epoch += 1u32
     }
     let disp = state.styled.pool.styles[sid.to_u64()].display
     match disp {
@@ -29895,6 +29694,7 @@ priv fn layout_element_into_floats(
     let sid = resolve_flow_length_exprs(mut state, orig_sid, eff_w, eff_h)
     if sid != orig_sid {
         state.styled.node_style[idx] = sid
+        state.style_epoch += 1u32
     }
     let disp = state.styled.pool.styles[sid.to_u64()].display
     if !is_special
@@ -29911,6 +29711,7 @@ priv fn layout_element_into_floats(
     }
     if sid != orig_sid {
         state.styled.node_style[idx] = orig_sid
+        state.style_epoch += 1u32
     }
     restore_flattened(mut state, flattened_mark)
 }
