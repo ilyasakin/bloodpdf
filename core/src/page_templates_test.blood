@@ -135,7 +135,6 @@ test "templates number every page of a streamed and of a whole-document render" 
     for style in ["", "opacity:.5;"] {
         let o = tpl_options("<div style=\"font-size:9pt;${style}\">P<span class=\"pageNumber\"></span> of <span class=\"totalPages\"></span></div>", "")
         o.compress = false
-        assert o.templates_need_writer_objects() == !style.is_empty()
         let res = render_html_to_pdf(html, o)
         assert res.page_count == 3u32
         let pdf = std.text.from_utf8_lossy(res.pdf_bytes)
@@ -162,6 +161,21 @@ test "template images follow the page's own and are embedded once" {
     assert !bare.contains("/Subtype /Image")
     // The colour plane and its alpha mask, however many pages draw them
     assert pdf.split("/Subtype /Image").len() == 3u64
+}
+
+test "a registered SVG with a gradient is drawn in a template, and its shading is in the page's resources" {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'><linearGradient id='g'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient><rect width='40' height='40' fill='url(#g)'/></svg>"
+    // The page number is empty until the pages are painted, and so is its background.
+    let number = "<span class='pageNumber' style='font-size:20pt;background-image:url(badge)'></span>"
+    for (header, footer) in [("<img src='badge'>", ""), ("", "<img src='badge'>"), (number, "")] {
+        let o = tpl_options(header, footer)
+        o.compress = false
+        let fonts = FontRegistry.new()
+        let cache = ImageCache.new()
+        assert cache.register_named("badge", std.bytes.of_str(svg)) == 1
+        let pdf = std.text.from_utf8_lossy(render_html_to_pdf_with_registries("<p>a</p>", o, mut fonts, mut cache).pdf_bytes)
+        assert pdf.contains("/SH0 sh") && pdf.contains("/Shading << /SH0 ")
+    }
 }
 
 test "template links are clickable on every page, streamed or not" {

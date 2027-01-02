@@ -2308,11 +2308,11 @@ test "em in a gradient is the font size of the SVG" {
     assert svg_test_near(g.x2, 100.0)
 }
 
-test "styles are only kept for drawing when the size of an SVG image can't change them" {
-    for (css, attr, kept) in [("rect{fill:red}", "", true), ("@media (width>9px){rect{fill:red}}", "", false), ("rect{width:5vw}", "", false), ("rect{fill:red}", "style='width:5VH'", false), ("", "d='M1 2v3'", true)] {
-        let (dom, root) = svg_parse_mini_dom("<svg width='1em' height='1em'><style>svg{font-size:8px}$css</style><rect $attr/></svg>")
-        assert svg_intrinsic_size(dom, root ?? 0u32, true).styled.is_some() == kept
-    }
+test "a viewport unit in an SVG image sized in em counts from the size it is drawn at" {
+    let o = RenderOptions.default()
+    o.compress = false
+    let image = "<img src='data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10em\" height=\"10em\" viewBox=\"0 0 100 100\"><style>rect{font-size:10dvw;fill:red}</style><rect width=\"1em\" height=\"40\"/></svg>'>"
+    assert render_html_to_pdf(image, o).pdf_bytes == render_html_to_pdf(image.replace("10dvw", "12pt"), o).pdf_bytes
 }
 
 test "text keeps its gradient next to a fallback, and a color when a pattern has too many tiles" {

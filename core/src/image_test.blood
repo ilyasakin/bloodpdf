@@ -73,6 +73,23 @@ priv fn img_test_make_png(
     img_test_make_png_ex(width, height, bit_depth, color_type, 0, plte, trns, raw_scanlines, 2)
 }
 
+priv fn img_paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let ia = a.to_i32()
+    let ib = b.to_i32()
+    let ic = c.to_i32()
+    let p = ia + ib - ic
+    let pa = if p >= ia { p - ia } else { ia - p }
+    let pb = if p >= ib { p - ib } else { ib - p }
+    let pc = if p >= ic { p - ic } else { ic - p }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
 // Programmatic PNG scanline filter encoder (0=None, 1=Sub, 2=Up, 3=Average, 4=Paeth)
 @overflow(wrap)
 priv fn img_test_encode_scanlines(pixels: [u8], stride: u64, height: u64, bpp: u64, filter_type: u8) -> Vec<u8> {
@@ -211,6 +228,11 @@ test "data uri png jpeg svg utf8 base64 font and magic sniffing" {
     let png_img = try { decode_image_data_uri(10, png_uri)? } catch { PdfError { .. } => { assert false; return } }
     assert png_img.id == 10 && png_img.format == ImageFormat.Png && png_img.width == 1 && png_img.height == 1
     assert png_img.data[0] == 42 && png_img.data[1] == 84 && png_img.data[2] == 126
+    // The base64 itself can be percent-encoded, as encodeURIComponent leaves it
+    let escaped = png_b64.replace("+", "%2B").replace("/", "%2F").replace("=", "%3D")
+    assert escaped != png_b64
+    let escaped_img = try { decode_image_data_uri(10, "data:image/png;base64,$escaped")? } catch { PdfError { .. } => { assert false; return } }
+    assert escaped_img.data == png_img.data
 
     // 2. JPEG data URI (image/jpeg and image/jpg)
     let jpg_bytes: Vec<u8> = [
@@ -390,6 +412,32 @@ test "png decode color type 2 rgb 8bit 16bit and trns" {
     assert img16.alpha.is_empty()
 }
 
+test "png rgba decoded across inflate windows and deflate blocks" {
+    // 300 KB of scanlines, more than the window holds, and planes of more than one compressed block
+    let (w, h) = (300u64, 250u64)
+    let pixels: Vec<u8> = []
+    let color: Vec<u8> = []
+    let alpha: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            let rgb: [u8; 3] = [((x * x + y * 7) & 255).to_u8(), ((x * y) & 255).to_u8(), ((x / 9 + y * y) & 255).to_u8()]
+            let a = (1 + (x * 3 + y * 5) % 255).to_u8()
+            pixels.push_bytes(rgb)
+            pixels.push(a)
+            color.push_bytes(rgb)
+            alpha.push(a)
+        }
+    }
+    let empty: Vec<u8> = []
+    let scanlines = img_test_encode_scanlines(pixels.view_of(), w * 4, h, 4, 4)
+    let png = img_test_make_png_ex(w.to_u32(), h.to_u32(), 8, 6, 0, empty.view_of(), empty.view_of(), scanlines.view_of(), 7)
+    let img = try { decode_png_fast(1, png.view_of())? } catch { PdfError { .. } => { assert false; return } }
+    assert img.data_is_flate && img.alpha_is_flate
+    let got_color = try { zlib_decompress(img.data.view_of())? } catch { PdfError { .. } => { assert false; return } }
+    let got_alpha = try { zlib_decompress(img.alpha.view_of())? } catch { PdfError { .. } => { assert false; return } }
+    assert got_color == color && got_alpha == alpha
+}
+
 test "png decode indexed palette with trns and grayscale" {
     // 2x1 Indexed PNG with 2 palette colors and tRNS alpha=[0, 255]
     let plte: Vec<u8> = [255, 0, 0, 0, 255, 0]
@@ -419,6 +467,15 @@ test "png decode color type 3 indexed 4bit partial trns and opaque" {
     let op_png = img_test_make_png(3, 1, 4, 3, plte.view_of(), empty.view_of(), raw.view_of())
     let op_img = try { decode_png(2, op_png.view_of())? } catch { PdfError { .. } => { assert false; return } }
     assert op_img.alpha.is_empty()
+}
+
+test "png decode indexed pixel past the palette is black in every row" {
+    let plte: Vec<u8> = [255, 0, 0]
+    let trns: Vec<u8> = [255]
+    let raw: Vec<u8> = [0, 0, 0, 1] // 1x2: idx 0, then 1
+    let png = img_test_make_png(1, 2, 8, 3, plte.view_of(), trns.view_of(), raw.view_of())
+    let img = try { decode_png(1, png.view_of())? } catch { PdfError { .. } => { assert false; return } }
+    assert img.data == [255u8, 0u8, 0u8, 0u8, 0u8, 0u8]
 }
 
 test "png decode color type 4 gray alpha 8bit 16bit and opaque omission" {
@@ -745,11 +802,15 @@ test "png predictor 15 raw idat passthrough for rgb gray and indexed" {
     let fast_idx = try { decode_png_fast(2, png_idx.view_of())? } catch { PdfError { .. } => { assert false; return } }
     assert fast_idx.data_is_flate && fast_idx.png_predictor == 15u8 && fast_idx.png_colors == 1u8 && fast_idx.palette.len() == 6
 
-    // 3. RGBA PNG -> must NOT passthrough (needs RGB + SMask split)
+    // 3. RGBA PNG -> split into a colour and an alpha plane, each a zlib stream of its own
     let raw_rgba: Vec<u8> = [0, 10, 20, 30, 128]
     let png_rgba = img_test_make_png(1, 1, 8, 6, empty.view_of(), empty.view_of(), raw_rgba.view_of())
     let fast_rgba = try { decode_png_fast(3, png_rgba.view_of())? } catch { PdfError { .. } => { assert false; return } }
-    assert !fast_rgba.data_is_flate && fast_rgba.png_predictor == 0u8 && fast_rgba.alpha.len() == 1
+    assert fast_rgba.data_is_flate && fast_rgba.alpha_is_flate && fast_rgba.png_predictor == 0u8
+    let color = try { zlib_decompress(fast_rgba.data.view_of())? } catch { PdfError { .. } => { assert false; return } }
+    let alpha = try { zlib_decompress(fast_rgba.alpha.view_of())? } catch { PdfError { .. } => { assert false; return } }
+    assert color == [10u8, 20u8, 30u8]
+    assert alpha == [128u8]
 }
 
 test "bmp 24-bit bottom-up and 32-bit top-down with alpha" {
@@ -916,7 +977,7 @@ test "equal image hashes cannot substitute other bytes or validate broken input"
     let cache = ImageCache.new()
     assert cache.register_named("icon", first.clone()) == 1
     // Simulate a collision without depending on a particular hash function.
-    cache.cached[0].hash = img_fnv1a_bytes(second.view_of())
+    cache.cached[0].hash = std.hash.xxh64(second, 0u64)
     assert cache.register_named("icon", second.clone()) == 1
     assert cache.cached_count() == 2
     let .Some(stub) = cache.lookup_named("icon", 2) else { assert false; return }
@@ -926,7 +987,7 @@ test "equal image hashes cannot substitute other bytes or validate broken input"
     assert rgb[0] == 4
     let corrupt = second.clone()
     corrupt[32] = corrupt[32] ^ 1u8
-    cache.cached[0].hash = img_fnv1a_bytes(corrupt.view_of())
+    cache.cached[0].hash = std.hash.xxh64(corrupt, 0u64)
     assert cache.register_named("icon", corrupt.clone()) < 0
     assert cache.register_named("icon", corrupt.clone()) < 0
     assert cache.named_count() == 1 && cache.cached_count() == 2

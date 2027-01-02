@@ -6,6 +6,7 @@ namespace bloodpdf
 // PDF vector DrawCommands (never rasterized).
 // ============================================================================
 
+@derive(Copy)
 pub struct SvgIntrinsicSize {
     pub width: f64
     pub height: f64
@@ -13,8 +14,7 @@ pub struct SvgIntrinsicSize {
     pub has_height: bool
     pub aspect_ratio: f64
     pub has_viewbox: bool = false
-    // The styles that a font-relative size was worked out with, if they hold at every size.
-    styled: Option<StyledTree> = .None
+    priv is_font_relative: bool = false
 }
 
 priv const SVG_KAPPA: f64 = 0.5522847498307936
@@ -1696,12 +1696,11 @@ pub fn svg_intrinsic_size(dom: DomTree, svg_node_id: u32, standalone: bool = fal
     let ws = svg_get_attr_ci(dom, svg_node_id, "width") ?? ""
     let hs = svg_get_attr_ci(dom, svg_node_id, "height") ?? ""
     let em = 16.0
-    let kept: Option<StyledTree> = .None
     let units = svg_lower_ascii("$ws $hs")
-    if units.contains("e") || units.contains("ch") {
+    let is_font_relative = units.contains("e") || units.contains("ch")
+    if is_font_relative {
         let styled = if standalone { svg_document_styles(dom, 0.0, 0.0) } else { empty_styled_tree() }
         em = svg_root_font_size(dom, svg_node_id, styled, standalone)
-        if standalone && !svg_styles_use_viewport(dom) { kept = .Some(move styled) }
     }
     let w_opt = svg_parse_length_pt(ws, em, dom.root_font_size)
     let h_opt = svg_parse_length_pt(hs, em, dom.root_font_size)
@@ -1736,7 +1735,7 @@ pub fn svg_intrinsic_size(dom: DomTree, svg_node_id: u32, standalone: bool = fal
     } else {
         2.0
     }
-    SvgIntrinsicSize { width: w, height: h, has_width: has_w, has_height: has_h, aspect_ratio: ratio, has_viewbox: has_vb, styled: move kept }
+    SvgIntrinsicSize { width: w, height: h, has_width: has_w, has_height: has_h, aspect_ratio: ratio, has_viewbox: has_vb, is_font_relative }
 }
 
 priv fn svg_viewbox_matrix(
@@ -3797,23 +3796,6 @@ priv fn svg_document_styles(dom: DomTree, w: f64, h: f64) -> StyledTree {
     compute_styles(dom, parse_stylesheet(css.into_str_lossy()), w, h)
 }
 
-// Whether the size an SVG image is drawn at can change its styles: by an at-rule or a viewport unit.
-priv fn svg_styles_use_viewport(dom: DomTree) -> bool {
-    for sheet in dom.styles { if svg_uses_viewport(sheet) { return true } }
-    svg_uses_viewport(dom.text_buf)
-}
-
-priv fn svg_uses_viewport(s: str) -> bool {
-    let last = 0u8
-    for i in 0..s.len() {
-        let c = str_byte(s, i)
-        // A "v" right after a number and before a letter.
-        if c == '@' || (last == 'v' && (c | 32u8) >= 'b') { return true }
-        last = if (c >= '0' && c <= '9') || c == '.' { '0' } else if last == '0' { c | 32u8 } else { 0u8 }
-    }
-    false
-}
-
 pub fn render_svg_with_resources(
     dom: DomTree,
     svg_node_id: u32,
@@ -3919,6 +3901,63 @@ priv fn draw_svg(
 // Lightweight Self-Contained SVG/XML Parser for data:image/svg+xml Strings
 // ============================================================================
 
+priv fn svg_has_rem(s: [u8]) -> bool {
+    for i in 2..s.len() {
+        if (s[i] | 32u8) == 'm' && (s[i - 1] | 32u8) == 'e' && (s[i - 2] | 32u8) == 'r' { return true }
+    }
+    false
+}
+
+// The tag that opens the root of an SVG document, when only an XML declaration, a doctype and comments come before it.
+priv fn svg_root_tag(source: str) -> Option<view str> {
+    let s: [u8] = source
+    let i: u64 = if s.len() >= 3 && s[0] == 0xEFu8 && s[1] == 0xBBu8 && s[2] == 0xBFu8 { 3 } else { 0 }
+    while i + 4 < s.len() {
+        if s[i] <= ' ' { i += 1; continue }
+        if s[i] != '<' { return .None }
+        if s[i + 1] == '?' || (s[i + 1] == '!' && s[i + 2] != '-') {
+            while i < s.len() && s[i] != '>' {
+                // An internal subset can hold anything.
+                if s[i] == '[' { return .None }
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        if s[i + 1] == '!' {
+            if s[i + 3] != '-' { return .None }
+            let end = i + 4
+            while end + 2 < s.len() && !(s[end] == '-' && s[end + 1] == '-' && s[end + 2] == '>') { end += 1 }
+            i = end + 3
+            continue
+        }
+        if (s[i + 1] | 32u8) != 's' || (s[i + 2] | 32u8) != 'v' || (s[i + 3] | 32u8) != 'g' || s[i + 4] > ' ' { return .None }
+        let quote = 0u8
+        for end in i + 4..s.len() {
+            let c = s[end]
+            if quote != 0u8 { if c == quote { quote = 0u8 } } else if c == '"' || c == '\'' { quote = c } else if c == '>' {
+                return .Some(source[i..end + 1])
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+// The size of an SVG document. A size in a font-relative unit counts from its styles, and no other size needs more than the root's tag.
+priv fn svg_source_size(source: str) -> Option<SvgIntrinsicSize> {
+    if svg_root_tag(source) is .Some(tag) {
+        let (dom, root_opt) = svg_parse_mini_dom(tag.clone())
+        if root_opt is .Some(root) {
+            let size = svg_intrinsic_size(dom, root, true)
+            if !size.is_font_relative { return .Some(move size) }
+        }
+    }
+    let (dom, root_opt) = svg_parse_mini_dom(source)
+    let .Some(root) = root_opt else { return .None }
+    .Some(svg_intrinsic_size(dom, root, true))
+}
+
 priv fn svg_parse_mini_dom(markup: str) -> (DomTree, Option<u32>) {
     let dom = parse_html(markup)
     let root_opt: Option<u32> = for i in 0..dom.nodes.len() {
@@ -3931,7 +3970,7 @@ priv fn svg_parse_mini_dom(markup: str) -> (DomTree, Option<u32>) {
     }
     if root_opt is .Some(root) {
         dom.svg_root = root
-        if svg_lower_ascii(markup).contains("rem") { dom.root_font_size = svg_root_font_size(dom, root, svg_document_styles(dom, 0.0, 0.0), true) }
+        if svg_has_rem(markup) { dom.root_font_size = svg_root_font_size(dom, root, svg_document_styles(dom, 0.0, 0.0), true) }
     }
     (dom, root_opt)
 }
