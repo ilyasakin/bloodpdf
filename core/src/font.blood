@@ -207,6 +207,7 @@ priv const STD14_W_IDX: [[u8; 224]; 6] = [
     ],
 ]
 
+@inline(never)
 pub fn std14_glyph_width(font: Standard14Font, cp: u32) -> u16 {
     if cp == 9 { return std14_glyph_width(font, 32) * 4 }
     if cp < 32 || is_format_ignorable_cp(cp) { return 0 }
@@ -1595,6 +1596,7 @@ priv const MAX_SINGLE_FONT_BYTES: u64 = 67_108_864u64 // 64 MiB
 priv const MAX_TOTAL_FONT_BYTES: u64 = 134_217_728u64 // 128 MiB
 
 // Decode WOFF 1.0 ("wOFF") container into a standard 4-byte-aligned TrueType SFNT byte buffer.
+@inline(never)
 priv fn decode_woff1_to_sfnt(b: [u8], max_sfnt: u64) -> Vec<u8> fails { PdfError } {
     if b.len() < 44 {
         fail PdfError { message: "WOFF data too short" }
@@ -1750,7 +1752,14 @@ priv fn parse_truetype_owned_bounded(move bytes: Vec<u8>, max_bytes: u64) -> Par
         fail PdfError { message: "TTF data too short" }
     }
     // A collection ('ttcf') lists its fonts after a 12-byte header. The first one is read.
-    let dir: u64 = if font_u32_be(b, 0) == 0x7474_6366u32 && b.len() >= 16 { font_u32_be(b, 12).to_u64() } else { 0 }
+    let dir: u64 = if font_u32_be(b, 0) == 0x7474_6366u32 {
+        if b.len() < 16 || font_u32_be(b, 8) == 0u32 {
+            fail PdfError { message: "empty or truncated font collection" }
+        }
+        font_u32_be(b, 12).to_u64()
+    } else {
+        0
+    }
     if dir + 12 > b.len() {
         fail PdfError { message: "truncated font collection" }
     }
@@ -2538,9 +2547,13 @@ pub fn ttf_raw_advance_width(ttf: ParsedTrueType, orig_gid: u16) -> u16 {
     if orig_gid == 0xFFFFu16 {
         return 0
     }
+    let g = orig_gid.to_u64()
+    if g < ttf.gid_adv_raw.len() {
+        return ttf.gid_adv_raw[g]
+    }
     let ng = ttf.num_glyphs.to_u64()
     let nhm = ttf.number_of_hmetrics.to_u64()
-    font_raw_hmtx_advance(ttf.raw_bytes.view_of(), ttf.hmtx_offset.to_u64(), nhm, ng, orig_gid.to_u64())
+    font_raw_hmtx_advance(ttf.raw_bytes.view_of(), ttf.hmtx_offset.to_u64(), nhm, ng, g)
 }
 
 pub fn ttf_raw_lsb(ttf: ParsedTrueType, orig_gid: u16) -> i16 {
@@ -3202,9 +3215,9 @@ priv fn font_build_subset_from_mapping(
 
     let maxp_rec = font_req_table(tv, font_tag(109, 97, 120, 112))?
     let maxp_len = maxp_rec.length.to_u64()
-    let maxp_buf = std.bytes.Bytes.with_capacity(maxp_len)
-    if ttf.cff.is_some() {
-        // CFF fonts have the short version, TrueType outlines need version 1.
+    let maxp_buf = std.bytes.Bytes.with_capacity(if maxp_len < 32 { 32u64 } else { maxp_len })
+    if ttf.cff.is_some() || maxp_len < 32 {
+        // CFF and bitmap-only fonts may have 6-byte maxp v0.5; TrueType outlines need 32-byte v1.0.
         for v in [1u16, 0u16, 0u16, max_points, max_contours, 0u16, 0u16, 2u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16] {
             maxp_buf.push_u16_be(v)
         }
@@ -3349,6 +3362,7 @@ pub fn build_to_unicode_cmap(entries: [GlyphUnicodeEntry]) -> str {
     build_to_unicode_cmap_with_seqs(entries, [])
 }
 
+@inline(never)
 priv fn build_to_unicode_cmap_with_seqs(entries: [GlyphUnicodeEntry], seqs: [str]) -> str {
     // Sort by GID ascending for determinism and exclude invalid Unicode values
     let sorted: Vec<GlyphUnicodeEntry> = Vec.with_capacity<GlyphUnicodeEntry>(entries.len())
@@ -4246,6 +4260,13 @@ pub fn FontRegistry.has_glyph(reg: FontRegistry, font_id: u32, cp: u32) -> bool 
     std14_unicode_to_winansi(cp).is_some()
 }
 
+priv fn font_has_text_vs(text: str, next_pos: u64) -> bool {
+    next_pos + 3 <= str_len(text)
+        && text.byte(next_pos) == 0xEFu8
+        && text.byte(next_pos + 1) == 0xB8u8
+        && text.byte(next_pos + 2) == 0x8Eu8
+}
+
 pub fn FontRegistry.text_all_in_font(reg: FontRegistry, font_id: u32, text: str) -> bool {
     let n = str_len(text)
     let pos: u64 = 0
@@ -4255,6 +4276,7 @@ pub fn FontRegistry.text_all_in_font(reg: FontRegistry, font_id: u32, text: str)
             return false
         }
         let all_print = reg.ttfs[idx].ttf.ascii_all_printable
+        let is_color = reg.ttfs[idx].color
         while pos < n {
             let b0 = text.byte(pos)
             if b0 < 0x80u8 {
@@ -4268,7 +4290,7 @@ pub fn FontRegistry.text_all_in_font(reg: FontRegistry, font_id: u32, text: str)
                 pos += 1
             } else {
                 let (cp, next_pos) = font_next_utf8_cp(text, pos)
-                if emoji_sequence_part(text, cp, next_pos) || reg.emoji_picture_font(cp).is_some() { return false }
+                if emoji_sequence_part(text, cp, next_pos) || (!is_color && !font_has_text_vs(text, next_pos) && reg.emoji_picture_font(cp).is_some()) { return false }
                 if !is_format_ignorable_cp(cp) && ttf_cmap_lookup(reg.ttfs[idx].ttf, cp) == 0u16 {
                     return false
                 }
@@ -4283,7 +4305,7 @@ pub fn FontRegistry.text_all_in_font(reg: FontRegistry, font_id: u32, text: str)
             pos += 1
         } else {
             let (cp, next_pos) = font_next_utf8_cp(text, pos)
-            if emoji_sequence_part(text, cp, next_pos) || reg.emoji_picture_font(cp).is_some() { return false }
+            if emoji_sequence_part(text, cp, next_pos) || (!font_has_text_vs(text, next_pos) && reg.emoji_picture_font(cp).is_some()) { return false }
             if cp >= 32 && !is_format_ignorable_cp(cp) && !reg.has_glyph(font_id, cp) {
                 return false
             }
@@ -4302,12 +4324,31 @@ pub fn FontRegistry.resolve_for_codepoint_with_primary(
     style: FontStyle,
     cp: u32,
 ) -> u32 {
-    if reg.emoji_picture_font(cp) is .Some(id) { return id }
-    if cp < 32 || is_format_ignorable_cp(cp) || reg.has_glyph(primary, cp) {
+    if cp < 32 || is_format_ignorable_cp(cp) {
+        return primary
+    }
+    let tv = reg.ttfs.view_of()
+    let primary_is_color = primary >= 14u32 && (primary - 14u32).to_u64() < tv.len() && tv[(primary - 14u32).to_u64()].color
+    if primary_is_color && reg.has_glyph(primary, cp) {
+        return primary
+    }
+    if reg.emoji_picture_font(cp) is .Some(id) {
+        for fi in 0..families.len() {
+            let raw = families[fi]
+            let (fs, fe) = font_clean_bounds(raw)
+            if fe <= fs || font_generic_kind_slice(raw, fs, fe) != 0u8 { continue }
+            if font_find_best_ttf_slice(tv, raw, fs, fe, 0u8, weight, style, cp) is .Some(cid) {
+                if cid >= 14u32 && tv[(cid - 14u32).to_u64()].color {
+                    return cid
+                }
+            }
+        }
+        return id
+    }
+    if reg.has_glyph(primary, cp) {
         return primary
     }
 
-    let tv = reg.ttfs.view_of()
     let winansi_ok = !(reg.forbid_std14 && !tv.is_empty()) && std14_unicode_to_winansi(cp).is_some()
     // Walk font_family stack in priority order for a registered TTF (or WinAnsi Standard 14) containing `cp`
     for i in 0..families.len() {
@@ -4323,12 +4364,11 @@ pub fn FontRegistry.resolve_for_codepoint_with_primary(
             }
             // A generic name registered as a family stands for that font alone, as in a browser.
             if font_find_best_ttf_slice(tv, raw, fs, fe, 0u8, weight, style, 0u32).is_some() { continue }
-            // Like Chrome on Linux, a fallback takes the regular face, which is then made bold or slanted.
-            if font_find_best_ttf_slice(tv, "", 0, 0, gk, 400u16, FontStyle.Normal, cp) is .Some(id) {
+            if font_find_best_ttf_slice(tv, "", 0, 0, gk, weight, style, cp) is .Some(id) {
                 return id
             }
             if gk == 2u8 {
-                if font_find_best_ttf_slice(tv, "", 0, 0, 3u8, 400u16, FontStyle.Normal, cp) is .Some(id) {
+                if font_find_best_ttf_slice(tv, "", 0, 0, 3u8, weight, style, cp) is .Some(id) {
                     return id
                 }
             }
@@ -4348,8 +4388,8 @@ pub fn FontRegistry.resolve_for_codepoint_with_primary(
         }
     }
 
-    // Last-resort fallback across any registered TTF that contains `cp`, also in the regular face
-    if font_find_best_ttf_slice(tv, "", 0, 0, 0u8, 400u16, FontStyle.Normal, cp) is .Some(id) {
+    // Last-resort fallback across any registered TTF that contains `cp`
+    if font_find_best_ttf_slice(tv, "", 0, 0, 0u8, weight, style, cp) is .Some(id) {
         return id
     }
     primary
@@ -4856,6 +4896,7 @@ priv fn ot_resolve_script_tag(b: [u8], ot_off: u64, ot_end: u64, v2_tag: u32, v1
     else { (dflt_tag, false) }
 }
 
+@inline(never)
 priv fn ot_collect_script_feat_lookups(
     b: [u8],
     gsub_off: u64,
@@ -5604,6 +5645,7 @@ priv fn ot_run_feats(
     ot_run_lookups(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, lookups.view_of(), req_mask, mut items)
 }
 
+@inline(never)
 priv fn ot_sync_marks(ttf: ParsedTrueType, b: [u8], gdef_off: u64, gdef_end: u64, mut items: Vec<ShapedGlyphItem>) {
     if gdef_off == 0 { return }
     for i in 0..items.len() {
@@ -6797,6 +6839,12 @@ priv fn gpos_read_mark_rec(b: [u8], arr_off: u64, mark_idx: u64, end: u64) -> Op
     .None
 }
 
+priv fn gpos_sat_i32(v: i64) -> i32 {
+    if v > 2147483647i64 { 2147483647i32 }
+    else if v < -2147483648i64 { -2147483647i32 - 1i32 }
+    else { v.to_i32() }
+}
+
 // OpenType GPOS Type 3 CursivePos ('curs') — exact HarfBuzz CursivePosFormat1 + chain propagation.
 // Enables diagonal cascading for Urdu Nastaliq (NotoNastaliq) and cursive Arabic/Syriac fonts!
 @inline(never)
@@ -6848,15 +6896,15 @@ priv fn gpos_apply_cursive(
                                         let ex_i = ex.to_i32(); let ey_i = ey.to_i32()
                                         let nx_i = nx.to_i32(); let ny_i = ny.to_i32()
                                         if is_rtl {
-                                            let d = ex_i + x_off[i]
-                                            adv[i] -= d
-                                            x_off[i] -= d
-                                            adv[j] = nx_i + x_off[j]
+                                            let d = ex_i.to_i64() + x_off[i].to_i64()
+                                            adv[i] = gpos_sat_i32(adv[i].to_i64() - d)
+                                            x_off[i] = gpos_sat_i32(x_off[i].to_i64() - d)
+                                            adv[j] = gpos_sat_i32(nx_i.to_i64() + x_off[j].to_i64())
                                         } else {
-                                            adv[i] = ex_i + x_off[i]
-                                            let d = nx_i + x_off[j]
-                                            adv[j] -= d
-                                            x_off[j] -= d
+                                            adv[i] = gpos_sat_i32(ex_i.to_i64() + x_off[i].to_i64())
+                                            let d = nx_i.to_i64() + x_off[j].to_i64()
+                                            adv[j] = gpos_sat_i32(adv[j].to_i64() - d)
+                                            x_off[j] = gpos_sat_i32(x_off[j].to_i64() - d)
                                         }
                                         if rtl_flag {
                                             y_off[i] = ny_i - ey_i
@@ -6905,7 +6953,7 @@ priv fn gpos_apply_cursive(
                 let ci = chain[k]
                 if parent[ci] >= 0 {
                     let pi = parent[ci].to_u64()
-                    y_off[ci] += y_off[pi]
+                    y_off[ci] = gpos_sat_i32(y_off[ci].to_i64() + y_off[pi].to_i64())
                 }
                 state[ci] = 2u8
             }
@@ -8717,6 +8765,7 @@ priv fn font_assign_alias_gid(mut entry: RegisteredTtf, orig_gid: u16, cp: u32, 
     ag
 }
 
+@inline(never)
 priv fn font_assign_subset_orig_gid_w(mut entry: RegisteredTtf, orig_gid: u16, cp: u32, adv_ov: u16) -> u16 {
     if orig_gid == 0u16 {
         entry.used = true

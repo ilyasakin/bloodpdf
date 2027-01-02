@@ -3015,3 +3015,48 @@ test "tagged streaming block document preserves pinned heading plus flushed and 
     assert engine_test_count_ascii(pdf, "/S /P ") == 200u32
     assert engine_test_count_ascii(pdf, "/Type /MCR ") == 201u32
 }
+
+test "emit_text_run skips zero-width or zero-height color_pictures to prevent singular CTM" {
+    let fonts = FontRegistry.new()
+    let sw = StreamingPdfWriter.new(false)
+    let enc = PageStreamEncoder.new()
+    let page_id = enc.begin_page_direct(mut sw, fonts)
+    let run = TextRun {
+        font_id: 0u32
+        x: 10.0
+        y: 20.0
+        color: Color.black()
+        font_size: 12.0
+        width: 12.0
+        letter_spacing: 0.0
+        word_spacing: 0.0
+        gids: []
+        text: "A"
+        color_pictures: [
+            (0x4000_0001u32, Rect { x: 10.0, y: 10.0, w: 0.0, h: 12.0 }),
+            (0x4000_0002u32, Rect { x: 10.0, y: 10.0, w: 12.0, h: 0.0 }),
+        ]
+    }
+    let cmds: Vec<DrawCommand> = [DrawCommand.DrawText { run: move run }]
+    enc.append_commands_direct(mut sw, 300.0, 200.0, mut cmds, false)
+    let _ = enc.finish_direct_into_sw(
+        mut sw,
+        page_id,
+        300.0,
+        200.0,
+        StreamedPageFlags { compressed: false, reserve_overlay: false, reserve_annots: false },
+    )
+    let font_res = fonts.finalize_resources()
+    let empty_imgs: Vec<DecodedImage> = []
+    let empty_outlines: Vec<OutlineEntry> = []
+    sw.write_trailer_and_eof(
+        DocumentMeta.default(),
+        font_res.view_of(),
+        mut empty_imgs,
+        empty_outlines.view_of(),
+    )
+    let pdf = sw.into_bytes()
+    assert !bytes_contains_ascii(pdf.view_of(), "0 0 0 12 ")
+    assert !bytes_contains_ascii(pdf.view_of(), "12 0 0 0 ")
+    assert !bytes_contains_ascii(pdf.view_of(), " Do\n")
+}

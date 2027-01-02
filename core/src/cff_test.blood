@@ -113,28 +113,34 @@ test "a cut or scrambled CFF font never traps, and a glyph it cannot read is rep
     assert reported
 }
 
-test "fallback text takes the regular face, whatever weight the text asks for" {
+test "fallback text preserves requested weight and style when matching faces exist" {
     let reg = FontRegistry.new()
     let data = try { decode_base64(CJK_OTF)? } catch { PdfError { .. } => { assert false; return } }
-    let ids: Vec<u32> = []
-    for weight in [700u16, 400u16] {
-        let id = try { reg.register_ttf(FontInput { family: "CJK", weight, style: FontStyle.Normal, data: data.clone() })? } catch { PdfError { .. } => { assert false; return } }
-        ids.push(id)
-    }
-    assert reg.resolve_for_codepoint_with_primary(0u32, ["Other"], 700u16, FontStyle.Normal, 0x738Bu32) == ids[1]
-    assert reg.needs_synthetic_bold(ids[1], 700u16)
-    assert reg.resolve_for_codepoint_with_primary(0u32, ["CJK"], 700u16, FontStyle.Normal, 0x738Bu32) == ids[0]
+    let bold_id = try { reg.register_ttf(FontInput { family: "CJK", weight: 700u16, style: FontStyle.Normal, data: data.clone() })? } catch { PdfError { .. } => { assert false; return } }
+    let reg_id = try { reg.register_ttf(FontInput { family: "CJK", weight: 400u16, style: FontStyle.Normal, data: data.clone() })? } catch { PdfError { .. } => { assert false; return } }
+    let italic_id = try { reg.register_ttf(FontInput { family: "CJK", weight: 400u16, style: FontStyle.Italic, data })? } catch { PdfError { .. } => { assert false; return } }
+    assert reg.resolve_for_codepoint_with_primary(0u32, ["Other"], 700u16, FontStyle.Normal, 0x738Bu32) == bold_id
+    assert !reg.needs_synthetic_bold(bold_id, 700u16)
+    assert reg.resolve_for_codepoint_with_primary(0u32, ["Other"], 400u16, FontStyle.Italic, 0x738Bu32) == italic_id
+    assert reg.resolve_for_codepoint_with_primary(0u32, ["Other"], 400u16, FontStyle.Normal, 0x738Bu32) == reg_id
+    assert reg.resolve_for_codepoint_with_primary(0u32, ["CJK"], 700u16, FontStyle.Normal, 0x738Bu32) == bold_id
 }
 
-test "a generic family also falls back to the regular face" {
+test "a generic family preserves requested weight and style on fallback, using regular only if absent" {
     let reg = FontRegistry.new()
     let data = try { decode_base64(CJK_OTF)? } catch { PdfError { .. } => { assert false; return } }
-    let ids: Vec<u32> = []
-    for weight in [700u16, 400u16] {
-        let id = try { reg.register_ttf(FontInput { family: "Some Sans", weight, style: FontStyle.Normal, data: data.clone() })? } catch { PdfError { .. } => { assert false; return } }
-        ids.push(id)
-    }
-    assert reg.resolve_for_codepoint_with_primary(0u32, ["Other", "sans-serif"], 700u16, FontStyle.Normal, 0x738Bu32) == ids[1]
+    let bold_id = try { reg.register_ttf(FontInput { family: "Some Sans", weight: 700u16, style: FontStyle.Normal, data: data.clone() })? } catch { PdfError { .. } => { assert false; return } }
+    let reg_id = try { reg.register_ttf(FontInput { family: "Some Sans", weight: 400u16, style: FontStyle.Normal, data: data.clone() })? } catch { PdfError { .. } => { assert false; return } }
+    let italic_id = try { reg.register_ttf(FontInput { family: "Some Sans", weight: 400u16, style: FontStyle.Italic, data: data.clone() })? } catch { PdfError { .. } => { assert false; return } }
+    assert reg.resolve_for_codepoint_with_primary(0u32, ["Other", "sans-serif"], 700u16, FontStyle.Normal, 0x738Bu32) == bold_id
+    assert reg.resolve_for_codepoint_with_primary(0u32, ["Other", "sans-serif"], 400u16, FontStyle.Italic, 0x738Bu32) == italic_id
+    assert reg.resolve_for_codepoint_with_primary(0u32, ["Other", "sans-serif"], 400u16, FontStyle.Normal, 0x738Bu32) == reg_id
+
+    // When only a regular face exists, bold/italic fallback still falls back to regular with synthetic styling.
+    let reg_only = FontRegistry.new()
+    let only_reg = try { reg_only.register_ttf(FontInput { family: "Only Regular Sans", weight: 400u16, style: FontStyle.Normal, data })? } catch { PdfError { .. } => { assert false; return } }
+    assert reg_only.resolve_for_codepoint_with_primary(0u32, ["Other", "sans-serif"], 700u16, FontStyle.Normal, 0x738Bu32) == only_reg
+    assert reg_only.needs_synthetic_bold(only_reg, 700u16)
 }
 
 // と and な of Noto Sans CJK JP (SIL Open Font License 1.1), which move closer together by 3% of the font size.
@@ -163,4 +169,106 @@ test "a generic name that is registered means that font, so the next family come
     assert reg.resolve_for_codepoint_with_primary(0u32, ["-apple-system", "Named"], 400u16, FontStyle.Normal, 0x738Bu32) == other
     let _ = try { reg.register_ttf(FontInput { family: "-apple-system", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf() })? } catch { PdfError { .. } => { assert false; return } }
     assert reg.resolve_for_codepoint_with_primary(0u32, ["-apple-system", "Named"], 400u16, FontStyle.Normal, 0x738Bu32) == named
+}
+
+test "CFF FDSelect format 3 with nRanges == 0 at EOF does not trap OOB" {
+    // Direct unit check: FDSelect Format 3 with nRanges=0 sitting in the last 5 bytes of the buffer.
+    // (fd_select=0 means absent in CffFont, so place FDSelect at offset 1 with end=6 == buf.len().)
+    let buf: Vec<u8> = [0u8, 3u8, 0u8, 0u8, 0u8, 4u8]
+    let f = CffFont { char_strings: 0u64, global_subrs: 0u64, fd_select: 1u64, local_subrs: [10u64], end: 6u64 }
+    assert cff_local_subrs_of(f, buf.view_of(), 0u64) == 0u64
+
+    // End-to-end OTF check: place CFF table last in the file, with FDSelect Format 3 nRanges=0 at exact EOF.
+    let bytes = try { decode_base64(CJK_OTF)? } catch { PdfError { .. } => { assert false; return } }
+    let cff_eof = std.bytes.Bytes.new()
+    // Header: major=1, minor=0, hdrSize=4, offSize=1
+    cff_eof.push_bytes([1u8, 0u8, 4u8, 1u8])
+    // Name INDEX (count=1, offSize=1, offs=[1, 2], data="A") -> 6 bytes (at 4..10)
+    cff_eof.push_bytes([0u8, 1u8, 1u8, 1u8, 2u8, 65u8])
+    // Top DICT INDEX (at 10..35): 1 dict (20 bytes) with CharStrings(17), FDArray(12 36), FDSelect(12 37).
+    // String INDEX (at 35..37): empty (count=0).
+    // Global Subr INDEX (at 37..39): empty (count=0).
+    // CharStrings INDEX (at 39..51): 4 empty glyphs ([14u8] = endchar).
+    // FDArray INDEX (at 51..56): 1 empty Font DICT.
+    // FDSelect (at 56..61): Format 3, nRanges=0, sentinel=4 at exact EOF.
+    cff_eof.push_bytes([0u8, 1u8, 1u8, 1u8, 21u8])
+    cff_eof.push_byte(29u8); cff_eof.push_u32_be(39u32); cff_eof.push_byte(17u8)
+    cff_eof.push_byte(29u8); cff_eof.push_u32_be(51u32); cff_eof.push_bytes([12u8, 36u8])
+    cff_eof.push_byte(29u8); cff_eof.push_u32_be(56u32); cff_eof.push_bytes([12u8, 37u8])
+    cff_eof.push_bytes([0u8, 0u8]) // String INDEX
+    cff_eof.push_bytes([0u8, 0u8]) // Global Subr INDEX
+    cff_eof.push_bytes([0u8, 4u8, 1u8, 1u8, 2u8, 3u8, 4u8, 5u8, 14u8, 14u8, 14u8, 14u8]) // CharStrings
+    cff_eof.push_bytes([0u8, 1u8, 1u8, 1u8, 1u8]) // FDArray (1 empty dict)
+    cff_eof.push_bytes([3u8, 0u8, 0u8, 0u8, 4u8]) // FDSelect fmt 3, nRanges=0 at exact EOF
+    let cff_eof_vec = cff_eof.into_vec()
+    // Append cff_eof_vec at the exact end of CJK_OTF and repoint its CFF table record to EOF.
+    let otf = bytes.clone()
+    let new_cff_off = otf.len().to_u32()
+    for x in cff_eof_vec.view_of() { otf.push(x) }
+    let n_tables = font_u16_be(otf.view_of(), 4u64).to_u64()
+    for ti in 0..n_tables {
+        let toff = 12u64 + ti * 16u64
+        if font_u32_be(otf.view_of(), toff) == 0x43464620u32 {
+            otf[toff + 8u64] = ((new_cff_off >> 24) & 0xFFu32).to_u8()
+            otf[toff + 9u64] = ((new_cff_off >> 16) & 0xFFu32).to_u8()
+            otf[toff + 10u64] = ((new_cff_off >> 8) & 0xFFu32).to_u8()
+            otf[toff + 11u64] = (new_cff_off & 0xFFu32).to_u8()
+            let nl = cff_eof_vec.len().to_u32()
+            otf[toff + 12u64] = ((nl >> 24) & 0xFFu32).to_u8()
+            otf[toff + 13u64] = ((nl >> 16) & 0xFFu32).to_u8()
+            otf[toff + 14u64] = ((nl >> 8) & 0xFFu32).to_u8()
+            otf[toff + 15u64] = (nl & 0xFFu32).to_u8()
+        }
+    }
+    let parsed = try { parse_truetype(otf)? } catch { PdfError { .. } => { assert false; return } }
+    assert ttf_glyph_path_1000(parsed, 1u16).is_some()
+}
+
+test "CFF DICT args cap, FDArray 256 cap, and TTC numFonts == 0 rejection" {
+    // 1. CFF DICT operand stack capped at 64 (65 operands before op 17 must be rejected).
+    let dict65 = std.bytes.Bytes.new()
+    for _ in 0..65u64 { dict65.push_byte(139u8) } // 139 - 139 = 0
+    dict65.push_byte(17u8) // CharStrings op
+    let d65 = dict65.into_vec()
+    assert cff_dict(d65.view_of(), CffRange { start: 0u64, end: d65.len() }, 17u32).is_empty()
+
+    // 64 operands is still accepted (within cap).
+    let dict64 = std.bytes.Bytes.new()
+    for _ in 0..64u64 { dict64.push_byte(139u8) }
+    dict64.push_byte(17u8)
+    let d64 = dict64.into_vec()
+    assert cff_dict(d64.view_of(), CffRange { start: 0u64, end: d64.len() }, 17u32).len() == 64u64
+
+    // 2. FDArray with 257 entries (> 256 CFF1 u8 limit) must fail parse_cff.
+    let cff257 = std.bytes.Bytes.new()
+    cff257.push_bytes([1u8, 0u8, 4u8, 1u8]) // header
+    cff257.push_bytes([0u8, 1u8, 1u8, 1u8, 2u8, 65u8]) // Name INDEX (4..10)
+    // Top DICT INDEX (10..28): CharStrings(17) at 32, FDArray(12 36) at 40 => 6 + 7 = 13 bytes
+    cff257.push_bytes([0u8, 1u8, 1u8, 1u8, 14u8])
+    cff257.push_byte(29u8); cff257.push_u32_be(32u32); cff257.push_byte(17u8)
+    cff257.push_byte(29u8); cff257.push_u32_be(40u32); cff257.push_bytes([12u8, 36u8])
+    cff257.push_bytes([0u8, 0u8]) // String INDEX (28..30)
+    cff257.push_bytes([0u8, 0u8]) // Global Subr INDEX (30..32)
+    cff257.push_bytes([0u8, 1u8, 1u8, 1u8, 2u8, 14u8]) // CharStrings (32..38) + 2B pad? Let's pad to 40
+    cff257.push_bytes([0u8, 0u8])
+    // FDArray INDEX at 40: count=257, offSize=1, 258 offsets all = 1 (aliased empty dicts)
+    cff257.push_u16_be(257u16)
+    cff257.push_byte(1u8)
+    for _ in 0..258u64 { cff257.push_byte(1u8) }
+    let cff257_vec = cff257.into_vec()
+    let rec = TtfTableRecord { tag: 0x43464620u32, checksum: 0u32, offset: 0u32, length: cff257_vec.len().to_u32() }
+    let fd_rejected = try {
+        let _ = parse_cff(cff257_vec.view_of(), rec, 1u64)?
+        false
+    } catch { PdfError { .. } => true }
+    assert fd_rejected
+
+    // 3. TTC with numFonts == 0 must be explicitly rejected even when bytes 12..16 point to a valid font header.
+    let ttc = try { decode_base64(CJK_TTC)? } catch { PdfError { .. } => { assert false; return } }
+    ttc[8] = 0u8; ttc[9] = 0u8; ttc[10] = 0u8; ttc[11] = 0u8
+    let ttc_rejected = try {
+        let _ = parse_truetype(ttc)?
+        false
+    } catch { PdfError { .. } => true }
+    assert ttc_rejected
 }

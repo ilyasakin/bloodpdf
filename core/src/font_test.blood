@@ -5415,3 +5415,40 @@ test "gpos cursive cycle between two lookups does not overflow i32" {
     gpos_apply_cursive(ttf, gpos_bytes.view_of(), 0u64, 0u64, refs.view_of(), false, mut items)
     assert items[0].has_gpos && items[1].has_gpos
 }
+
+test "gpos cursive long acyclic LTR chain saturates y_off in i64 without i32 overflow" {
+    let raw = font_test_build_synthetic_ttf()
+    let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => { assert false; return } }
+    // Single LTR (lflag=0) CursivePos Format 1 subtable covering glyph [1]:
+    //   exit=(0, 32767), entry=(0, -32768) => per-step y_off = 32767 - (-32768) = 65535.
+    // Over 33,000 consecutive glyphs, cumulative y_off = 32,999 * 65,535 > i32::MAX (2,147,483,647).
+    let gpos_buf = std.bytes.Bytes.new()
+    // 0: fmt=1, 2: covOff=10, 4: count=1, 6: rec0(entry=16, exit=22)
+    // 10: cov fmt=1, cnt=1, [1] (6 bytes -> 16)
+    // 16: entry anchor fmt=1, x=0, y=-32768 (0x8000) (6 bytes -> 22)
+    // 22: exit  anchor fmt=1, x=0, y=32767  (0x7FFF) (6 bytes -> 28)
+    gpos_buf.push_u16_be(1u16); gpos_buf.push_u16_be(10u16); gpos_buf.push_u16_be(1u16)
+    gpos_buf.push_u16_be(16u16); gpos_buf.push_u16_be(22u16)
+    gpos_buf.push_u16_be(1u16); gpos_buf.push_u16_be(1u16); gpos_buf.push_u16_be(1u16)
+    gpos_buf.push_u16_be(1u16); gpos_buf.push_u16_be(0u16); gpos_buf.push_u16_be(0x8000u16)
+    gpos_buf.push_u16_be(1u16); gpos_buf.push_u16_be(0u16); gpos_buf.push_u16_be(0x7FFFu16)
+    let gpos_bytes = gpos_buf.into_vec()
+    let g_end = gpos_bytes.len().to_u32()
+    let refs: Vec<GposCursRef> = [
+        GposCursRef {
+            lookup_idx: 0u16, lflag: 0u16, mfs: 0u16, min_gid: 1u16, max_gid: 1u16,
+            sub_off: 0u32, cov_off: 10u32, rec_cnt: 1u16, g_end
+        },
+    ]
+    let items: Vec<ShapedGlyphItem> = Vec.with_capacity<ShapedGlyphItem>(33000u64)
+    for _ in 0..33000u64 {
+        items.push(ShapedGlyphItem {
+            orig_gid: 1u16, to_uni_cp: 65u32, is_mark: false, is_space: false, has_gpos: false,
+            lig_comp_idx: 0u8, feat_mask: 0u8, x_off_1000: 0.0, y_off_1000: 0.0
+        })
+    }
+    gpos_apply_cursive(ttf, gpos_bytes.view_of(), 0u64, 0u64, refs.view_of(), false, mut items)
+    assert items[32999].has_gpos
+    let expected = (2147483647.0 * 1000.0 / ttf.units_per_em.to_f64()).to_f32()
+    assert items[32999].y_off_1000 == expected
+}

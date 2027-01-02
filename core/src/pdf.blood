@@ -568,7 +568,8 @@ priv struct SmaskCacheEntry {
 
 priv struct PdfWriter {
     sources: Vec<TagSource> = []
-    reserved_img_ids: Vec<u32> = []
+    reserved_img_keys: Vec<u32> = []
+    reserved_img_oids: Vec<u32> = []
     t3_buckets: Vec<Type3FontBucket> = []
     smask_cache: Vec<SmaskCacheEntry> = []
     objects: Vec<PdfObject>
@@ -588,19 +589,17 @@ priv fn pdf_alloc_id(mut w: PdfWriter) -> u32 {
     id
 }
 
+@inline(never)
 priv fn pdf_get_or_alloc_img_id(mut w: PdfWriter, img_id: u32) -> u32 {
-    let idx = img_id.to_u64()
-    let need = idx + 1u64
-    if w.reserved_img_ids.len() < need {
-        w.reserved_img_ids.reserve(need - w.reserved_img_ids.len())
-        while w.reserved_img_ids.len() < need {
-            w.reserved_img_ids.push(0u32)
+    for i in 0..w.reserved_img_keys.len() {
+        if w.reserved_img_keys[i] == img_id {
+            return w.reserved_img_oids[i]
         }
     }
-    if w.reserved_img_ids[idx] == 0u32 {
-        w.reserved_img_ids[idx] = pdf_alloc_id(mut w)
-    }
-    w.reserved_img_ids[idx]
+    let oid = pdf_alloc_id(mut w)
+    w.reserved_img_keys.push(img_id)
+    w.reserved_img_oids.push(oid)
+    oid
 }
 
 priv fn pdf_set_object(mut w: PdfWriter, id: u32, move body: Vec<u8>) -> () {
@@ -685,6 +684,7 @@ priv fn sort_widths(widths: [GlyphWidthEntry]) -> Vec<GlyphWidthEntry> {
     out
 }
 
+@inline(never)
 priv fn emit_font_resource(mut w: PdfWriter, font: PdfFontResource, compress: bool) -> u32 {
     if !font.is_truetype || font.ttf_bytes.is_empty() {
         let base_name = if !font.std14_name.is_empty() {
@@ -1013,6 +1013,7 @@ priv fn sample_stops_left(stops: [GradientStop], t: f64) -> Color {
 }
 
 // Normalizes stops into [0, 1] and expands repeating gradients across [0, max_t] (renormalized to [0, 1])
+@inline(never)
 priv fn expand_gradient_stops_range(stops: [GradientStop], repeating: bool, line_length: f64, max_t_in: f64) -> Vec<GradientStop> {
     let max_t = f64_max(1.0, max_t_in)
     let n = stops.len()
@@ -1435,6 +1436,7 @@ priv fn radial_repeat_reach(grad: RadialGradient, m: Matrix2D, r0: f64, rect: Re
     f64_min(reach, 64.0)
 }
 
+@inline(never)
 priv fn emit_radial_gradient_shading(
     mut w: PdfWriter,
     mut tr: PageResourceTracker,
@@ -3801,6 +3803,7 @@ priv fn remap_t3_code(local_code: u8, remap: [u8]) -> u8 {
     local_code
 }
 
+@inline(never)
 priv fn emit_type3_text_run(
     mut w: PdfWriter,
     mut tr: PageResourceTracker,
@@ -4215,7 +4218,11 @@ priv fn emit_text_run(
         for i in 0..run.color_layers.len() {
             emit_vector_path(mut w, mut tr, mut st.glyph_paint, run.color_layers[i], page_h)
         }
-        for (image_id, rect) in run.color_pictures { push_image(mut tr, mut st.glyph_paint, image_id, rect, page_h) }
+        for (image_id, rect) in run.color_pictures {
+            if rect.w > 0.0 && rect.h > 0.0 {
+                push_image(mut tr, mut st.glyph_paint, image_id, rect, page_h)
+            }
+        }
         if decorative { b_str(mut st.glyph_paint, "EMC\n") }
         if !st.in_text {
             s.push_bytes(st.glyph_paint.view_of())
@@ -4318,6 +4325,7 @@ priv fn emit_vector_path(
     emit_vector_path_pass(mut w, mut tr, mut s, path, page_h, true, true)
 }
 
+@inline(never)
 priv fn emit_vector_path_pass(
     mut w: PdfWriter,
     mut tr: PageResourceTracker,
@@ -4993,6 +5001,7 @@ priv fn find_group_end(cmds: [DrawCommand], start_after: u64, end_idx: u64, is_b
     j
 }
 
+@inline(never)
 priv fn emit_draw_commands_range(
     mut w: PdfWriter,
     mut tr: PageResourceTracker,
@@ -6114,6 +6123,7 @@ priv fn count_outline_descendants(nodes: [OutlineNode], idx: u64) -> u64 {
     total
 }
 
+@inline(never)
 priv fn emit_outlines_heights(
     mut w: PdfWriter,
     entries: [OutlineEntry],
@@ -6871,12 +6881,12 @@ priv fn sw_write_image_stream(mut sw: StreamingPdfWriter, id: u32, dict_inner: [
 }
 
 priv fn sw_alloc_img_obj_id(mut sw: StreamingPdfWriter, img_id: u32) -> u32 {
-    let idx = img_id.to_u64()
-    if idx < sw.w.reserved_img_ids.len() && sw.w.reserved_img_ids[idx] != 0u32 {
-        sw.w.reserved_img_ids[idx]
-    } else {
-        pdf_alloc_id(mut sw.w)
+    for i in 0..sw.w.reserved_img_keys.len() {
+        if sw.w.reserved_img_keys[i] == img_id {
+            return sw.w.reserved_img_oids[i]
+        }
     }
+    pdf_alloc_id(mut sw.w)
 }
 
 // An image XObject and its /SMask, written straight into the output. Same object numbers and
