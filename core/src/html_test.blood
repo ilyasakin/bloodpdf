@@ -1559,3 +1559,9 @@ test "html5 unsupported element warning flags and deduplication" {
     assert w2[0] == "external stylesheet skipped (inline CSS or pass options.css): s0.css"
     assert w2[7] == "external stylesheet skipped (inline CSS or pass options.css): s7.css"
 }
+
+test "html_find_closing_raw_tag survives utf8 straddling candidate slice" {
+    let html = "<script></scripé</script><p>ok</p>"
+    let tree = parse_html(html)
+    assert tree.nodes.len() > 0
+}

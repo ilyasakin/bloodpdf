@@ -5328,3 +5328,10 @@ test "svg inherited properties respect all initial unset revert" {
     assert found
 }
 
+
+test "css_resolve_var_core survives utf8 straddling var( slice" {
+    let html = "<!doctype html><html><head><style>:root { --c: red; } p { color: varé var(--c); }</style></head><body><p id=x>hi</p></body></html>"
+    let tree = parse_html(html)
+    let _ = compute_styles(tree, parse_stylesheet(":root { --c: red; } p { content: varé var(--c); }"), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_find_id(tree, "x") > 0
+}

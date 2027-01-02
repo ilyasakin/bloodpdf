@@ -3030,7 +3030,7 @@ priv fn css_resolve_var_core(
             continue
         }
         let prev_is_ident = i > 0 && (std.text.is_ascii_alnum(str_byte(raw, i - 1)) || str_byte(raw, i - 1) == '-' || str_byte(raw, i - 1) == '_')
-        if !prev_is_ident && i + 4 <= n && std.text.eq_ignore_ascii_case(css_slice(raw, i, i + 4), "var(") {
+        if !prev_is_ident && i + 4 <= n && str_matches_ascii_ci_at(raw, i, "var(") {
             let start = i + 4
             let j = start
             let paren: i32 = 1
