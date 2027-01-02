@@ -6406,6 +6406,29 @@ test "nested columns lay out each item once and keep order and negative margins"
     assert lt_approx(lt_must_id(lo, "up").rect.y, pulled.y - 18.0, 0.01)
 }
 
+test "a flex item is as wide as content that is nested too deep to measure from the outside" {
+    // Measured from the outer section, the text is left out: too deep below it, or in a grid that is.
+    for (depth, inner) in [(49u32, "Wide"), (31u32, "<article style='display:grid'>Wide</article>")] {
+        let html = "<style>section{display:flex}</style><section><section>"
+        for _ in 0..depth { html.push("<div>") }
+        html.push(inner)
+        for _ in 0..depth { html.push("</div>") }
+        html.push("<div>mark</div></section></section>")
+        let lo = lt_run_layout(html, 600.0, 600.0)
+        let wide = lt_run_with(lo, "Wide")
+        assert wide.width > 20.0 && lt_run_with(lo, "mark").x >= wide.x + wide.width - 0.01
+    }
+}
+
+test "a width measured from near by isn't used from so far outside that content is left out" {
+    // From the page, the inner grid is nested too deep to be measured, and the text beside it gets the room.
+    let html = "<section style='display:flex'><div style='display:flex;flex-direction:column'><div style='display:grid;grid-template-columns:1fr auto'>wide text here"
+    for i in 0..33 { html.push(if i == 15 { "<div style='width:80%'>" } else if i == 24 { "<div style='display:flex'>" } else if i == 32 { "<div style='display:grid'>" } else { "<div>" }) }
+    html.push("To be")
+    let lo = lt_run_layout(html, 600.0, 600.0)
+    assert lt_run_with(lo, "wide").y == lt_run_with(lo, "here").y
+}
+
 test "shrink-to-fit boxes keep inline margins in millimetres on one line" {
     // 1mm is not a whole layout unit. The measured and the laid-out line must round it alike.
     let html = """

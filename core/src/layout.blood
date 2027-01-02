@@ -225,6 +225,33 @@ priv struct IntrinsicWidths {
     trailing_break: bool = false
 }
 
+// Which element was measured, with its id and whether its own width was left out, and with which style.
+@derive(Copy, Eq)
+priv struct MeasuredKey {
+    key: u32 = DOM_NONE
+    sid: u32 = 0u32
+    epoch: u32 = 0u32
+}
+
+priv struct MeasuredWidths {
+    // How deep a measurement can be at this element without leaving out content below it.
+    deepest: std.cell.Cell<u32>
+    of: std.cell.Cell<MeasuredKey>
+    widths: std.cell.Cell<IntrinsicWidths>
+}
+
+// Nested flex and grid containers ask for the same widths at every level, for the content of each item again. Measuring
+// doesn't change the layout, so it is the slots that can be set through a read of the state.
+priv const MAX_WIDTH_SLOTS: u64 = 1024u64
+
+priv fn width_slots(nodes: u64) -> Vec<MeasuredWidths> {
+    let n: u64 = 16u64
+    while n < nodes * 2u64 && n < MAX_WIDTH_SLOTS { n = n * 2u64 }
+    let slots: Vec<MeasuredWidths> = Vec.with_capacity(n)
+    for _ in 0..n { slots.push(MeasuredWidths { deepest: std.cell.Cell.new(0u32), of: std.cell.Cell.new(MeasuredKey {}), widths: std.cell.Cell.new(IntrinsicWidths { min_w: 0.0, max_w: 0.0 }) }) }
+    move slots
+}
+
 priv fn atomic_intrinsic(min_w: f64, max_w: f64) -> IntrinsicWidths {
     IntrinsicWidths { min_w, max_w, first_w: min_w, last_w: 0.0, unbroken: false, leading_break: true }
 }
@@ -369,6 +396,12 @@ priv struct LayoutState {
     flex_depth: u32 = 0u32
     measured: Map<u32, u32> = Map.new<u32, u32>()
     measurements: Vec<Vec<ColumnItemHeight>> = []
+    // Widths by element, kept from the first flex or grid container on. They count as long as no style changed since.
+    widths: Vec<MeasuredWidths> = []
+    style_epoch: u32 = 0u32
+    // How many levels deeper the widths being measured would still be the same. Below zero they count only here:
+    // content nested too deep was left out, or generated content depends on counters, which go on counting.
+    levels_left: std.cell.Cell<i32> = std.cell.Cell.new(0i32)
     // How many flex items around this one are laid out twice for the container queries in them.
     twice_depth: u32 = 0u32
     line_clamp_remaining: i32 = -1i32
@@ -1775,6 +1808,7 @@ priv fn enter_node(mut state: LayoutState, node_id: u32, sid: u32, cw: f64, ch_o
         restyle_subtree_for_containers(
             state.dom, mut state.styled, node_id, state.active_containers.view_of(), state.viewport_w, state.viewport_h
         )
+        state.style_epoch += 1u32
     }
     (is_container, counters_enter_node(mut state, state.styled.pool.styles[sid.to_u64()], node_id))
 }
@@ -2590,6 +2624,7 @@ priv fn eval_pseudo_content_ro(state: LayoutState, ps: ComputedStyle, tokens: [C
     let out = ""
     let qd = state.quote_depth
     for i in 0..tokens.len() {
+        if !(tokens[i] is ContentToken.Text { .. } || tokens[i] is ContentToken.Attr { .. }) { state.levels_left.set(-1i32) }
         eval_pseudo_token_common(state, ps, tokens[i], node_id, false, true, mut qd, mut out)
     }
     out
@@ -3626,6 +3661,7 @@ priv fn measure_node_intrinsic_impl(
     depth: u32,
     ignore_self_width: bool,
 ) -> IntrinsicWidths {
+    state.levels_left.set(std.num.min(state.levels_left.get(), 48i32 - depth.to_i32()))
     if depth > 48u32 {
         return IntrinsicWidths { min_w: 0.0, max_w: 0.0, unbroken: true }
     }
@@ -3649,7 +3685,39 @@ priv fn measure_node_intrinsic_impl(
     if s.display == Display.None || (depth > 0u32 && (s.position == Position.Absolute || s.position == Position.Fixed)) {
         return IntrinsicWidths { min_w: 0.0, max_w: 0.0, unbroken: true }
     }
+    if state.widths.is_empty() { return measure_element_intrinsic(state, fonts, node_id, depth, ignore_self_width) }
+    let key = node_id * 2u32 + (if ignore_self_width { 1u32 } else { 0u32 })
+    let slot = key.to_u64() & (state.widths.len() - 1u64)
+    let of = MeasuredKey { key, sid, epoch: state.style_epoch }
+    let around = state.levels_left.get()
+    if state.widths[slot].of.get() == of && depth <= state.widths[slot].deepest.get() {
+        state.levels_left.set(std.num.min(around, (state.widths[slot].deepest.get() - depth).to_i32()))
+        return state.widths[slot].widths.get()
+    }
+    state.levels_left.set(48i32 - depth.to_i32())
+    let widths = measure_element_intrinsic(state, fonts, node_id, depth, ignore_self_width)
+    let left = state.levels_left.get()
+    if left >= 0i32 {
+        state.widths[slot].of.set(of)
+        state.widths[slot].deepest.set(depth + left.to_u32())
+        state.widths[slot].widths.set(widths)
+    }
+    state.levels_left.set(std.num.min(around, left))
+    widths
+}
 
+@inline(never)
+priv fn measure_element_intrinsic(
+    state: LayoutState,
+    fonts: FontRegistry,
+    node_id: u32,
+    depth: u32,
+    ignore_self_width: bool,
+) -> IntrinsicWidths {
+    let node = state.dom.nodes[node_id.to_u64()]
+    let tag = state.dom.node_tag(node_id)
+    let sid = state.styled.node_style_id(node_id)
+    let s = state.styled.pool.styles[sid.to_u64()]
     let pad = resolve_padding(s, 0.0)
     let border = resolve_border(s)
     let margin = resolve_margin(s, 0.0)
@@ -15474,6 +15542,7 @@ priv fn push_block_frame_or_leaf(
     let resolved_sid = resolve_flow_length_exprs(mut state, orig_sid, avail_w, avail_h)
     if resolved_sid != orig_sid {
         state.styled.node_style[node_id.to_u64()] = resolved_sid
+        state.style_epoch += 1u32
     }
     let setup = compute_block_setup(state, fonts, node_id, avail_w, avail_h, forced_outer_w, forced_outer_h, !parent_floats.is_empty())
     let href = effective_href(state.dom, node_id, inherited_href)
@@ -16733,6 +16802,7 @@ priv fn drop_indefinite_pct_height(mut state: LayoutState, node_id: u32) -> () {
     }
     if state.grid_item_depth > 0u32 { state.dropped_pct.push((node_id, sid)) }
     state.styled.node_style[node_id.to_u64()] = style_without_pct_height(mut state, sid, false)
+    state.style_epoch += 1u32
 }
 
 // Past LAYOUT_STACK_LIMIT, content is laid out as plain blocks, so that it is printed without
@@ -16779,12 +16849,14 @@ priv fn flatten_deep_box(mut state: LayoutState, node_id: u32, in_flow: bool = f
     state.flattened.push((node_id, sid))
     state.flattened_running = state.flattened_running || state.in_running_layout
     state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move st)
+    state.style_epoch += 1u32
 }
 
 priv fn restore_flattened(mut state: LayoutState, mark: u64) -> () {
     while state.flattened.len() > mark {
         let (node_id, sid) = state.flattened[state.flattened.len() - 1u64]
         state.styled.node_style[node_id.to_u64()] = sid
+        state.style_epoch += 1u32
         state.flattened.truncate(state.flattened.len() - 1u64)
     }
 }
@@ -17555,6 +17627,7 @@ priv fn layout_flex_box(
     state.layout_depth = state.layout_depth + 1u32
     state.layout_stack += FLEX_STACK
     state.flex_depth += 1u32
+    if state.widths.is_empty() { state.widths = width_slots(state.dom.nodes.len()) }
     let b = layout_flex_box_impl(mut state, mut fonts, node_id, avail_w, avail_h, inherited_href, forced_outer_w, forced_outer_h)
     leave_flex_box(mut state)
     state.layout_stack -= FLEX_STACK
@@ -18390,6 +18463,7 @@ priv fn layout_flex_box_impl(
         let resolved_csid = resolve_flow_length_exprs_axis(mut state, csid, cw, child_avail_h, !is_row)
         if resolved_csid != csid {
             state.styled.node_style[cid.to_u64()] = resolved_csid
+            state.style_epoch += 1u32
             csid = resolved_csid
         }
         let cs = state.styled.pool.styles[csid.to_u64()].clone()
@@ -21209,6 +21283,7 @@ priv fn measure_grid_intrinsic(
     ignore_self_width: bool,
     depth: u32,
 ) -> IntrinsicWidths {
+    state.levels_left.set(std.num.min(state.levels_left.get(), 31i32 - depth.to_i32()))
     if depth >= 32u32 {
         return IntrinsicWidths { min_w: h_chrome + h_margin, max_w: h_chrome + h_margin }
     }
@@ -21468,6 +21543,7 @@ priv fn layout_grid_box(
     }
     state.layout_depth = state.layout_depth + 1u32
     state.layout_stack += GRID_STACK
+    if state.widths.is_empty() { state.widths = width_slots(state.dom.nodes.len()) }
     let b = layout_grid_box_impl(mut state, mut fonts, node_id, avail_w, avail_h, inherited_href, forced_outer_w, forced_outer_h)
     state.layout_stack -= GRID_STACK
     state.layout_depth = state.layout_depth - 1u32
@@ -21988,6 +22064,7 @@ priv fn layout_grid_box_impl(
     for i in dropped_mark..state.dropped_pct.len() {
         let (id, sid) = state.dropped_pct[i]
         state.styled.node_style[id.to_u64()] = sid
+        state.style_epoch += 1u32
     }
     state.dropped_pct.truncate(dropped_mark)
 
@@ -28923,6 +29000,7 @@ priv fn layout_anonymous_block_into(
     if prev == DOM_NONE { state.dom.nodes[parent_id.to_u64()].first_child = first } else { state.dom.nodes[prev.to_u64()].next_sibling = first }
     state.dom.nodes[last.to_u64()].next_sibling = end
     state.dom.nodes.truncate(node_id)
+    state.style_epoch += 1u32
     state.styled.node_style.truncate(node_id)
     if out.len() == first_new { return }
     let own = ""
@@ -29842,6 +29920,7 @@ priv fn layout_element_push_non_block(
     let sid = resolve_flow_length_exprs(mut state, orig_sid, eff_w, eff_h)
     if sid != orig_sid {
         state.styled.node_style[node_id.to_u64()] = sid
+        state.style_epoch += 1u32
     }
     let disp = state.styled.pool.styles[sid.to_u64()].display
     match disp {
@@ -29895,6 +29974,7 @@ priv fn layout_element_into_floats(
     let sid = resolve_flow_length_exprs(mut state, orig_sid, eff_w, eff_h)
     if sid != orig_sid {
         state.styled.node_style[idx] = sid
+        state.style_epoch += 1u32
     }
     let disp = state.styled.pool.styles[sid.to_u64()].display
     if !is_special
@@ -29911,6 +29991,7 @@ priv fn layout_element_into_floats(
     }
     if sid != orig_sid {
         state.styled.node_style[idx] = orig_sid
+        state.style_epoch += 1u32
     }
     restore_flattened(mut state, flattened_mark)
 }
