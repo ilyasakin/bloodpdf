@@ -169,3 +169,17 @@ jobs:
       - name: Run E2E CLI, Wasm, Preset & Security tests
         run: |
           node scripts/test-e2e.mjs
+
+      - name: Run Python SDK tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/bloodpdf-venv"
+          "$RUNNER_TEMP/bloodpdf-venv/bin/python" -m pip install "wasmtime>=22.0.0"
+          "$RUNNER_TEMP/bloodpdf-venv/bin/python" -m unittest discover -s sdk/python/tests -v
+
+      - name: Run .NET SDK tests
+        run: |
+          dotnet test sdk/dotnet/BloodPdf.sln
+
+      - name: Run Chrome visual parity gate
+        run: |
+          node scripts/chrome-parity.mjs --ci
