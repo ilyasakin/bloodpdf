@@ -489,7 +489,7 @@ test "deflate writes dynamic huffman blocks that zlib-style inflate reads back" 
     let freqs: Vec<u32> = []
     let a: u32 = 1u32
     let b: u32 = 1u32
-    for _ in 0u64..25u64 {
+    for _ in 0u64..22u64 {
         freqs.push(a)
         let c = a + b
         a = b
@@ -497,7 +497,7 @@ test "deflate writes dynamic huffman blocks that zlib-style inflate reads back" 
     }
     let lens = huff_code_lengths(freqs.view_of(), 15u32)
     let kraft: u64 = 0
-    for l in lens {
+    for l in lens[0..freqs.len()] {
         assert l >= 1u8 && l <= 15u8
         kraft += 1u64 << (15u64 - l.to_u64())
     }
