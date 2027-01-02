@@ -678,13 +678,13 @@ test "pdf shading type 2 linear gradients two stop multi stop and single stop fa
             PathOp.Close
         ]
         fill_color: .None
-        fill_gradient: .Some(LinearGradient {
+        fill_gradient: .Some(Box.new(LinearGradient {
             angle_deg: 90.0
             stops: [
                 GradientStop { offset: 0.0, color: Color.black() }
                 GradientStop { offset: 1.0, color: Color.white() }
             ]
-        })
+        }))
         fill_rule: FillRule.EvenOdd
         stroke_color: .None
         stroke_width: 0.0
@@ -1310,14 +1310,14 @@ test "pdf radial gradient shading type 3 circular elliptical repeating and path 
         dash_offset: 0.0
         fill_opacity: 1.0
         stroke_opacity: 1.0
-        fill_radial_gradient: .Some(RadialGradient {
+        fill_radial_gradient: .Some(Box.new(RadialGradient {
             cx: 0.5, cy: 0.5, rx: 0.5, ry: 0.5, fx: 0.5, fy: 0.5, r0: 0.0
             is_pct: true, repeating: false
             stops: [
                 GradientStop { offset: 0.0, color: Color.rgb(255, 200, 0) }
                 GradientStop { offset: 1.0, color: Color.rgb(200, 0, 0) }
             ]
-        })
+        }))
     }
     let page = PageDisplayList {
         width: 500.0
@@ -1326,12 +1326,12 @@ test "pdf radial gradient shading type 3 circular elliptical repeating and path 
             DrawCommand.FillRadialGradient {
                 rect: Rect { x: 20.0, y: 20.0, w: 100.0, h: 100.0 }
                 radii: CornerRadii.uniform(10.0)
-                gradient: move circ_grad
+                gradient: Box.new(move circ_grad)
             }
             DrawCommand.FillRadialGradient {
                 rect: Rect { x: 140.0, y: 20.0, w: 200.0, h: 100.0 }
                 radii: CornerRadii.zero()
-                gradient: move ellip_grad
+                gradient: Box.new(move ellip_grad)
             }
             DrawCommand.FillLinearGradient {
                 rect: Rect { x: 20.0, y: 140.0, w: 200.0, h: 40.0 }
@@ -1341,7 +1341,7 @@ test "pdf radial gradient shading type 3 circular elliptical repeating and path 
             DrawCommand.FillRadialGradient {
                 rect: Rect { x: 240.0, y: 140.0, w: 100.0, h: 100.0 }
                 radii: CornerRadii.zero()
-                gradient: move rep_rad
+                gradient: Box.new(move rep_rad)
             }
             DrawCommand.DrawPath { path: move vp_rad }
         ]
@@ -1405,7 +1405,7 @@ test "pdf gradient stop alpha uniform extgstate and varying luminosity smask" {
             DrawCommand.FillRadialGradient {
                 rect: Rect { x: 20.0, y: 140.0, w: 100.0, h: 100.0 }
                 radii: CornerRadii.zero()
-                gradient: move varying_alpha_rad
+                gradient: Box.new(move varying_alpha_rad)
             }
         ]
         links: []
@@ -1608,7 +1608,7 @@ priv fn build_wave2_edge_doc() -> PdfDocument {
             DrawCommand.FillRadialGradient {
                 rect: Rect { x: 20.0, y: 100.0, w: 200.0, h: 100.0 }
                 radii: CornerRadii.elliptical(12.0, 12.0, 12.0, 12.0, 6.0, 6.0, 6.0, 6.0)
-                gradient: move ellip_alpha_rad
+                gradient: Box.new(move ellip_alpha_rad)
             }
             // Vertical double line (offset along X normal: x=300 -> x=298 and x=302)
             DrawCommand.DrawLine {
@@ -1932,7 +1932,7 @@ test "pdf shading pattern stroke and stroked text rendering modes" {
         dash_offset: 1.0
         fill_opacity: 1.0
         stroke_opacity: 0.8
-        stroke_gradient: .Some(LinearGradient {
+        stroke_gradient: .Some(Box.new(LinearGradient {
             angle_deg: 90.0
             stops: [
                 GradientStop { offset: 0.0, color: Color.rgb(255, 0, 0) }
@@ -1943,7 +1943,7 @@ test "pdf shading pattern stroke and stroked text rendering modes" {
             y1: 20.0
             x2: 190.0
             y2: 20.0
-        })
+        }))
     }
     let vp_rad = VectorPath {
         ops: [PathOp.MoveTo { x: 20.0, y: 50.0 }, PathOp.LineTo { x: 180.0, y: 90.0 }]
@@ -1958,14 +1958,14 @@ test "pdf shading pattern stroke and stroked text rendering modes" {
         dash_offset: 0.0
         fill_opacity: 1.0
         stroke_opacity: 1.0
-        stroke_radial_gradient: .Some(RadialGradient {
+        stroke_radial_gradient: .Some(Box.new(RadialGradient {
             cx: 0.5, cy: 0.5, rx: 0.5, ry: 0.25, fx: 0.5, fy: 0.5, r0: 0.0,
             is_pct: true, repeating: false,
             stops: [
                 GradientStop { offset: 0.0, color: Color.rgb(255, 255, 0) }
                 GradientStop { offset: 1.0, color: Color.rgb(0, 128, 0) }
             ]
-        })
+        }))
     }
     let run_stroke_only = TextRun {
         x: 20.0, y: 140.0, font_id: 1u32, font_size: 24.0,
@@ -2068,8 +2068,8 @@ test "r2 wave5 pdf blend-mode opacity-bbox premul-gradients radial-focal repeati
         DrawCommand.EndOpacityGroup
         DrawCommand.RestoreState
         DrawCommand.FillLinearGradient { rect: Rect { x: 10.0, y: 60.0, w: 100.0, h: 30.0 }, radii: CornerRadii.zero(), gradient: move premul_lin }
-        DrawCommand.FillRadialGradient { rect: Rect { x: 20.0, y: 100.0, w: 200.0, h: 100.0 }, radii: CornerRadii.zero(), gradient: move css_rad_expl }
-        DrawCommand.FillRadialGradient { rect: Rect { x: 20.0, y: 200.0, w: 210.0, h: 150.0 }, radii: CornerRadii.zero(), gradient: move rep_rad_cs }
+        DrawCommand.FillRadialGradient { rect: Rect { x: 20.0, y: 100.0, w: 200.0, h: 100.0 }, radii: CornerRadii.zero(), gradient: Box.new(move css_rad_expl) }
+        DrawCommand.FillRadialGradient { rect: Rect { x: 20.0, y: 200.0, w: 210.0, h: 150.0 }, radii: CornerRadii.zero(), gradient: Box.new(move rep_rad_cs) }
         DrawCommand.FillLinearGradient { rect: Rect { x: 10.0, y: 360.0, w: 100.0, h: 30.0 }, radii: CornerRadii.zero(), gradient: move zero_period_lin }
     ]
     let doc = PdfDocument {
@@ -2264,7 +2264,7 @@ priv fn reg180_make_synth_bold_run(mut fonts: FontRegistry, fid: u32, text: str,
     let run = fonts.shape_run(fid, text, 14.0, Color.black(), x, y, 0.0, 0.0)
     run.synthetic_bold = true
     paint_color_glyphs(fonts, mut run)
-    assert !run.t3_glyphs.is_empty()
+    assert !test_type3_glyphs(run).is_empty()
     run
 }
 
@@ -3032,10 +3032,13 @@ test "emit_text_run skips zero-width or zero-height color_pictures to prevent si
         word_spacing: 0.0
         gids: []
         text: "A"
-        color_pictures: [
-            (0x4000_0001u32, Rect { x: 10.0, y: 10.0, w: 0.0, h: 12.0 }),
-            (0x4000_0002u32, Rect { x: 10.0, y: 10.0, w: 12.0, h: 0.0 }),
-        ]
+        painted: .Some(Box.new(PaintedGlyphs {
+            color_glyphs: [true]
+            color_pictures: [
+                (0x4000_0001u32, Rect { x: 10.0, y: 10.0, w: 0.0, h: 12.0 }),
+                (0x4000_0002u32, Rect { x: 10.0, y: 10.0, w: 12.0, h: 0.0 }),
+            ]
+        }))
     }
     let cmds: Vec<DrawCommand> = [DrawCommand.DrawText { run: move run }]
     enc.append_commands_direct(mut sw, 300.0, 200.0, mut cmds, false)

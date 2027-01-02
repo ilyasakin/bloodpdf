@@ -1,5 +1,9 @@
 namespace bloodpdf
 
+priv fn test_type3_glyphs(run: TextRun) -> Vec<Type3GlyphDef> {
+    if run.painted is .Some(p) { p.view().t3_glyphs.clone() } else { [] }
+}
+
 priv fn test_color_font(last_paint: u8) -> Vec<u8> {
     let raw = font_test_build_synthetic_ttf()
     let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => return [] }
@@ -241,12 +245,12 @@ test "test_reg180_type3_require_unicode_emits_zwsp_for_unmapped_glyph" {
     let run_req = reg.shape_run(fid, "कि", 14.0, Color.black(), 10.0, 40.0, 0.0, 0.0)
     run_req.synthetic_bold = true
     assert paint_synthetic_bold_glyphs(reg, mut run_req)
-    assert run_req.t3_glyphs.len() == 2u64
-    assert run_req.t3_glyphs[1].unicode == 0x200Bu32
+    assert test_type3_glyphs(run_req).len() == 2u64
+    assert test_type3_glyphs(run_req)[1].unicode == 0x200Bu32
 
     // Verify uncompressed Type3 /ToUnicode CMap emits <02> <200B>
     let w_req = pdf_writer_new()
-    let _ = emit_type3_synth_font(mut w_req, run_req.t3_glyphs.view_of(), false)
+    let _ = emit_type3_synth_font(mut w_req, test_type3_glyphs(run_req).view_of(), false)
     let saw_zwsp = false
     for obj in w_req.objects {
         if engine_test_bytes_contains_ascii(obj.body.view_of(), "<02> <200B>\n") {
@@ -260,11 +264,11 @@ test "test_reg180_type3_require_unicode_emits_zwsp_for_unmapped_glyph" {
     let run_no_req = reg.shape_run(fid, "कि", 14.0, Color.black(), 10.0, 40.0, 0.0, 0.0)
     run_no_req.synthetic_bold = true
     assert paint_synthetic_bold_glyphs(reg, mut run_no_req)
-    assert run_no_req.t3_glyphs.len() == 2u64
-    assert run_no_req.t3_glyphs[1].unicode == 0u32
+    assert test_type3_glyphs(run_no_req).len() == 2u64
+    assert test_type3_glyphs(run_no_req)[1].unicode == 0u32
 
     let w_no_req = pdf_writer_new()
-    let _ = emit_type3_synth_font(mut w_no_req, run_no_req.t3_glyphs.view_of(), false)
+    let _ = emit_type3_synth_font(mut w_no_req, test_type3_glyphs(run_no_req).view_of(), false)
     for obj in w_no_req.objects {
         assert !engine_test_bytes_contains_ascii(obj.body.view_of(), "<02> <200B>\n")
     }
@@ -316,8 +320,8 @@ test "test_reg180_type3_synthetic_bold_d1_bbox_pad_covers_miter_joins" {
     let run = reg.shape_run(fid, "A", 14.0, Color.black(), 10.0, 40.0, 0.0, 0.0)
     run.synthetic_bold = true
     assert paint_synthetic_bold_glyphs(reg, mut run)
-    assert run.t3_glyphs.len() == 1u64
-    let g = run.t3_glyphs[0]
+    assert test_type3_glyphs(run).len() == 1u64
+    let g = test_type3_glyphs(run)[0]
     assert g.bbox_min_x <= -64i32
     assert g.bbox_min_y <= -64i32
     assert g.bbox_max_x >= 64i32
