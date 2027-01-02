@@ -3722,6 +3722,14 @@ test "a font without a usable value counts as unset and keeps the longhands arou
     }
 }
 
+test "a long string next to var() doesn't count as what the value grows to" {
+    let data = "A".repeat(70000)
+    for value in ["var(--c) url('$data')", "url('$data') var(--c)", "'$data'var(--c)'$data'"] {
+        assert resolve_var_refs(value, ["--c", "red"]) == value.replace("var(--c)", "red")
+    }
+    assert resolve_var_refs("var(--c) $data", ["--c", "red"]) == ""
+}
+
 test "a declaration with var() computes like the same declaration written out" {
     let cases: [(str, str)] = [
         ("color: var(--ink)", "color: #123456"),
@@ -4539,6 +4547,7 @@ test "test_reg180_font_face_and_svg_filter_presentational_attrs" {
     assert f1.font_family.len() == 1 && f1.font_family[0] == "monospace"
     let g1 = st.style_of(css_find_id(tree, "g1"))
     assert g1.filters.len() == 1u64
+    assert parse_stylesheet("@font-face { font-family: a; src: local('文 (Bold)') }").font_faces.len() == 1
 }
 
 test "test_reg180_inherited_mask_and_copy_prop_keywords" {
@@ -4911,7 +4920,7 @@ test "test_font_size_relative_i32_bounds_no_overflow" {
 
 // The value an element itself sets a custom property to.
 priv fn css_test_own_prop(store: CssPropStore, node_id: u32, name: str) -> Option<str> {
-    if store.find_own(store.nodes[node_id.to_u64()], name) is .Some(i) { .Some(store.kv[i].clone()) } else { .None }
+    if store.find_own(store.nodes[node_id.to_u64()], name, css_name_key(name)) is .Some(i) { .Some(store.kv[i].clone()) } else { .None }
 }
 
 priv fn css_test_margin_left(st: StyledTree, tree: DomTree, id: str) -> f64 { st.style_of(css_find_id(tree, id)).margin_left.value }
