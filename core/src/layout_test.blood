@@ -6326,6 +6326,38 @@ test "unresolved img matches Chrome 159 fallback sizing and renders alt text (GH
     assert lt_approx(b_walt.rect.w, 150.0, 0.2) && b_walt.rect.h > 10.0 && b_walt.rect.h < 20.0
 }
 
+test "a PNG with broken data is laid out at the size in its header, as it is measured" {
+    // 40 x 20 px, and its data stops early. Chrome 159 keeps the size and doesn't show the alt text.
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAADElEQVR42u3OAQ0AAAwCIPts1/qfAAAAAElFTkSuQmCC"
+    let html = """
+    <style>body { margin: 0; font-size: 16px; }</style>
+    <div style="display: flex"><div id="around"><img id="pic" src="$png" alt="A photo of something"></div><div id="next">Next</div></div>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let pic = lt_must_id(lo, "pic")
+    assert lt_approx(pic.rect.w, 30.0, 0.1) && lt_approx(pic.rect.h, 15.0, 0.1)
+    assert pic.run_len == 0u16
+    assert lt_approx(lt_must_id(lo, "around").rect.w, 30.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "next").rect.x, 30.0, 0.1)
+    assert lo.warnings.len() == 1 && lo.warnings[0].contains("img decode failed")
+    // With a broken signature, header length or checksum it has no size of its own, and the alt text shows.
+    for (from, to) in [("iVBORw0K", "iVBORwwK"), ("AAAANSUh", "AAAAMSUh"), ("AAAAUCAYAAAD/", "AAAAUCAYAAAA/")] {
+        let no_header = lt_run_layout(html.replace(from, to), 400.0, 600.0)
+        assert lt_must_id(no_header, "pic").run_len == 1u16
+    }
+}
+
+test "a PNG whose base64 doesn't start with a whole header is measured in a table" {
+    let png = "data:image/png;base64, iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    let lo = lt_run_layout("<table><tr><td><img id='pic' src='$png'></td></tr></table>", 400.0, 600.0)
+    let pic = lt_must_id(lo, "pic")
+    assert lt_approx(pic.rect.w, 0.75, 0.01) && lt_approx(pic.rect.h, 0.75, 0.01)
+    assert lo.warnings.is_empty()
+    // The 44th character is inside a letter of two bytes
+    let broken = lt_run_layout("<table><tr><td><img src='data:image/png;base64,aååååååååååååååååååååååååååååå'></td></tr></table>", 400.0, 600.0)
+    assert broken.warnings.len() == 1 && broken.warnings[0].contains("img decode failed")
+}
+
 test "column flexbox with inline span children sizes intrinsic width as max not sum (pdfcn)" {
     let html = """
     <style>

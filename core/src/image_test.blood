@@ -228,6 +228,11 @@ test "data uri png jpeg svg utf8 base64 font and magic sniffing" {
     let png_img = try { decode_image_data_uri(10, png_uri)? } catch { PdfError { .. } => { assert false; return } }
     assert png_img.id == 10 && png_img.format == ImageFormat.Png && png_img.width == 1 && png_img.height == 1
     assert png_img.data[0] == 42 && png_img.data[1] == 84 && png_img.data[2] == 126
+    // The base64 itself can be percent-encoded, as encodeURIComponent leaves it
+    let escaped = png_b64.replace("+", "%2B").replace("/", "%2F").replace("=", "%3D")
+    assert escaped != png_b64
+    let escaped_img = try { decode_image_data_uri(10, "data:image/png;base64,$escaped")? } catch { PdfError { .. } => { assert false; return } }
+    assert escaped_img.data == png_img.data
 
     // 2. JPEG data URI (image/jpeg and image/jpg)
     let jpg_bytes: Vec<u8> = [

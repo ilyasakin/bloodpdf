@@ -1883,30 +1883,6 @@ pub fn merge_layout_warnings(mut out: Vec<str>, move warnings: Vec<str>) {
     }
 }
 
-priv fn resolve_layout_image(mut state: LayoutState, src: str, background: bool) -> Option<DataUriPayload> {
-    let max_id: u32 = state.images.len().to_u32()
-    for im in state.images {
-        if im.id > max_id { max_id = im.id }
-    }
-    let next_id = std.num.max(max_id + 1u32, state.min_img_id)
-    try {
-        let payload = state.ext_images.resolve_src(next_id, src)?
-        if payload.is_none() && !str_empty(src.trim()) {
-            if background { state.unresolved.background = true } else { state.unresolved.img = true }
-        }
-        if payload is .Some(data) {
-            warn_unsupported_image(data, if background { "bg-image" } else { "img" }, mut state.warnings)
-        }
-        payload
-    } catch {
-        PdfError { message } => {
-            let kind = if background { "bg-image" } else { "img" }
-            vpush_str(mut state.warnings, "$kind decode failed: $message")
-            .None
-        }
-    }
-}
-
 priv fn background_tile_size(
     size: BackgroundSize, area_w: f64, area_h: f64, nat_w: f64, nat_h: f64,
 ) -> (f64, f64) {
@@ -3752,10 +3728,9 @@ priv fn measure_node_intrinsic_impl(
     // Replaced <img> (GH #62: transfer natural aspect ratio through height / max-height / min-height;
     // GH #88: broken/unresolved <img> collapses for alt="", uses alt text width, or 16px when alt is absent)
     if str_eq(tag, "img") {
-        let src = state.dom.node_get_attr(node_id, "src") ?? ""
         let attr_w = parse_attr_length_pt(state.dom, node_id, "width")
         let attr_h = parse_attr_length_pt(state.dom, node_id, "height")
-        if peek_img_natural_size_pt(state, src) is .Some((nat_w, nat_h, svg_ar_opt)) {
+        if peek_img_natural_size_pt(state, node_id) is .Some((nat_w, nat_h, svg_ar_opt)) {
             let ar = if s.aspect_ratio > 0.001 {
                 s.aspect_ratio
             } else if svg_ar_opt is .Some(sar) {
@@ -4229,8 +4204,10 @@ priv fn svg_img_size(size: SvgIntrinsicSize) -> (f64, f64) {
     (if size.width > 0.0 { size.width } else { 100.0 }, if size.height > 0.0 { size.height } else { 100.0 })
 }
 
-priv fn peek_img_natural_size_pt(state: LayoutState, src: str) -> Option<(f64, f64, Option<f64>)> {
-    if str_empty(src) { return .None }
+priv fn peek_img_natural_size_pt(state: LayoutState, node_id: u32) -> Option<(f64, f64, Option<f64>)> {
+    let (from, to) = state.dom.node_attr_range(node_id, "src") ?? (0u64, 0u64)
+    if from == to { return .None }
+    let src: view str = state.dom.text_buf[from..to]
     match state.sources.lookup(image_key(src)) {
         .Some(ImageSource.Raster { id }) => {
             let idx = find_image_idx_by_id(state.images.view_of(), id)
@@ -4447,32 +4424,64 @@ priv fn ImageSources.drop_svgs(mut sources: ImageSources) {
 }
 
 priv fn resolve_image_source(mut state: LayoutState, src: str, background: bool) -> Option<ImageSource> {
+    resolve_image(
+        mut state.sources, mut state.images, mut state.ext_images, mut state.unresolved, mut state.warnings,
+        state.min_img_id, src, background,
+    )
+}
+
+// The image an <img> shows. Its source is read where the document has it, as a `data:` URI can be megabytes long.
+priv fn resolve_img_element(mut state: LayoutState, node_id: u32) -> Option<ImageSource> {
+    let .Some((from, to)) = state.dom.node_attr_range(node_id, "src") else { return .None }
+    resolve_image(
+        mut state.sources, mut state.images, mut state.ext_images, mut state.unresolved, mut state.warnings,
+        state.min_img_id, state.dom.text_buf[from..to], false,
+    )
+}
+
+priv fn resolve_image(
+    mut sources: ImageSources, mut images: Vec<DecodedImage>, mut registered: ImageCache,
+    mut unresolved: UnresolvedImages, mut warnings: Vec<str>, min_id: u32, src: str, background: bool,
+) -> Option<ImageSource> {
     if str_empty(src) { return .None }
     let key = image_key(src)
-    match state.sources.lookup(key) {
+    match sources.lookup(key) {
         .Some(ImageSource.Raster { id }) => {
-            if find_image_idx_by_id(state.images.view_of(), id) < state.images.len() { return .Some(ImageSource.Raster { id }) }
+            if find_image_idx_by_id(images.view_of(), id) < images.len() { return .Some(ImageSource.Raster { id }) }
         }
         .Some(known) => return .Some(known)
         .None => ()
     }
-    let decoded = resolve_layout_image(mut state, src, background)
-    let .Some(payload) = move decoded else { return .None }
+    let kind = if background { "bg-image" } else { "img" }
+    let next_id = std.num.max(std.num.max(highest_image_id(images.view_of()), images.len().to_u32()) + 1u32, min_id)
+    let decoded = registered.resolve_src(next_id, src) catch {
+        PdfError { message } => {
+            vpush_str(mut warnings, "$kind decode failed: $message")
+            return .None
+        }
+    }
+    let .Some(payload) = move decoded else {
+        if !src.trim_view().is_empty() {
+            if background { unresolved.background = true } else { unresolved.img = true }
+        }
+        return .None
+    }
+    warn_unsupported_image(payload, kind, mut warnings)
     match move payload {
         DataUriPayload.Image { image } => {
             let id = image.id
-            vpush_image(mut state.images, move image)
-            state.sources.rasters.insert(move key, id)
+            vpush_image(mut images, move image)
+            sources.rasters.insert(move key, id)
             .Some(ImageSource.Raster { id })
         }
         DataUriPayload.Svg { source } => {
             let (dom, root_opt) = svg_parse_mini_dom(source)
             let .Some(root) = root_opt else { return .None }
             let size = svg_intrinsic_size(dom, root, true)
-            let index = state.sources.svgs.len().to_u32()
+            let index = sources.svgs.len().to_u32()
             dom.nodes = dom.nodes.clone() // The parser left room for many more.
-            state.sources.svgs.push(SvgImage { dom: move dom, root, size })
-            state.sources.svg_indices.insert(move key, index)
+            sources.svgs.push(SvgImage { dom: move dom, root, size })
+            sources.svg_indices.insert(move key, index)
             .Some(ImageSource.Svg { index })
         }
         _ => .None
@@ -4699,7 +4708,6 @@ priv fn layout_img_element(
     let border = resolve_border(s)
     let margin = resolve_margin(s, avail_w)
 
-    let src = state.dom.node_get_attr(node_id, "src") ?? ""
     let img_id_opt: Option<u32> = .None
     let img_color_filtered = false
     let svg_opt: Option<u32> = .None
@@ -4708,7 +4716,7 @@ priv fn layout_img_element(
     let nat_h = 0.0
     let img_loaded = false
 
-    if resolve_image_source(mut state, src, false) is .Some(resolved) {
+    if resolve_img_element(mut state, node_id) is .Some(resolved) {
         match resolved {
             ImageSource.Raster { id } => {
                 let found = find_image_idx_by_id(state.images.view_of(), id)
@@ -4752,6 +4760,11 @@ priv fn layout_img_element(
                 img_loaded = true
             }
         }
+    } else if peek_img_natural_size_pt(state, node_id) is .Some((w, h, _)) {
+        // The size could be read but not the pixels: like Chrome, leave it blank at that size.
+        nat_w = w
+        nat_h = h
+        img_loaded = true
     }
 
     // Replaced images are not sliced across pages, so percentage max-height constraints

@@ -145,7 +145,7 @@ pub fn decode_data_uri_fast(id: u32, uri: str) -> DataUriPayload fails { PdfErro
 }
 
 priv fn decode_data_uri_impl(id: u32, uri: str, allow_passthrough: bool) -> DataUriPayload fails { PdfError } {
-    let trimmed = uri.trim()
+    let trimmed: view str = uri.trim_view()
     if str_len(trimmed) < 5 {
         fail PdfError { message: "invalid data URI: too short" }
     }
@@ -166,7 +166,7 @@ priv fn decode_data_uri_impl(id: u32, uri: str, allow_passthrough: bool) -> Data
     }
 
     let meta_raw = std.text.ascii_lower_str(trimmed[5..comma_idx].clone())
-    let payload_str = trimmed[comma_idx + 1..trimmed.len()]
+    let payload_str: view str = trimmed[comma_idx + 1..trimmed.len()]
 
     let is_base64 = false
     let mime = "text/plain"
@@ -180,7 +180,9 @@ priv fn decode_data_uri_impl(id: u32, uri: str, allow_passthrough: bool) -> Data
         }
     }
 
-    let raw_bytes: Vec<u8> = if is_base64 {
+    let raw_bytes: Vec<u8> = if is_base64 && payload_str.contains("%") {
+        decode_base64(std.text.from_utf8_lossy(img_percent_decode_bytes_lenient(payload_str).view_of()))?
+    } else if is_base64 {
         decode_base64(payload_str)?
     } else {
         img_percent_decode_bytes_lenient(payload_str)
@@ -1409,6 +1411,13 @@ priv fn img_named_stub(src: DecodedImage, id: u32, idx: u64) -> DecodedImage {
     }
 }
 
+priv fn img_without_pixels(width: u32, height: u32) -> DecodedImage {
+    DecodedImage {
+        id: 0, format: ImageFormat.Png, width, height, bits_per_component: 8
+        color_space: ImageColorSpace.DeviceRGB, data: [], alpha: []
+    }
+}
+
 // Index in `named` of the registered entry whose streams `img` draws (a stub made by lookup_named
 // from the same registered images), or None for an image with its own streams.
 pub fn registered_image_slot(named: [NamedImageEntry], img: DecodedImage) -> Option<u64> {
@@ -1576,12 +1585,16 @@ pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u
     (c.named.len() + c.named_svgs.len()).to_i32()
 }
 
+// The name of a registered image that `src` would mean.
+priv fn img_registered_name(src: str) -> view str {
+    let t: view str = src.trim_view()
+    if t.starts_with("bloodpdf://") { t[11..t.len()] } else { t }
+}
+
 // The registered image `src` names, as a stub that refers to the registered streams (no copy):
 // the PDF writer is given `named` and writes them from there.
 pub fn ImageCache.lookup_named(c: ImageCache, src: str, id: u32) -> Option<DecodedImage> {
-    let t = src.trim()
-    let has_pfx = t.starts_with("bloodpdf://")
-    let key: view str = if has_pfx { t[11..t.len()] } else { t[0..t.len()] }
+    let key = img_registered_name(src)
     for i in 0..c.named.len() {
         if c.named[i].name == key {
             return .Some(img_named_stub(c.named[i].image, id, i))
@@ -1596,9 +1609,7 @@ pub fn ImageCache.lookup_named(c: ImageCache, src: str, id: u32) -> Option<Decod
 }
 
 pub fn ImageCache.lookup_named_svg(c: ImageCache, src: str) -> Option<str> {
-    let t = src.trim()
-    let has_pfx = t.starts_with("bloodpdf://")
-    let key: view str = if has_pfx { t[11..t.len()] } else { t[0..t.len()] }
+    let key = img_registered_name(src)
     for i in 0..c.named_svgs.len() {
         if c.named_svgs[i].name == key {
             return .Some(c.named_svgs[i].source.clone())
@@ -1668,7 +1679,7 @@ pub fn ImageCache.resolve_src(mut c: ImageCache, assigned_id: u32, src: str) -> 
     if c.lookup_named_svg(src) is .Some(svg_src) {
         return .Some(DataUriPayload.Svg { source: move svg_src })
     }
-    let trimmed = src.trim()
+    let trimmed: view str = src.trim_view()
     if !is_data_uri_prefix(trimmed) { return .None }
 
     let uri_h = std.hash.xxh64(trimmed, 0u64)
@@ -1683,7 +1694,7 @@ pub fn ImageCache.resolve_src(mut c: ImageCache, assigned_id: u32, src: str) -> 
             let img = image
             img_preencode_for_cache(mut img)
             if uri_len <= c.max_bytes {
-                img_cache_store(mut c, uri_h, uri_len, ImageCacheKey.DataUri { uri: trimmed.clone() }, img)
+                img_cache_store(mut c, uri_h, uri_len, ImageCacheKey.DataUri { uri: trimmed.to_owned() }, img)
             }
             .Some(DataUriPayload.Image { image: img })
         }
@@ -1691,7 +1702,24 @@ pub fn ImageCache.resolve_src(mut c: ImageCache, assigned_id: u32, src: str) -> 
     }
 }
 
-/// Pure, side-effect-free natural size lookup for intrinsic layout sizing (GH #62).
+// The size in the header of a PNG in a `data:` URI, when it is one that can be decoded.
+priv fn png_uri_size(uri: str) -> Option<(u32, u32)> {
+    let comma = std.text.find(uri, ",") catch { NotFound => return .None }
+    if !std.text.eq_ignore_ascii_case(uri[5..comma], "image/png;base64") { return .None }
+    let header = decode_base64(uri[comma + 1..uri.floor_char_boundary(comma + 1 + 44)]) catch { PdfError { .. } => return .None }
+    // A short URI or whitespace in the base64 gives fewer bytes.
+    if header.len() != 33 { return .None }
+    // The signature, and a first chunk of 13 bytes that is an IHDR
+    if png_u32_be(header, 0) != 0x89504E47 || png_u32_be(header, 4) != 0x0D0A1A0A { return .None }
+    if png_u32_be(header, 8) != 13 || png_u32_be(header, 12) != 0x49484452 { return .None }
+    if crc32(header[12..29]) != png_u32_be(header, 29) { return .None }
+    let (w, h) = (png_u32_be(header, 16), png_u32_be(header, 20))
+    if w == 0 || h == 0 || w > IMG_MAX_DIM || h > IMG_MAX_DIM || w.to_u64() * h.to_u64() > IMG_MAX_PIXELS { return .None }
+    .Some((w, h))
+}
+
+/// Pure, side-effect-free natural size lookup for intrinsic layout sizing (GH #62). A PNG comes without its
+/// pixels: they are decoded when it is laid out, and only then.
 /// Returns `.Some((nat_w_pt, nat_h_pt, svg_source_opt))` for registered images and `data:` URIs.
 pub fn ImageCache.peek_src_size(c: ImageCache, src: str) -> Option<DataUriPayload> {
     if c.lookup_named(src, 0u32) is .Some(img) {
@@ -1700,12 +1728,15 @@ pub fn ImageCache.peek_src_size(c: ImageCache, src: str) -> Option<DataUriPayloa
     if c.lookup_named_svg(src) is .Some(svg_src) {
         return .Some(DataUriPayload.Svg { source: move svg_src })
     }
-    let trimmed = src.trim()
+    let trimmed: view str = src.trim_view()
     if !is_data_uri_prefix(trimmed) { return .None }
 
     let uri_h = std.hash.xxh64(trimmed, 0u64)
     if img_cache_lookup_uri(c, uri_h, trimmed, 0u32) is .Some(hit) {
         return .Some(DataUriPayload.Image { image: hit })
+    }
+    if png_uri_size(trimmed) is .Some((width, height)) {
+        return .Some(DataUriPayload.Image { image: img_without_pixels(width, height) })
     }
     try {
         .Some(decode_data_uri_fast(0u32, trimmed)?)

@@ -475,6 +475,13 @@ pub fn DomTree.attr_value(tree: DomTree, attr_idx: u64) -> str {
 }
 
 pub fn DomTree.node_get_attr(tree: DomTree, node_id: u32, name: str) -> Option<str> {
+    let .Some((from, to)) = tree.node_attr_range(node_id, name) else { return .None }
+    let v: view str = tree.text_buf[from..to]
+    .Some(v.to_owned())
+}
+
+// Where an attribute's value is in `text_buf`. To read a long value without a copy, such as an image in a `data:` URI.
+pub fn DomTree.node_attr_range(tree: DomTree, node_id: u32, name: str) -> Option<(u64, u64)> {
     let idx = node_id.to_u64()
     if idx >= tree.nodes.len() || tree.nodes[idx].kind != NodeKind.Element || tree.nodes[idx].data_len == 0 {
         return .None
@@ -486,16 +493,9 @@ pub fn DomTree.node_get_attr(tree: DomTree, node_id: u32, name: str) -> Option<s
         let a = tree.attrs[i]
         let nid = a.name_id.to_u64()
         if nid < tree.tag_pool.len() && tree.tag_pool[nid] == name {
-            if a.val_len == 0 {
-                return .Some("")
-            }
-            let vs = a.val_start.to_u64()
-            let ve = vs + a.val_len.to_u64()
-            if ve <= tree.text_buf.len() {
-                let v: view str = tree.text_buf[vs..ve]
-                return .Some(v.to_owned())
-            }
-            return .Some("")
+            let from = a.val_start.to_u64()
+            let to = from + a.val_len.to_u64()
+            return .Some(if a.val_len > 0 && to <= tree.text_buf.len() { (from, to) } else { (0u64, 0u64) })
         }
         i += 1
     }
