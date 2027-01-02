@@ -402,7 +402,7 @@ priv fn font_tag(a: u8, b: u8, c: u8, d: u8) -> u32 {
 
 @inline(never)
 priv fn font_u16_be(b: [u8], off: u64) -> u16 {
-    (b[off].to_u16() << 8) | b[off + 1].to_u16()
+    std.bytes.load_u16_be(b, off)
 }
 
 @inline(never)
@@ -860,86 +860,52 @@ priv fn gpos_coverage_glyph_list(b: [u8], off: u64, end: u64) -> Vec<u16> {
     out
 }
 
-priv fn gpos_raw_coverage_index(b: [u8], off: u64, end: u64, gid: u16) -> Option<u32> {
-    if off + 4 > end || off + 4 > b.len() {
-        return .None
+// The last record that starts at or before a glyph, in a table of records sorted by their first glyph. Contextual
+// rules search for every glyph around the one they look at, so this takes the same steps whatever the answer is.
+priv fn font_record_at(records: [u8], count: u64, width: u64, gid: u16) -> u64 {
+    let at: u64 = 0
+    let left = count
+    while left > 1 {
+        let half = left / 2
+        at = if std.bytes.load_u16_be(records, (at + half) * width) <= gid { at + half } else { at }
+        left -= half
     }
-    let fmt = font_u16_be(b, off)
-    let count = font_u16_be(b, off + 2).to_u64()
-    if fmt == 1 && off + 4 + count * 2 <= end && off + 4 + count * 2 <= b.len() {
-        if count == 1 {
-            return if font_u16_be(b, off + 4) == gid { .Some(0u32) } else { .None }
-        }
-        let lo: u64 = 0
-        let hi: u64 = count
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2
-            let v = font_u16_be(b, off + 4 + mid * 2)
-            if gid < v {
-                hi = mid
-            } else if gid > v {
-                lo = mid + 1
-            } else {
-                return .Some(mid.to_u32())
-            }
-        }
-    } else if fmt == 2 && off + 4 + count * 6 <= end && off + 4 + count * 6 <= b.len() {
-        let lo: u64 = 0
-        let hi: u64 = count
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2
-            let ro = off + 4 + mid * 6
-            let start = font_u16_be(b, ro)
-            let end_g = font_u16_be(b, ro + 2)
-            if gid < start {
-                hi = mid
-            } else if gid > end_g {
-                lo = mid + 1
-            } else {
-                let start_cov = font_u16_be(b, ro + 4).to_u32()
-                return .Some(start_cov + (gid - start).to_u32())
-            }
-        }
-    }
-    .None
+    at * width
 }
 
-priv fn gpos_raw_class_lookup(b: [u8], off: u64, end: u64, gid: u16) -> u16 {
-    if off + 4 > end || off + 4 > b.len() {
-        return 0
+// Where a glyph is in a Coverage table.
+priv fn gpos_raw_coverage_index(b: [u8], off: u64, end: u64, gid: u16) -> Option<u32> {
+    let limit = std.num.min(end, b.len())
+    if off + 4 > limit { return .None }
+    let fmt = std.bytes.load_u16_be(b, off)
+    let count = std.bytes.load_u16_be(b, off + 2).to_u64()
+    let width: u64 = if fmt == 1 { 2 } else if fmt == 2 { 6 } else { return .None }
+    if count == 0 || off + 4 + count * width > limit { return .None }
+    let records: [u8] = b[off + 4..off + 4 + count * width]
+    let i = font_record_at(records, count, width, gid)
+    let start = std.bytes.load_u16_be(records, i)
+    if fmt == 1 { return if start == gid { .Some((i / 2).to_u32()) } else { .None } }
+    if gid < start || gid > std.bytes.load_u16_be(records, i + 2) { return .None }
+    .Some(std.bytes.load_u16_be(records, i + 4).to_u32() + (gid - start).to_u32())
+}
+
+// The class of a glyph in a ClassDef table.
+priv fn ot_class_def(b: [u8], off: u64, end: u64, gid: u16) -> u16 {
+    let limit = std.num.min(end, b.len())
+    if off + 4 > limit { return 0 }
+    let fmt = std.bytes.load_u16_be(b, off)
+    if fmt == 1 && off + 6 <= limit {
+        let start = std.bytes.load_u16_be(b, off + 2)
+        if gid < start || gid - start >= std.bytes.load_u16_be(b, off + 4) { return 0 }
+        let at = off + 6 + (gid - start).to_u64() * 2
+        return if at + 2 <= limit { std.bytes.load_u16_be(b, at) } else { 0u16 }
     }
-    let fmt = font_u16_be(b, off)
-    if fmt == 1 && off + 6 <= end && off + 6 <= b.len() {
-        let start = font_u16_be(b, off + 2)
-        let count = font_u16_be(b, off + 4).to_u64()
-        if gid >= start {
-            let idx = (gid - start).to_u64()
-            if idx < count && off + 6 + idx * 2 + 2 <= end && off + 6 + idx * 2 + 2 <= b.len() {
-                return font_u16_be(b, off + 6 + idx * 2)
-            }
-        }
-        return 0
-    } else if fmt == 2 {
-        let count = font_u16_be(b, off + 2).to_u64()
-        if off + 4 + count * 6 <= end && off + 4 + count * 6 <= b.len() {
-            let lo: u64 = 0
-            let hi: u64 = count
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2
-                let ro = off + 4 + mid * 6
-                let start = font_u16_be(b, ro)
-                let end_g = font_u16_be(b, ro + 2)
-                if gid < start {
-                    hi = mid
-                } else if gid > end_g {
-                    lo = mid + 1
-                } else {
-                    return font_u16_be(b, ro + 4)
-                }
-            }
-        }
-    }
-    0
+    let count = std.bytes.load_u16_be(b, off + 2).to_u64()
+    if fmt != 2 || count == 0 || off + 4 + count * 6 > limit { return 0 }
+    let records: [u8] = b[off + 4..off + 4 + count * 6]
+    let i = font_record_at(records, count, 6, gid)
+    if gid < std.bytes.load_u16_be(records, i) || gid > std.bytes.load_u16_be(records, i + 2) { return 0 }
+    std.bytes.load_u16_be(records, i + 4)
 }
 
 priv fn ot_cov_bounds_and_mark64(
@@ -1142,8 +1108,8 @@ priv fn gpos_lookup_kern_units(b: [u8], subs: [GposSubtableRef], kern_mask: [u64
             }
         } else if sub.pos_fmt == 2 {
             if gpos_raw_coverage_index(b, sub.cov_off.to_u64(), end, left_gid).is_some() {
-                let c1 = gpos_raw_class_lookup(b, sub.cd1_off.to_u64(), end, left_gid)
-                let c2 = gpos_raw_class_lookup(b, sub.cd2_off.to_u64(), end, right_gid)
+                let c1 = ot_class_def(b, sub.cd1_off.to_u64(), end, left_gid)
+                let c2 = ot_class_def(b, sub.cd2_off.to_u64(), end, right_gid)
                 if c1 < sub.c1_count && c2 < sub.c2_count {
                     let idx = c1.to_u64() * sub.c2_count.to_u64() + c2.to_u64()
                     let vo = sub.sub_off.to_u64() + 16 + idx * sub.rec_stride.to_u64() + sub.xadv1_off.to_u64()
@@ -4781,35 +4747,6 @@ pub struct ShapedGlyphItem {
 // ============================================================================
 // Unified Zero-Copy OpenType GDEF + GSUB (Types 1, 2, 4, 5, 6, 7) Engine
 // ============================================================================
-
-priv fn ot_class_def(b: [u8], off: u64, end: u64, gid: u16) -> u16 {
-    if off + 4 > end || off + 4 > b.len() { return 0u16 }
-    let fmt = font_u16_be(b, off)
-    if fmt == 1 {
-        if off + 6 > end { return 0u16 }
-        let start = font_u16_be(b, off + 2)
-        let cnt = font_u16_be(b, off + 4)
-        if gid >= start && (gid - start) < cnt {
-            let p = off + 6 + (gid - start).to_u64() * 2
-            if p + 2 <= end { return font_u16_be(b, p) }
-        }
-    } else if fmt == 2 {
-        let rcnt = font_u16_be(b, off + 2).to_u64()
-        if off + 4 + rcnt * 6 > end { return 0u16 }
-        let lo: u64 = 0
-        let hi: u64 = rcnt
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2
-            let ro = off + 4 + mid * 6
-            let s = font_u16_be(b, ro)
-            let e = font_u16_be(b, ro + 2)
-            if gid < s { hi = mid }
-            else if gid > e { lo = mid + 1 }
-            else { return font_u16_be(b, ro + 4) }
-        }
-    }
-    0u16
-}
 
 priv fn ot_ttf_gdef_class(ttf: ParsedTrueType, b: [u8], gdef_off: u64, gdef_end: u64, gid: u16) -> u16 {
     let g = gid.to_u64()
