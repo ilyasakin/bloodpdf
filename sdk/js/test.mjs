@@ -3846,6 +3846,25 @@ async function main() {
     }
   });
 
+  await test('A long line gets the same letter spacing every time it is printed', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      // Plex Mono has no kerning, and at 11px its advances are a little off Chrome's, which the spacing makes up for.
+      const line = '<p style="white-space:nowrap">The quick brown fox jumps over the lazy dog while seventeen zebras watch</p>';
+      const pdf = latin1.decode(
+        engine.render(`<body style="font:11px Mono">${line.repeat(3)}`, {
+          compress: false,
+          fonts: [{ family: 'Mono', data: plexMonoRegular }],
+        })
+      );
+      const spacings = pdf.match(/-?[\d.]+ Tc/g).filter((op) => op !== '0 Tc');
+      assert.equal(spacings.length, 3);
+      assert.equal(new Set(spacings).size, 1);
+    } finally {
+      engine.dispose();
+    }
+  });
+
   await test('MathML: malformed and oversized formulas warn without affecting the next render', async () => {
     const engine = await createEngine(rawWasmBytes);
     try {
