@@ -5311,3 +5311,58 @@ test "all-scripts joining, use, split matras, alternate subst and cyrillic locl"
     let soyo = font_shape_complex_ttf(entry.ttf, "\u{11A84}\u{11A5C}", false)
     assert soyo.len() == 2 && soyo[0].orig_gid == 12u16 && soyo[1].orig_gid == 11u16
 }
+
+test "gpos_apply_val_rec saturates x_adv_raw instead of overflowing i32" {
+    let gpos = std.bytes.Bytes.new()
+    // Header (10 B): v1.0, scriptList=10, featureList=30, lookupList=44
+    gpos.push_u16_be(1u16); gpos.push_u16_be(0u16)
+    gpos.push_u16_be(10u16); gpos.push_u16_be(30u16); gpos.push_u16_be(44u16)
+    // ScriptList @ 10: DFLT -> defLangSys -> feature 0
+    gpos.push_u16_be(1u16); gpos.push_u32_be(0x44464C54u32); gpos.push_u16_be(8u16)
+    gpos.push_u16_be(4u16); gpos.push_u16_be(0u16); gpos.push_u16_be(0u16)
+    gpos.push_u16_be(0xFFFFu16); gpos.push_u16_be(1u16); gpos.push_u16_be(0u16)
+    // FeatureList @ 30: 'dist' -> lookup 5
+    gpos.push_u16_be(1u16); gpos.push_u32_be(0x64697374u32); gpos.push_u16_be(8u16)
+    gpos.push_u16_be(0u16); gpos.push_u16_be(1u16); gpos.push_u16_be(5u16)
+    // LookupList @ 44: 6 lookups (0 = SinglePos +32767 xAdv, 1..5 = ChainContextPos fmt 3 calling k-1 16x)
+    let ll = gpos.len()
+    gpos.push_u16_be(6u16)
+    for _ in 0..6u64 { gpos.push_u16_be(0u16) }
+    let gvec = gpos.into_vec()
+    let lo0 = gvec.len()
+    gvec[ll + 2u64] = ((lo0 - ll) >> 8).to_u8()
+    gvec[ll + 3u64] = ((lo0 - ll) & 255u64).to_u8()
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(1u16); body.push_u16_be(0u16); body.push_u16_be(1u16); body.push_u16_be(8u16)
+    body.push_u16_be(1u16); body.push_u16_be(8u16); body.push_u16_be(4u16); body.push_u16_be(0x7FFFu16)
+    body.push_u16_be(1u16); body.push_u16_be(1u16); body.push_u16_be(1u16)
+    for x in body.into_vec() { gvec.push(x) }
+    for k in 1u16..6u16 {
+        let lok = gvec.len()
+        gvec[ll + 2u64 + k.to_u64() * 2u64] = ((lok - ll) >> 8).to_u8()
+        gvec[ll + 3u64 + k.to_u64() * 2u64] = ((lok - ll) & 255u64).to_u8()
+        let cb = std.bytes.Bytes.new()
+        cb.push_u16_be(8u16); cb.push_u16_be(0u16); cb.push_u16_be(1u16); cb.push_u16_be(8u16)
+        cb.push_u16_be(3u16); cb.push_u16_be(0u16); cb.push_u16_be(1u16)
+        cb.push_u16_be(76u16); cb.push_u16_be(0u16); cb.push_u16_be(16u16)
+        for _ in 0..16u64 { cb.push_u16_be(0u16); cb.push_u16_be(k - 1u16) }
+        cb.push_u16_be(1u16); cb.push_u16_be(1u16); cb.push_u16_be(1u16)
+        for x in cb.into_vec() { gvec.push(x) }
+    }
+    let raw = font_test_build_ot_ttf(
+        1000u16, [500u16, 65535u16],
+        [GlyphUnicodeEntry { gid: 1u16, codepoint: 65u32 }],
+        [], [], gvec.view_of(),
+    )
+    let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => { assert false; return } }
+    let items: Vec<ShapedGlyphItem> = []
+    for _ in 0..2050u64 {
+        items.push(ShapedGlyphItem {
+            orig_gid: 1u16, to_uni_cp: 65u32, is_mark: false, is_space: false, has_gpos: false,
+            lig_comp_idx: 0u8, feat_mask: 0u8, x_off_1000: 0.0f32, y_off_1000: 0.0f32,
+            x_adv_raw: -1i32,
+        })
+    }
+    gpos_apply_pos_lookups(ttf, ttf.raw_bytes.view_of(), 0u64, 0u64, 0x44464C54u32, 0x44464C54u32, mut items)
+    assert items[0].x_adv_raw == 2147483647i32
+}
