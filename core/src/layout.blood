@@ -98,7 +98,7 @@ priv struct LazyScratchPools {
     after: Map<u32, u32>
     style_pool: StylePool
     edge_pool: EdgePool
-    image_cache: Map<str, u32>
+    sources: ImageSources
     ext_images: ImageCache
 }
 
@@ -108,7 +108,7 @@ priv fn make_lazy_scratch_pools() -> LazyScratchPools {
         after: Map.new<u32, u32>()
         style_pool: StylePool.empty()
         edge_pool: EdgePool.empty()
-        image_cache: Map.new<str, u32>()
+        sources: ImageSources {}
         ext_images: ImageCache.new()
     }
 }
@@ -188,7 +188,7 @@ pub struct RunningPageContext {
     viewport_h: f64
     initial_cb: Rect
     images: Vec<DecodedImage>
-    image_cache: Map<str, u32>
+    sources: ImageSources
     entries: Vec<RunningPageEntry>
 }
 
@@ -347,7 +347,7 @@ priv struct LayoutState {
     initial_cb: Rect
     named_page_dims: Vec<(str, f64, f64)>
     images: Vec<DecodedImage>
-    image_cache: Map<str, u32>
+    sources: ImageSources
     ext_images: ImageCache
     fixed_boxes: Vec<LayoutBox>
     pending_abs: Vec<PendingAbs>
@@ -1932,43 +1932,29 @@ priv fn background_tile_size(
 priv fn decode_background_tile(
     mut state: LayoutState, mut fonts: FontRegistry, url: str, size: BackgroundSize, area_w: f64, area_h: f64,
 ) -> Option<BackgroundTile> {
-    let id = state.image_cache.lookup(url)
-    if id.is_none() {
-        let decoded = resolve_layout_image(mut state, url, true)
-        let .Some(payload) = move decoded else { return .None }
-        match move payload {
-            DataUriPayload.Image { image } => {
-                id = .Some(image.id)
-                state.image_cache.insert(url.clone(), image.id)
-                vpush_image(mut state.images, move image)
+    let .Some(source) = resolve_image_source(mut state, url, true) else { return .None }
+    match source {
+        ImageSource.Raster { id } => raster_background_tile(id, size, area_w, area_h, state.images.view_of())
+        ImageSource.Svg { index } => {
+            let svg = state.sources.svgs[index.to_u64()]
+            let has_ratio = svg.size.aspect_ratio > 0.001
+            // Chrome gives a side in viewport units no size of its own, so such a tile only shows at another size.
+            let (vw, vh) = (svg_side_in_viewport_units(svg.dom, svg.root, "width"), svg_side_in_viewport_units(svg.dom, svg.root, "height"))
+            if size.kind == BackgroundSizeKind.Auto && (vw || vh) { return .None }
+            let nw = if svg.size.has_width || has_ratio { svg.size.width } else if vw { 0.0 } else { area_w }
+            let nh = if svg.size.has_height || has_ratio { svg.size.height } else if vh { 0.0 } else { area_h }
+            let (width, height) = if has_ratio || size.kind == BackgroundSizeKind.Auto {
+                background_tile_size(size, area_w, area_h, nw, nh)
+            } else if size.kind == BackgroundSizeKind.Explicit {
+                (size.width.resolve_opt(area_w) ?? nw, size.height.resolve_opt(area_h) ?? nh)
+            } else {
+                (area_w, area_h)
             }
-            DataUriPayload.Svg { source } => {
-                let (dom, root) = svg_parse_mini_dom(source)
-                let .Some(rid) = root else { return .None }
-                let nat = svg_intrinsic_size(dom, rid, true)
-                let has_ratio = nat.aspect_ratio > 0.001
-                // Chrome gives a side in viewport units no size of its own, so such a tile only shows at another size.
-                let (vw, vh) = (svg_side_in_viewport_units(dom, rid, "width"), svg_side_in_viewport_units(dom, rid, "height"))
-                if size.kind == BackgroundSizeKind.Auto && (vw || vh) { return .None }
-                let nw = if nat.has_width || has_ratio { nat.width } else if vw { 0.0 } else { area_w }
-                let nh = if nat.has_height || has_ratio { nat.height } else if vh { 0.0 } else { area_h }
-                let (width, height) = if has_ratio || size.kind == BackgroundSizeKind.Auto {
-                    background_tile_size(size, area_w, area_h, nw, nh)
-                } else if size.kind == BackgroundSizeKind.Explicit {
-                    (size.width.resolve_opt(area_w) ?? nw, size.height.resolve_opt(area_h) ?? nh)
-                } else {
-                    (area_w, area_h)
-                }
-                if width <= 0.0 || height <= 0.0 { return .None }
-                let target = Rect { x: 0.0, y: 0.0, w: width, h: height }
-                let commands = draw_svg_image(mut state, mut fonts, dom, rid, target, Color.black(), std.mem.take(mut nat.styled))
-                return .Some(BackgroundTile { image_id: .None, commands, width, height })
-            }
-            _ => return .None
+            if width <= 0.0 || height <= 0.0 { return .None }
+            let commands = draw_svg_image(mut state, mut fonts, index, Rect { x: 0.0, y: 0.0, w: width, h: height }, Color.black())
+            .Some(BackgroundTile { image_id: .None, commands, width, height })
         }
     }
-    let .Some(img_id) = id else { return .None }
-    raster_background_tile(img_id, size, area_w, area_h, state.images.view_of())
 }
 
 priv fn raster_background_tile(
@@ -4238,34 +4224,37 @@ priv fn find_image_idx_by_id(images: [DecodedImage], id: u32) -> u64 {
     images.len()
 }
 
+// The natural size of an SVG image in an <img>.
+priv fn svg_img_size(size: SvgIntrinsicSize) -> (f64, f64) {
+    (if size.width > 0.0 { size.width } else { 100.0 }, if size.height > 0.0 { size.height } else { 100.0 })
+}
+
 priv fn peek_img_natural_size_pt(state: LayoutState, src: str) -> Option<(f64, f64, Option<f64>)> {
-    if !str_empty(src) {
-        if state.image_cache.lookup(src) is .Some(cached_id) {
-            let idx = find_image_idx_by_id(state.images.view_of(), cached_id)
+    if str_empty(src) { return .None }
+    match state.sources.lookup(image_key(src)) {
+        .Some(ImageSource.Raster { id }) => {
+            let idx = find_image_idx_by_id(state.images.view_of(), id)
             if idx < state.images.len() {
                 let img = state.images[idx]
                 return .Some((img.width.to_f64() * 0.75, img.height.to_f64() * 0.75, .None))
             }
         }
-        if state.ext_images.peek_src_size(src) is .Some(payload) {
-            match move payload {
-                DataUriPayload.Image { image } => {
-                    return .Some((image.width.to_f64() * 0.75, image.height.to_f64() * 0.75, .None))
-                }
-                DataUriPayload.Svg { source } => {
-                    let (sdom, srid_opt) = svg_parse_mini_dom(source)
-                    if srid_opt is .Some(srid) {
-                        let sz = svg_intrinsic_size(sdom, srid, true)
-                        let nw = if sz.width > 0.0 { sz.width } else { 100.0 }
-                        let nh = if sz.height > 0.0 { sz.height } else { 100.0 }
-                        return .Some((nw, nh, .Some(sz.aspect_ratio)))
-                    }
-                }
-                _ => {}
-            }
+        .Some(ImageSource.Svg { index }) => {
+            let size = state.sources.svgs[index.to_u64()].size
+            let (w, h) = svg_img_size(size)
+            return .Some((w, h, .Some(size.aspect_ratio)))
         }
+        .None => ()
     }
-    .None
+    match state.ext_images.peek_src_size(src) {
+        .Some(DataUriPayload.Image { image }) => .Some((image.width.to_f64() * 0.75, image.height.to_f64() * 0.75, .None))
+        .Some(DataUriPayload.Svg { source }) => {
+            let .Some(size) = svg_source_size(source) else { return .None }
+            let (w, h) = svg_img_size(size)
+            .Some((w, h, .Some(size.aspect_ratio)))
+        }
+        _ => .None
+    }
 }
 
 // GH #88: Chrome 159 / HTML §15.4.3 fallback metrics for an unresolved <img>:
@@ -4416,57 +4405,105 @@ priv fn resolve_replaced_size(
     (f64_max(0.0, cw), f64_max(0.0, ch))
 }
 
-priv enum LayoutImageSource {
-    Raster { raster: RasterImageRef }
-    Svg { source: str }
+// What an image source is known by: its length and two hashes. A data URI can be megabytes, so it isn't kept as a key.
+priv fn image_key(src: str) -> str {
+    let (a, b) = (std.hash.xxh64(src, 0u64), std.hash.xxh64(src, 0x9E37_79B9_7F4A_7C15u64))
+    "${src.len()} $a $b"
 }
 
-// Both HTML <img> and inline SVG <image> share the document's raster
-// resources. Keep vector sources separate since their viewport can vary.
-priv fn resolve_image_source(mut state: LayoutState, src: str) -> Option<LayoutImageSource> {
+@derive(Copy)
+priv enum ImageSource {
+    // The id of an image in `LayoutState.images`.
+    Raster { id: u32 }
+    // An index in `ImageSources.svgs`.
+    Svg { index: u32 }
+}
+
+// An SVG document that is used as an image.
+priv struct SvgImage {
+    dom: DomTree
+    root: u32
+    size: SvgIntrinsicSize
+}
+
+// The images that a document has used so far, by source. <img>, CSS images and inline SVG <image> share them.
+pub struct ImageSources {
+    // The ids of raster images, and the indices in `svgs` of SVG documents.
+    rasters: Map<str, u32> = Map.new<str, u32>()
+    svg_indices: Map<str, u32> = Map.new<str, u32>()
+    svgs: Vec<SvgImage> = []
+}
+
+priv fn ImageSources.lookup(sources: ImageSources, key: str) -> Option<ImageSource> {
+    if sources.rasters.lookup(key) is .Some(id) { return .Some(ImageSource.Raster { id }) }
+    if sources.svg_indices.lookup(key) is .Some(index) { return .Some(ImageSource.Svg { index }) }
+    .None
+}
+
+// Forgets the SVG documents, which would add up over a streamed table.
+priv fn ImageSources.drop_svgs(mut sources: ImageSources) {
+    sources.svg_indices = Map.new<str, u32>()
+    sources.svgs = []
+}
+
+priv fn resolve_image_source(mut state: LayoutState, src: str, background: bool) -> Option<ImageSource> {
     if str_empty(src) { return .None }
-    let id = if state.image_cache.lookup(src) is .Some(cached) {
-        cached
-    } else {
-        let decoded = resolve_layout_image(mut state, src, false)
-        let .Some(payload) = move decoded else { return .None }
-        match move payload {
-            DataUriPayload.Image { image } => {
-                let assigned_id = image.id
-                state.image_cache.insert(src.clone(), assigned_id)
-                vpush_image(mut state.images, move image)
-                assigned_id
-            }
-            DataUriPayload.Svg { source } => return .Some(LayoutImageSource.Svg { source })
-            _ => return .None
+    let key = image_key(src)
+    match state.sources.lookup(key) {
+        .Some(ImageSource.Raster { id }) => {
+            if find_image_idx_by_id(state.images.view_of(), id) < state.images.len() { return .Some(ImageSource.Raster { id }) }
         }
+        .Some(known) => return .Some(known)
+        .None => ()
     }
-    let i = find_image_idx_by_id(state.images.view_of(), id)
-    if i >= state.images.len() { return .None }
-    let img = state.images[i]
-    let raster = RasterImageRef { id, width: img.width.to_f64(), height: img.height.to_f64() }
-    .Some(LayoutImageSource.Raster { raster })
+    let decoded = resolve_layout_image(mut state, src, background)
+    let .Some(payload) = move decoded else { return .None }
+    match move payload {
+        DataUriPayload.Image { image } => {
+            let id = image.id
+            vpush_image(mut state.images, move image)
+            state.sources.rasters.insert(move key, id)
+            .Some(ImageSource.Raster { id })
+        }
+        DataUriPayload.Svg { source } => {
+            let (dom, root_opt) = svg_parse_mini_dom(source)
+            let .Some(root) = root_opt else { return .None }
+            let size = svg_intrinsic_size(dom, root, true)
+            let index = state.sources.svgs.len().to_u32()
+            dom.nodes = dom.nodes.clone() // The parser left room for many more.
+            state.sources.svgs.push(SvgImage { dom: move dom, root, size })
+            state.sources.svg_indices.insert(move key, index)
+            .Some(ImageSource.Svg { index })
+        }
+        _ => .None
+    }
 }
 
 // The raster images that <image> elements show.
 priv fn collect_svg_images(mut state: LayoutState, move refs: Vec<(u32, str)>) -> Vec<(u32, RasterImageRef)> {
     let images: Vec<(u32, RasterImageRef)> = []
     for (id, src) in move refs {
-        if resolve_image_source(mut state, src) is .Some(LayoutImageSource.Raster { raster }) { images.push((id, raster)) }
+        let .Some(ImageSource.Raster { id: image_id }) = resolve_image_source(mut state, src, false) else { continue }
+        let img = state.images[find_image_idx_by_id(state.images.view_of(), image_id)]
+        images.push((id, RasterImageRef { id: image_id, width: img.width.to_f64(), height: img.height.to_f64() }))
     }
     images
 }
 
+priv fn draw_svg_document(
+    sources: ImageSources, index: u32, mut fonts: FontRegistry, target: Rect, color: Color, move images: Vec<(u32, RasterImageRef)>,
+) -> SvgDrawing {
+    let svg = sources.svgs[index.to_u64()]
+    draw_svg(svg.dom, svg.root, target, mut fonts, color, svg_document_styles(svg.dom, target.w, target.h), move images, true)
+}
+
 // Draws an SVG document that is used as an image. When it paints images, it is drawn again with them,
 // so images in unused definitions are never decoded.
-priv fn draw_svg_image(
-    mut state: LayoutState, mut fonts: FontRegistry, dom: DomTree, root: u32, target: Rect, color: Color, move kept: Option<StyledTree>,
-) -> Vec<DrawCommand> {
-    let styled = move kept ?? svg_document_styles(dom, target.w, target.h)
-    let drawing = draw_svg(dom, root, target, mut fonts, color, styled, [], true)
+priv fn draw_svg_image(mut state: LayoutState, mut fonts: FontRegistry, index: u32, target: Rect, color: Color) -> Vec<DrawCommand> {
+    let drawing = draw_svg_document(state.sources, index, mut fonts, target, color, [])
     if !drawing.missing.is_empty() {
         let images = collect_svg_images(mut state, move drawing.missing)
-        drawing = draw_svg(dom, root, target, mut fonts, color, styled, move images, true)
+        drawing = draw_svg_document(state.sources, index, mut fonts, target, color, move images)
     }
     move drawing.commands
 }
@@ -4665,21 +4702,22 @@ priv fn layout_img_element(
     let src = state.dom.node_get_attr(node_id, "src") ?? ""
     let img_id_opt: Option<u32> = .None
     let img_color_filtered = false
-    let svg_dom_opt: Option<(DomTree, u32, Option<StyledTree>)> = .None
+    let svg_opt: Option<u32> = .None
     let svg_ar_opt: Option<f64> = .None
     let nat_w = 0.0
     let nat_h = 0.0
     let img_loaded = false
 
-    if resolve_image_source(mut state, src) is .Some(resolved) {
+    if resolve_image_source(mut state, src, false) is .Some(resolved) {
         match resolved {
-            LayoutImageSource.Raster { raster } => {
-                nat_w = raster.width * 0.75
-                nat_h = raster.height * 0.75
-                let final_id = raster.id
+            ImageSource.Raster { id } => {
+                let found = find_image_idx_by_id(state.images.view_of(), id)
+                nat_w = state.images[found].width.to_f64() * 0.75
+                nat_h = state.images[found].height.to_f64() * 0.75
+                let final_id = id
                 if has_css_color_filter(s.filters.view_of()) {
                     let src_img_opt: Option<DecodedImage> = for ii in 0..state.images.len() {
-                        if state.images[ii].id == raster.id {
+                        if state.images[ii].id == id {
                             let cand = state.images[ii]
                             if registered_image_slot(state.ext_images.named.view_of(), cand) is .Some(slot) {
                                 break .Some(state.ext_images.named[slot].image.clone())
@@ -4704,16 +4742,14 @@ priv fn layout_img_element(
                 img_id_opt = .Some(final_id)
                 img_loaded = true
             }
-            LayoutImageSource.Svg { source } => {
-                let (sdom, srid_opt) = svg_parse_mini_dom(source)
-                if srid_opt is .Some(srid) {
-                    let sz = svg_intrinsic_size(sdom, srid, true)
-                    nat_w = if sz.width > 0.0 { sz.width } else { 100.0 }
-                    nat_h = if sz.height > 0.0 { sz.height } else { 100.0 }
-                    svg_ar_opt = .Some(sz.aspect_ratio)
-                    svg_dom_opt = .Some((move sdom, srid, std.mem.take(mut sz.styled)))
-                    img_loaded = true
-                }
+            ImageSource.Svg { index } => {
+                let size = state.sources.svgs[index.to_u64()].size
+                let (w, h) = svg_img_size(size)
+                nat_w = w
+                nat_h = h
+                svg_ar_opt = .Some(size.aspect_ratio)
+                svg_opt = .Some(index)
+                img_loaded = true
             }
         }
     }
@@ -4825,8 +4861,8 @@ priv fn layout_img_element(
 
     let svg_cmds: Vec<DrawCommand> = []
     let kind = BoxKind.Image
-    if move svg_dom_opt is .Some((sdom, srid, kept)) {
-        svg_cmds = draw_svg_image(mut state, mut fonts, sdom, srid, Rect { x: 0.0, y: 0.0, w: img_w, h: img_h }, s.color, move kept)
+    if svg_opt is .Some(index) {
+        svg_cmds = draw_svg_image(mut state, mut fonts, index, Rect { x: 0.0, y: 0.0, w: img_w, h: img_h }, s.color)
         kind = BoxKind.Svg
     }
 
@@ -14514,51 +14550,32 @@ priv fn decode_list_marker_image_at(
     bl_rel_y: f64,
     use_origin: bool,
 ) -> Option<(Vec<DrawCommand>, f64, f64)> {
-    // Every <li> of a list asks for the same picture: draw the one already embedded. A fresh
-    // decode would get a new image id that is never written to the PDF.
-    if state.image_cache.lookup(url) is .Some(cached_id) {
-        for img in state.images.view_of() {
-            if img.id == cached_id {
-                let iw = img.width.to_f64() * 0.75
-                let ih = img.height.to_f64() * 0.75
-                let mx = if use_origin { 0.0 } else if is_rtl { edge_x + 5.25 } else { edge_x - (iw + 5.25) }
-                let my = if use_origin { 0.0 } else { bl_rel_y - ih }
-                let cmds: Vec<DrawCommand> = []
-                push_cmd_image(mut cmds, cached_id, Rect { x: mx, y: my, w: iw, h: ih })
-                return .Some((move cmds, iw, ih))
-            }
+    let .Some(source) = resolve_image_source(mut state, url, true) else { return .None }
+    let (iw, ih) = match source {
+        ImageSource.Raster { id } => {
+            let img = state.images[find_image_idx_by_id(state.images.view_of(), id)]
+            (img.width.to_f64() * 0.75, img.height.to_f64() * 0.75)
+        }
+        ImageSource.Svg { index } => {
+            let size = state.sources.svgs[index.to_u64()].size
+            (
+                if size.has_width && size.width > 0.0 { size.width } else { fallback_sz },
+                if size.has_height && size.height > 0.0 { size.height } else { fallback_sz },
+            )
         }
     }
-    let resolved = resolve_layout_image(mut state, url, true)
-    let .Some(payload) = move resolved else { return .None }
-    match move payload {
-        DataUriPayload.Svg { source } => {
-            let (dom, root) = svg_parse_mini_dom(source)
-            let .Some(rid) = root else { return .None }
-            let nat = svg_intrinsic_size(dom, rid, true)
-            let iw = if nat.has_width && nat.width > 0.0 { nat.width } else { fallback_sz }
-            let ih = if nat.has_height && nat.height > 0.0 { nat.height } else { fallback_sz }
-            let mx = if use_origin { 0.0 } else if is_rtl { edge_x + 5.25 } else { edge_x - (iw + 5.25) }
-            let my = if use_origin { 0.0 } else { bl_rel_y - ih }
-            let cmds = draw_svg_image(mut state, mut fonts, dom, rid, Rect { x: mx, y: my, w: iw, h: ih }, col, std.mem.take(mut nat.styled))
-            .Some((move cmds, iw, ih))
-        }
-        DataUriPayload.Image { image } => {
-            let img_id = image.id
-            let iw = image.width.to_f64() * 0.75
-            let ih = image.height.to_f64() * 0.75
-            if state.image_cache.lookup(url) is .Some(cached) { img_id = cached } else {
-                state.image_cache.insert(url.clone(), img_id)
-                vpush_image(mut state.images, move image)
-            }
-            let mx = if use_origin { 0.0 } else if is_rtl { edge_x + 5.25 } else { edge_x - (iw + 5.25) }
-            let my = if use_origin { 0.0 } else { bl_rel_y - ih }
-            let cmds: Vec<DrawCommand> = []
-            push_cmd_image(mut cmds, img_id, Rect { x: mx, y: my, w: iw, h: ih })
-            .Some((move cmds, iw, ih))
-        }
-        _ => .None
+    let target = Rect {
+        x: if use_origin { 0.0 } else if is_rtl { edge_x + 5.25 } else { edge_x - (iw + 5.25) }
+        y: if use_origin { 0.0 } else { bl_rel_y - ih }
+        w: iw
+        h: ih
     }
+    let cmds: Vec<DrawCommand> = []
+    match source {
+        ImageSource.Raster { id } => push_cmd_image(mut cmds, id, target)
+        ImageSource.Svg { index } => cmds = draw_svg_image(mut state, mut fonts, index, target, col)
+    }
+    .Some((move cmds, iw, ih))
 }
 
 priv fn push_bullet_marker_cmd(mut cmds: Vec<DrawCommand>, ltype: ListStyleType, cx: f64, cy: f64, r: f64, d: f64, col: Color) -> () {
@@ -27606,7 +27623,7 @@ priv fn lazy_ctx_into_layout_state(
         initial_cb: lazy.initial_cb
         named_page_dims: []
         images: std.mem.take(mut images)
-        image_cache: move sp.image_cache
+        sources: move sp.sources
         ext_images: move sp.ext_images
         fixed_boxes: []
         pending_abs: []
@@ -27712,7 +27729,7 @@ priv fn layout_state_back_to_lazy_ctx(
         after: move sa
         style_pool: move ssp
         edge_pool: move sep
-        image_cache: move state.image_cache
+        sources: move state.sources
         ext_images: move state.ext_images
     })
 }
@@ -28542,6 +28559,10 @@ pub fn lazy_table_prepare_streaming_batch0(
 pub fn lazy_table_take_dom_and_styles(
     mut lazy: LazyTableContext,
 ) -> (DomTree, Vec<u32>, Map<u32, u32>, Map<u32, u32>) {
+    if std.mem.take(mut lazy.scratch) is .Some(scratch) {
+        scratch.sources.drop_svgs()
+        lazy.scratch = .Some(move scratch)
+    }
     let dom = std.mem.replace(mut lazy.dom, empty_dom_tree())
     let ns = std.mem.take(mut lazy.node_style)
     let bs = std.mem.replace(mut lazy.before_styles, Map.new<u32, u32>())
@@ -29982,7 +30003,7 @@ priv fn new_layout_state(
         initial_cb: Rect { x: 0.0, y: 0.0, w: viewport_w, h: viewport_h }
         named_page_dims: []
         images: []
-        image_cache: Map.new<str, u32>()
+        sources: ImageSources {}
         ext_images
         fixed_boxes: []
         pending_abs: []
@@ -30326,7 +30347,7 @@ priv fn layout_document_impl(
             next.lazy_tables_enabled = enable_lazy_tables
             next.streaming_col_hints = move state.streaming_col_hints
             next.images = move state.images
-            next.image_cache = move state.image_cache
+            next.sources = move state.sources
             next.warnings = move state.warnings
             next.target_pages = move state.target_pages
             next.measure_attr = move state.measure_attr
@@ -30430,7 +30451,7 @@ priv fn layout_document_impl(
             viewport_h
             initial_cb: state.initial_cb
             images: image_headers(mut state.images)
-            image_cache: state.image_cache.clone()
+            sources: move state.sources
             entries: move state.running_page_entries
         })
     }
@@ -30545,7 +30566,7 @@ pub fn relayout_running_element(
     state.runs = std.mem.replace(mut run_pool, TextRunPool.new())
     state.extras = std.mem.take(mut extras)
     state.images = std.mem.take(mut ctx.images)
-    state.image_cache = std.mem.replace(mut ctx.image_cache, Map.new<str, u32>())
+    state.sources = std.mem.replace(mut ctx.sources, ImageSources {})
     state.initial_cb = ctx.initial_cb
     state.target_pages = ctx.target_pages.clone()
     state.counters = ctx.entries[ei].counters.clone()
@@ -30561,7 +30582,7 @@ pub fn relayout_running_element(
     ctx.before_styles = move state.styled.before_styles
     ctx.after_styles = move state.styled.after_styles
     ctx.images = move state.images
-    ctx.image_cache = move state.image_cache
+    ctx.sources = move state.sources
     style_pool = move state.styled.pool
     edge_pool = move state.edges
     run_pool = move state.runs

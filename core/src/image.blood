@@ -1409,24 +1409,6 @@ pub fn decode_gif(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
 // Persistent Bounded Engine ImageCache (Zero New Map Monomorphizations!)
 // ============================================================================
 
-@overflow(wrap)
-priv fn img_fnv1a_bytes(b: [u8]) -> u64 {
-    let h: u64 = 14695981039346656037u64
-    for i in 0..b.len() {
-        h = (h ^ b[i].to_u64()) * 1099511628211u64
-    }
-    h
-}
-
-@overflow(wrap)
-priv fn img_fnv1a_str(s: str) -> u64 {
-    let h: u64 = 14695981039346656037u64
-    for i in 0..s.len() {
-        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
-    }
-    h
-}
-
 priv fn img_clone_with_id(src: DecodedImage, id: u32) -> DecodedImage {
     DecodedImage {
         id
@@ -1591,7 +1573,7 @@ pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u
         c.named_svgs.push(NamedSvgEntry { name: trimmed.clone(), source: move svg_src })
         return (c.named.len() + c.named_svgs.len()).to_i32()
     }
-    let h = img_fnv1a_bytes(bytes.view_of())
+    let h = std.hash.xxh64(bytes, 0u64)
     let rl = bytes.len()
     let img = if img_cache_lookup_registered(c, h, bytes.view_of()) is .Some(hit) {
         hit
@@ -1731,7 +1713,7 @@ pub fn ImageCache.resolve_src(mut c: ImageCache, assigned_id: u32, src: str) -> 
     let trimmed = src.trim()
     if !is_data_uri_prefix(trimmed) { return .None }
 
-    let uri_h = img_fnv1a_str(trimmed)
+    let uri_h = std.hash.xxh64(trimmed, 0u64)
     let uri_len = str_len(trimmed)
     if img_cache_lookup_uri(c, uri_h, trimmed, assigned_id) is .Some(hit) {
         return .Some(DataUriPayload.Image { image: hit })
@@ -1763,7 +1745,7 @@ pub fn ImageCache.peek_src_size(c: ImageCache, src: str) -> Option<DataUriPayloa
     let trimmed = src.trim()
     if !is_data_uri_prefix(trimmed) { return .None }
 
-    let uri_h = img_fnv1a_str(trimmed)
+    let uri_h = std.hash.xxh64(trimmed, 0u64)
     if img_cache_lookup_uri(c, uri_h, trimmed, 0u32) is .Some(hit) {
         return .Some(DataUriPayload.Image { image: hit })
     }

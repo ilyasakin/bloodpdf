@@ -15976,7 +15976,7 @@ pub fn paginate_document_compressed(
         mut fonts,
         images,
         true,
-        options.templates_need_writer_objects() || running_needs_writer,
+        templates.needs_writer || running_needs_writer,
         move relayout_ctx,
         move footnotes,
         move running_elements,

@@ -47,7 +47,9 @@ pub struct PageTemplates {
     // Where the text of each page number 1..=n sits in dom.text_buf
     priv numbers: Vec<(u32, u32)>
     priv images: Vec<DecodedImage>
-    priv image_cache: Map<str, u32>
+    priv sources: ImageSources
+    // Whether the page-by-page writer may be unable to draw them
+    pub needs_writer: bool
 }
 
 pub fn RenderOptions.has_page_templates(options: RenderOptions) -> bool {
@@ -290,7 +292,7 @@ priv fn PageTemplates.paint_current(
     )
     state.initial_cb = fixed_page_area(t.width, t.height)
     state.images = std.mem.take(mut t.images)
-    state.image_cache = std.mem.replace(mut t.image_cache, Map.new<str, u32>())
+    state.sources = std.mem.replace(mut t.sources, ImageSources {})
     let root = layout_element(mut state, mut fonts, body_id, t.width, t.height, "", .None)
     let _ = drain_root_positioned(mut state, mut fonts, body_id, mut root)
 
@@ -317,7 +319,7 @@ priv fn PageTemplates.paint_current(
     t.dom = move state.dom
     t.styled = move state.styled
     t.images = move state.images
-    t.image_cache = move state.image_cache
+    t.sources = move state.sources
 }
 
 /// Templates that draw nothing.
@@ -335,8 +337,23 @@ pub fn PageTemplates.none() -> PageTemplates {
         slots: []
         numbers: []
         images: []
-        image_cache: Map.new<str, u32>()
+        sources: ImageSources {}
+        needs_writer: false
     }
+}
+
+// Whether HTML or SVG may draw an opacity or blend group, a gradient, a soft mask or a blur, which the
+// page-by-page writer cannot. It goes by the text, as what a page shows depends on its number and size:
+// a wrong yes only costs the streaming. The base64 of a picture can spell a short word by chance, but no "<" or "-".
+priv fn may_need_writer_objects(source: str) -> bool {
+    let text = svg_lower_ascii(source)
+    text.contains("opacity")
+        || text.contains("gradient")
+        || text.contains("<mask")
+        || text.contains("filter")
+        || text.contains("-shadow")
+        || text.contains("blend-mode")
+        || text.contains("image/svg")
 }
 
 /// The templates of `options`, ready to paint.
@@ -359,22 +376,11 @@ pub fn PageTemplates.prepare(
         let no_cmds: Vec<DrawCommand> = []
         let no_links: Vec<RawLink> = []
         t.paint_current(0u32, mut fonts, mut ext_images, 0u32, mut no_cmds, mut no_links, mut warnings)
+        t.needs_writer = may_need_writer_objects(t.header) || may_need_writer_objects(t.footer)
+            || commands_need_writer_objects(no_cmds.view_of())
+        for svg in ext_images.named_svgs { if may_need_writer_objects(svg.source) { t.needs_writer = true } }
     }
     t
-}
-
-priv fn may_need_writer_objects(template: str) -> bool {
-    template.contains("opacity")
-        || template.contains("gradient")
-        || template.contains("Gradient")
-        || template.contains("image/svg")
-}
-
-/// Whether a template may draw an opacity group or a gradient, which the page-by-page writer
-/// cannot. Asked before any of the document is read, so it goes by the template's text: a wrong
-/// yes only costs the streaming.
-pub fn RenderOptions.templates_need_writer_objects(options: RenderOptions) -> bool {
-    may_need_writer_objects(options.header_template) || may_need_writer_objects(options.footer_template)
 }
 
 /// Whether a template may hold a link, asked before a page is written so it keeps room for one.

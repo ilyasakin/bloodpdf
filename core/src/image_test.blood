@@ -916,7 +916,7 @@ test "equal image hashes cannot substitute other bytes or validate broken input"
     let cache = ImageCache.new()
     assert cache.register_named("icon", first.clone()) == 1
     // Simulate a collision without depending on a particular hash function.
-    cache.cached[0].hash = img_fnv1a_bytes(second.view_of())
+    cache.cached[0].hash = std.hash.xxh64(second, 0u64)
     assert cache.register_named("icon", second.clone()) == 1
     assert cache.cached_count() == 2
     let .Some(stub) = cache.lookup_named("icon", 2) else { assert false; return }
@@ -926,7 +926,7 @@ test "equal image hashes cannot substitute other bytes or validate broken input"
     assert rgb[0] == 4
     let corrupt = second.clone()
     corrupt[32] = corrupt[32] ^ 1u8
-    cache.cached[0].hash = img_fnv1a_bytes(corrupt.view_of())
+    cache.cached[0].hash = std.hash.xxh64(corrupt, 0u64)
     assert cache.register_named("icon", corrupt.clone()) < 0
     assert cache.register_named("icon", corrupt.clone()) < 0
     assert cache.named_count() == 1 && cache.cached_count() == 2
