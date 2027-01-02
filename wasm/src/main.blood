@@ -20,8 +20,8 @@ priv struct WasmEngine {
     // Document set by `bloodpdf_set_input`, rendered (and released) by `bloodpdf_render_input`.
     input_html: str = ""
     input_css: str = ""
-    // Image bytes given in parts (`bloodpdf_image_begin` / `bloodpdf_image_append`), registered by
-    // `bloodpdf_image_register`.
+    // Image or font bytes given in parts (`bloodpdf_image_begin` / `bloodpdf_image_append`),
+    // registered by `bloodpdf_image_register` or `bloodpdf_font_register`.
     image_parts: Option<std.bytes.Bytes> = .None
 }
 
@@ -281,7 +281,37 @@ pub fn bloodpdf_register_font(
         return -2
     }
 
-    let rc: i32 = if ttf_data.len() == 0 {
+    let font_bytes = Vec.filled<u8>(ttf_data.len(), 0)
+    let _ = std.slice.copy_bytes(mut font_bytes.view_of_mut(), ttf_data)
+    let rc = register_font_owned(mut eng, family, weight, italic, move font_bytes)
+    std.hot.box_put(handle, move eng)
+    rc
+}
+
+/// Registers the font given in parts with `bloodpdf_image_begin` and `bloodpdf_image_append`, like
+/// `bloodpdf_register_font` (same return values; -5 when nothing was begun). The engine keeps the
+/// bytes it was given, so linear memory never holds a font twice: it cannot shrink, so a second
+/// copy of the largest font would stay on as unused memory.
+@export("bloodpdf_font_register")
+pub fn bloodpdf_font_register(handle: u64, family: [u8], weight: u32, italic: u32) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    let rc: i32 = if std.mem.take(mut eng.image_parts) is .Some(b) {
+        register_font_owned(mut eng, family, weight, italic, std.bytes.Bytes.into_vec(move b))
+    } else {
+        eng.last_error = "no font begun"
+        -5
+    }
+    std.hot.box_put(handle, move eng)
+    rc
+}
+
+priv fn register_font_owned(mut eng: WasmEngine, family: [u8], weight: u32, italic: u32, move font_bytes: Vec<u8>) -> i32 {
+    if font_bytes.is_empty() {
         eng.last_error = "empty TTF font data"
         -3
     } else {
@@ -303,8 +333,6 @@ pub fn bloodpdf_register_font(
             } else {
                 bloodpdf.FontStyle.Normal
             }
-            let font_bytes = Vec.filled<u8>(ttf_data.len(), 0)
-            let _ = std.slice.copy_bytes(mut font_bytes.view_of_mut(), ttf_data)
             let fi = bloodpdf.FontInput {
                 family: fam_trimmed.clone()
                 weight: w
@@ -325,9 +353,6 @@ pub fn bloodpdf_register_font(
             eng.font_count
         }
     }
-
-    std.hot.box_put(handle, move eng)
-    rc
 }
 
 /// Sets the header and footer HTML of the NEXT render on this handle, as Chrome's

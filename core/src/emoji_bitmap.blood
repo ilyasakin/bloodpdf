@@ -240,7 +240,7 @@ priv fn emoji_requests_text_presentation(ttf: ParsedTrueType, text: str, gid: u1
 }
 
 @inline(never)
-priv fn paint_emoji_picture(face: ColorFace, ttf: ParsedTrueType, gid: u16, x: f64, baseline_y: f64, mut run: TextRun) -> bool {
+priv fn paint_emoji_picture(face: ColorFace, ttf: ParsedTrueType, gid: u16, x: f64, baseline_y: f64, run: TextRun, mut painted: PaintedGlyphs) -> bool {
     if emoji_requests_text_presentation(ttf, run.text, gid) { return false }
     let .Some(picture) = emoji_picture(ttf, face, gid) else { return false }
     if picture.width == 0u8 || picture.height == 0u8 || run.font_size <= 0.0 { return false }
@@ -255,7 +255,7 @@ priv fn paint_emoji_picture(face: ColorFace, ttf: ParsedTrueType, gid: u16, x: f
         img.width > 0u32 && img.height > 0u32
     } catch { PdfError { .. } => false }
     if !png_ok { return false }
-    run.color_pictures.push((emoji_image_id(face.index, gid), Rect {
+    painted.color_pictures.push((emoji_image_id(face.index, gid), Rect {
         x: x + picture.bearing_x.to_f64() * scale
         y: baseline_y - picture.bearing_y.to_f64() * scale
         w

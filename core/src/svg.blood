@@ -2476,10 +2476,10 @@ priv fn svg_paint_text_area(
         ) { return }
         fill.fill_color = .Some(item.fallback)
     } else {
-        fill.fill_gradient = svg_resolve_linear_gradient(dom, mut defs, styled, item.paint, bbox, ctm, vb_w, vb_h, item.color)
-        fill.fill_radial_gradient = svg_resolve_radial_gradient(
+        fill.fill_gradient = box_opt(svg_resolve_linear_gradient(dom, mut defs, styled, item.paint, bbox, ctm, vb_w, vb_h, item.color))
+        fill.fill_radial_gradient = box_opt(svg_resolve_radial_gradient(
             dom, mut defs, styled, item.paint, bbox, .None, ctm, vb_w, vb_h, item.color,
-        )
+        ))
     }
     fill.ops = svg_transform_ops(ops.view_of(), ctm)
     fill.fill_opacity = item.fill_alpha
@@ -3264,7 +3264,7 @@ priv fn svg_emit_shape(
     let path = VectorPath {
         ops: tx_ops
         fill_color
-        fill_gradient
+        fill_gradient: box_opt(move fill_gradient)
         fill_rule: st.fill_rule
         stroke_color
         stroke_width: scaled_sw
@@ -3274,9 +3274,9 @@ priv fn svg_emit_shape(
         dash_offset: st.dash_offset * stroke_scale
         fill_opacity: fill_alpha
         stroke_opacity: stroke_alpha
-        fill_radial_gradient
-        stroke_gradient
-        stroke_radial_gradient
+        fill_radial_gradient: box_opt(move fill_radial_gradient)
+        stroke_gradient: box_opt(move stroke_gradient)
+        stroke_radial_gradient: box_opt(move stroke_radial_gradient)
         paint_order_stroke_first: st.paint_order_stroke_first
     }
     if fill_pattern_nid is .Some(pat_nid) {

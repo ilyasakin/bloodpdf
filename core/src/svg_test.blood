@@ -425,19 +425,19 @@ test "svg linear gradient directions stops opacity and url quoting" {
     match cmds[0] {
         DrawCommand.DrawPath { path } => {
             let .Some(g) = path.fill_gradient else { assert false; return }
-            assert svg_test_near(g.angle_deg, 90.0)
-            assert g.stops.len() == 2
-            assert g.stops[0].color.a == 128
-            assert g.stops[1].color == Color.rgb(255, 255, 255)
+            assert svg_test_near(g.view().angle_deg, 90.0)
+            assert g.view().stops.len() == 2
+            assert g.view().stops[0].color.a == 128
+            assert g.view().stops[1].color == Color.rgb(255, 255, 255)
         }
         _ => assert false
     }
     match cmds[1] {
         DrawCommand.DrawPath { path } => {
             let .Some(g) = path.fill_gradient else { assert false; return }
-            assert svg_test_near(g.angle_deg, 180.0)
-            assert g.stops[0].color == Color.rgb(255, 0, 0)
-            assert g.stops[1].color == Color.rgb(0, 0, 255)
+            assert svg_test_near(g.view().angle_deg, 180.0)
+            assert g.view().stops[0].color == Color.rgb(255, 0, 0)
+            assert g.view().stops[1].color == Color.rgb(0, 0, 255)
         }
         _ => assert false
     }
@@ -638,19 +638,19 @@ test "svg radialGradient focal point repeat and href stop inheritance" {
         DrawCommand.DrawPath { path } => {
             assert path.fill_gradient.is_none()
             let .Some(rg) = path.fill_radial_gradient else { assert false; return }
-            assert svg_test_near(rg.cx, 0.4) && svg_test_near(rg.cy, 0.6) && svg_test_near(rg.rx, 0.5)
-            assert svg_test_near(rg.fx, 0.3) && svg_test_near(rg.fy, 0.35)
-            assert rg.is_pct && rg.repeating
-            assert rg.stops.len() == 2
+            assert svg_test_near(rg.view().cx, 0.4) && svg_test_near(rg.view().cy, 0.6) && svg_test_near(rg.view().rx, 0.5)
+            assert svg_test_near(rg.view().fx, 0.3) && svg_test_near(rg.view().fy, 0.35)
+            assert rg.view().is_pct && rg.view().repeating
+            assert rg.view().stops.len() == 2
         }
         _ => assert false
     }
     match cmds[1] {
         DrawCommand.DrawPath { path } => {
             let .Some(rg) = path.fill_radial_gradient else { assert false; return }
-            assert svg_test_near(rg.cx, 0.5) && svg_test_near(rg.rx, 0.45)
-            assert rg.repeating // inherits spreadMethod="repeat" from #rg1 per SVG 2
-            assert rg.stops.len() == 2
+            assert svg_test_near(rg.view().cx, 0.5) && svg_test_near(rg.view().rx, 0.45)
+            assert rg.view().repeating // inherits spreadMethod="repeat" from #rg1 per SVG 2
+            assert rg.view().stops.len() == 2
         }
         _ => assert false
     }
@@ -861,11 +861,11 @@ test "issue 22 svg gradient stroke linear and radial objectBoundingBox and userS
             assert path.fill_color.is_none() && path.fill_gradient.is_none()
             assert path.stroke_color.is_none()
             let .Some(sg) = path.stroke_gradient else { assert false; return }
-            assert sg.has_coords
-            assert svg_test_near(sg.x1, 10.0) && svg_test_near(sg.x2, 290.0)
-            assert sg.stops.len() == 2
-            assert sg.stops[0].color == Color.rgb(255, 0, 0)
-            assert sg.stops[1].color == Color.rgb(0, 0, 255)
+            assert sg.view().has_coords
+            assert svg_test_near(sg.view().x1, 10.0) && svg_test_near(sg.view().x2, 290.0)
+            assert sg.view().stops.len() == 2
+            assert sg.view().stops[0].color == Color.rgb(255, 0, 0)
+            assert sg.view().stops[1].color == Color.rgb(0, 0, 255)
             assert svg_test_near(path.stroke_width, 16.0)
         }
         _ => assert false
@@ -875,8 +875,8 @@ test "issue 22 svg gradient stroke linear and radial objectBoundingBox and userS
     match cmds[1] {
         DrawCommand.DrawPath { path } => {
             let .Some(sg) = path.stroke_gradient else { assert false; return }
-            assert sg.has_coords
-            assert svg_test_near(sg.x1, 0.0) && svg_test_near(sg.x2, 300.0)
+            assert sg.view().has_coords
+            assert svg_test_near(sg.view().x1, 0.0) && svg_test_near(sg.view().x2, 300.0)
             assert path.line_cap == LineCap.Round && path.line_join == LineJoin.Bevel
             assert path.dash_array.len() == 2 && svg_test_near(path.dash_array[0], 10.0)
             assert svg_test_near(path.stroke_opacity, 0.7)
@@ -888,7 +888,7 @@ test "issue 22 svg gradient stroke linear and radial objectBoundingBox and userS
     match cmds[2] {
         DrawCommand.DrawPath { path } => {
             let .Some(srg) = path.stroke_radial_gradient else { assert false; return }
-            assert srg.is_pct && srg.stops.len() == 2
+            assert srg.view().is_pct && srg.view().stops.len() == 2
         }
         _ => assert false
     }
@@ -898,8 +898,8 @@ test "issue 22 svg gradient stroke linear and radial objectBoundingBox and userS
         DrawCommand.DrawPath { path } => {
             let .Some(srg) = path.stroke_radial_gradient else { assert false; return }
             // Lengths from the painted box, not shares of it
-            assert !srg.cx_is_pct && !srg.cy_is_pct && !srg.rx_is_pct && !srg.ry_is_pct
-            assert svg_test_near(srg.cx, 20.0) && svg_test_near(srg.cy, 20.0) && svg_test_near(srg.rx, 100.0)
+            assert !srg.view().cx_is_pct && !srg.view().cy_is_pct && !srg.view().rx_is_pct && !srg.view().ry_is_pct
+            assert svg_test_near(srg.view().cx, 20.0) && svg_test_near(srg.view().cy, 20.0) && svg_test_near(srg.view().rx, 100.0)
         }
         _ => assert false
     }
@@ -1329,9 +1329,9 @@ test "SVG-07 gradient forward href inheritance currentColor stop and radial grad
     match cmds[0] {
         DrawCommand.DrawPath { path } => {
             let .Some(g) = path.fill_gradient else { assert false; return }
-            assert g.stops.len() == 2
-            assert svg_test_near(g.x1, 10.0) && svg_test_near(g.y1, 10.0)
-            assert svg_test_near(g.x2, 10.0) && svg_test_near(g.y2, 110.0)
+            assert g.view().stops.len() == 2
+            assert svg_test_near(g.view().x1, 10.0) && svg_test_near(g.view().y1, 10.0)
+            assert svg_test_near(g.view().x2, 10.0) && svg_test_near(g.view().y2, 110.0)
         }
         _ => assert false
     }
@@ -1339,7 +1339,7 @@ test "SVG-07 gradient forward href inheritance currentColor stop and radial grad
     match cmds[1] {
         DrawCommand.DrawPath { path } => {
             let .Some(g) = path.fill_gradient else { assert false; return }
-            assert g.stops[0].color == Color.rgb(0x16, 0xa3, 0x4a)
+            assert g.view().stops[0].color == Color.rgb(0x16, 0xa3, 0x4a)
         }
         _ => assert false
     }
@@ -1347,8 +1347,8 @@ test "SVG-07 gradient forward href inheritance currentColor stop and radial grad
     match cmds[2] {
         DrawCommand.DrawPath { path } => {
             let .Some(rg) = path.fill_radial_gradient else { assert false; return }
-            assert svg_test_near(rg.cx, 0.55) && svg_test_near(rg.cy, 0.5)
-            assert svg_test_near(rg.rx, 0.25) && svg_test_near(rg.ry, 0.5)
+            assert svg_test_near(rg.view().cx, 0.55) && svg_test_near(rg.view().cy, 0.5)
+            assert svg_test_near(rg.view().rx, 0.25) && svg_test_near(rg.view().ry, 0.5)
         }
         _ => assert false
     }
@@ -1641,7 +1641,7 @@ test "a gradient fills text across all of its parts" {
     for cmd in cmds {
         match cmd {
             DrawCommand.ClipText { runs, .. } => clip_w += runs[0].width
-            DrawCommand.DrawPath { path } => gradient = path.fill_gradient.clone()
+            DrawCommand.DrawPath { path } => gradient = if path.fill_gradient is .Some(g) { .Some(g.get()) } else { .None }
             DrawCommand.DrawText { run } => plain_end = run.x + run.width
             _ => ()
         }
@@ -1656,7 +1656,7 @@ test "a gradient fills text across all of its parts" {
         let (box, area_end): ((f64, f64), f64) = ((0.0, 0.0), 0.0)
         for cmd in render_svg_str("<svg viewBox='0 0 240 50'><linearGradient id='g'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient><text x='100' y='35' font-family='Arial' font-size='20' ${text}</text></svg>", Rect { x: 0.0, y: 0.0, w: 240.0, h: 50.0 }, mut reg, Color.black()) {
             if cmd is DrawCommand.DrawPath { path } {
-                if path.fill_gradient is .Some(g) { box = (g.x1, g.x2) }
+                if path.fill_gradient is .Some(g) { box = (g.view().x1, g.view().x2) }
                 for op in path.ops { if op is PathOp.LineTo { x, .. } { area_end = std.f64.max(area_end, x) } }
             }
         }
@@ -2244,8 +2244,8 @@ test "a skewed linear gradient keeps its tilted bands" {
     let DrawCommand.DrawPath { path } = cmds[0] else { assert false; return }
     let .Some(g) = path.fill_gradient else { assert false; return }
     // The bands run along (1, 1), so the vector crosses them along (1, -1).
-    assert svg_test_near(g.x1, 0.0) && svg_test_near(g.y1, 0.0)
-    assert svg_test_near(g.x2, 50.0) && svg_test_near(g.y2, -50.0)
+    assert svg_test_near(g.view().x1, 0.0) && svg_test_near(g.view().y1, 0.0)
+    assert svg_test_near(g.view().x2, 50.0) && svg_test_near(g.view().y2, -50.0)
 }
 
 test "a pattern with many shapes leaves what follows" {
@@ -2302,7 +2302,7 @@ test "em in a gradient is the font size of the SVG" {
       <rect width="200" height="9" fill="url(#g)"/>
     </svg>
     """, Rect { x: 0.0, y: 0.0, w: 200.0, h: 9.0 }, mut reg, Color.black()) {
-        if cmd is DrawCommand.DrawPath { path } { grad = path.fill_gradient.clone() }
+        if cmd is DrawCommand.DrawPath { path } { grad = if path.fill_gradient is .Some(g) { .Some(g.get()) } else { .None } }
     }
     let .Some(g) = grad else { assert false; return }
     assert svg_test_near(g.x2, 100.0)

@@ -3811,12 +3811,13 @@ priv fn emit_type3_text_run(
     mut s: std.bytes.Bytes,
     mut st: PdfStreamState,
     run: TextRun,
+    painted: PaintedGlyphs,
     page_h: f64,
 ) -> () {
     let (t3_idx, code_remap) = if tr.shared_font_dict_id != 0u32 {
-        intern_type3_run_in_bucket(mut w, mut tr, run.font_id, run.t3_glyphs.view_of(), true)
+        intern_type3_run_in_bucket(mut w, mut tr, run.font_id, painted.t3_glyphs.view_of(), true)
     } else {
-        let t3_obj = emit_type3_synth_font(mut w, run.t3_glyphs.view_of(), true)
+        let t3_obj = emit_type3_synth_font(mut w, painted.t3_glyphs.view_of(), true)
         let idx = tr.t3_obj_ids.len()
         tr.t3_obj_ids.push(t3_obj)
         let empty_remap: Vec<u8> = []
@@ -3838,7 +3839,7 @@ priv fn emit_type3_text_run(
     b_str(mut s, "1 0 0 1 ")
     push_xy_op(mut s, run.x, page_h - run.y, " Tm\n")
 
-    let (ws_matches, is_space) = build_is_space_vec(run, run.t3_codes.len())
+    let (ws_matches, is_space) = build_is_space_vec(run, painted.t3_codes.len())
     let has_kerns = has_nonzero_kern(run.kerns.view_of())
     let has_y_off = !run.pos_marks && !run.y_offsets.is_empty()
 
@@ -3846,7 +3847,7 @@ priv fn emit_type3_text_run(
         let ws_1000 = if ws_matches { run.word_spacing * 1000.0 / run.font_size } else { 0.0 }
         let cur_ts = 0.0
         let open_tj = false
-        for i in 0..run.t3_codes.len() {
+        for i in 0..painted.t3_codes.len() {
             let want_ts = if i < run.y_offsets.len() { run.y_offsets[i].to_f64() * run.font_size / 1000.0 } else { 0.0 }
             if std.f64.abs(want_ts - cur_ts) > 0.001 {
                 if open_tj { b_str(mut s, "] TJ\n"); open_tj = false }
@@ -3855,9 +3856,9 @@ priv fn emit_type3_text_run(
                 cur_ts = want_ts
             }
             if !open_tj { b_str(mut s, "[<"); open_tj = true } else { b_byte(mut s, 60u8) }
-            push_hex_u8(mut s, remap_t3_code(run.t3_codes[i], code_remap.view_of()))
+            push_hex_u8(mut s, remap_t3_code(painted.t3_codes[i], code_remap.view_of()))
             b_byte(mut s, 62u8)
-            if i + 1u64 < run.t3_codes.len() {
+            if i + 1u64 < painted.t3_codes.len() {
                 let kern_1000 = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
                 let space_1000 = if ws_matches && is_space[i] { ws_1000 } else { 0.0 }
                 let total_adj = -(kern_1000 + space_1000)
@@ -3873,9 +3874,9 @@ priv fn emit_type3_text_run(
     } else if has_kerns || ws_matches {
         let ws_1000 = if ws_matches { run.word_spacing * 1000.0 / run.font_size } else { 0.0 }
         b_str(mut s, "[<")
-        for i in 0..run.t3_codes.len() {
-            push_hex_u8(mut s, remap_t3_code(run.t3_codes[i], code_remap.view_of()))
-            if i + 1u64 < run.t3_codes.len() {
+        for i in 0..painted.t3_codes.len() {
+            push_hex_u8(mut s, remap_t3_code(painted.t3_codes[i], code_remap.view_of()))
+            if i + 1u64 < painted.t3_codes.len() {
                 let kern_1000 = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
                 let space_1000 = if ws_matches && is_space[i] { ws_1000 } else { 0.0 }
                 let total_adj = -(kern_1000 + space_1000)
@@ -3889,27 +3890,27 @@ priv fn emit_type3_text_run(
         b_str(mut s, ">] TJ\n")
     } else {
         b_byte(mut s, 60u8)
-        for i in 0..run.t3_codes.len() {
-            push_hex_u8(mut s, remap_t3_code(run.t3_codes[i], code_remap.view_of()))
+        for i in 0..painted.t3_codes.len() {
+            push_hex_u8(mut s, remap_t3_code(painted.t3_codes[i], code_remap.view_of()))
         }
         b_str(mut s, "> Tj\n")
     }
 
     if run.letter_spacing != 0.0 { b_str(mut s, "0 Tc\n") }
-    if run.pos_marks && !run.y_offsets.is_empty() && !run.t3_mark_codes.is_empty() {
+    if run.pos_marks && !run.y_offsets.is_empty() && !painted.t3_mark_codes.is_empty() {
         let base_pdf_y = page_h - run.y
         let tx_m = f64_to_10k(run.x)
         let ty_m = f64_to_10k(base_pdf_y)
         let mi = 0u64
         let mc_idx = 0u64
-        while mi + 2u64 < run.y_offsets.len() && mc_idx < run.t3_mark_codes.len() {
+        while mi + 2u64 < run.y_offsets.len() && mc_idx < painted.t3_mark_codes.len() {
             let xm = f64_to_10k(run.x + run.y_offsets[mi].to_f64())
             let ym = f64_to_10k(base_pdf_y + run.y_offsets[mi + 1u64].to_f64())
             push_num_10k(mut s, xm - tx_m)
             b_byte(mut s, 32u8)
             push_num_10k(mut s, ym - ty_m)
             b_str(mut s, " Td<")
-            push_hex_u8(mut s, remap_t3_code(run.t3_mark_codes[mc_idx], code_remap.view_of()))
+            push_hex_u8(mut s, remap_t3_code(painted.t3_mark_codes[mc_idx], code_remap.view_of()))
             b_str(mut s, ">Tj\n")
             tx_m = xm
             ty_m = ym
@@ -3937,13 +3938,14 @@ priv fn push_run_glyphs(mut s: std.bytes.Bytes, run: TextRun, use_tt: bool, is_c
     if use_tt {
         let (ws_matches, is_space) = build_is_space_vec(run, run.gids.len())
         let has_y_off = !run.pos_marks && !run.y_offsets.is_empty()
-        if has_y_off || (!run.color_glyphs.is_empty() && !is_clip) {
+        let color_glyphs: [bool] = if !is_clip && (run.painted is .Some(p)) { p.view().color_glyphs.view_of() } else { [] }
+        if has_y_off || !color_glyphs.is_empty() {
             let ws_1000 = if ws_matches { run.word_spacing * 1000.0 / run.font_size } else { 0.0 }
             let cur_ts = 0.0
             let open_tj = false
             let invisible = false
             for i in 0..run.gids.len() {
-                let painted = !is_clip && i < run.color_glyphs.len() && run.color_glyphs[i]
+                let painted = i < color_glyphs.len() && color_glyphs[i]
                 if painted != invisible {
                     if open_tj {
                         b_str(mut s, "] TJ\n")
@@ -4050,10 +4052,10 @@ priv fn emit_text_run(
     fonts: [PdfFontResource],
     tt_end_id: u32,
 ) -> () {
-    if !run.t3_glyphs.is_empty() && !tr.defer_gs_objects
-        && (tr.shared_font_dict_id == 0u32 || !tr.is_sub_tracker)
+    if !tr.defer_gs_objects && (tr.shared_font_dict_id == 0u32 || !tr.is_sub_tracker)
+        && (run.painted is .Some(boxed)) && !boxed.view().t3_glyphs.is_empty()
     {
-        emit_type3_text_run(mut w, mut tr, mut s, mut st, run, page_h)
+        emit_type3_text_run(mut w, mut tr, mut s, mut st, run, boxed.view(), page_h)
         return
     }
     let has_fill = !run.color.is_transparent()
@@ -4183,7 +4185,7 @@ priv fn emit_text_run(
         b_str(mut s, "0 Tw\n")
     }
     if use_tt && run.pos_marks && !run.y_offsets.is_empty() {
-        let hide_marks = !run.color_glyphs.is_empty() && run.color_glyphs[0]
+        let hide_marks = (run.painted is .Some(p)) && !p.view().color_glyphs.is_empty() && p.view().color_glyphs[0]
         if hide_marks { b_str(mut s, "3 Tr\n") }
         let base_pdf_y = page_h - run.y
         if isolated {
@@ -4213,13 +4215,13 @@ priv fn emit_text_run(
     }
     // Paths cannot appear inside BT/ET. Flush them with the current text
     // object to keep relative Td positions and their rounding unchanged.
-    if !run.color_layers.is_empty() || !run.color_pictures.is_empty() {
+    if run.painted is .Some(p) && !p.view().color_glyphs.is_empty() {
         let decorative = tr.tagged && !tr.in_figure
         if decorative { b_str(mut st.glyph_paint, "/Artifact BMC\n") }
-        for i in 0..run.color_layers.len() {
-            emit_vector_path(mut w, mut tr, mut st.glyph_paint, run.color_layers[i], page_h)
+        for layer in p.view().color_layers {
+            emit_vector_path(mut w, mut tr, mut st.glyph_paint, layer, page_h)
         }
-        for (image_id, rect) in run.color_pictures {
+        for (image_id, rect) in p.view().color_pictures {
             if rect.w > 0.0 && rect.h > 0.0 {
                 push_image(mut tr, mut st.glyph_paint, image_id, rect, page_h)
             }
@@ -4300,10 +4302,10 @@ priv fn sets_soft_mask(cmds: [DrawCommand], from: u64, to: u64, in_svg: bool) ->
                 if in_svg { return true }
             }
             DrawCommand.DrawPath { path } => {
-                if path.fill_gradient is .Some(g) { if has_mixed_alpha(g.stops.view_of()) { return true } }
-                if path.stroke_gradient is .Some(g) { if has_mixed_alpha(g.stops.view_of()) { return true } }
-                if path.fill_radial_gradient is .Some(g) { if has_mixed_alpha(g.stops.view_of()) { return true } }
-                if path.stroke_radial_gradient is .Some(g) { if has_mixed_alpha(g.stops.view_of()) { return true } }
+                if path.fill_gradient is .Some(g) { if has_mixed_alpha(g.view().stops.view_of()) { return true } }
+                if path.stroke_gradient is .Some(g) { if has_mixed_alpha(g.view().stops.view_of()) { return true } }
+                if path.fill_radial_gradient is .Some(g) { if has_mixed_alpha(g.view().stops.view_of()) { return true } }
+                if path.stroke_radial_gradient is .Some(g) { if has_mixed_alpha(g.view().stops.view_of()) { return true } }
             }
             _ => ()
         }
@@ -4363,7 +4365,8 @@ priv fn emit_vector_path_pass(
     let fallback_fill_color: Option<Color> = .None
     // Handle linear / radial gradient fill first (clip + sh)
     if allow_fill {
-        if path.fill_gradient is .Some(grad) {
+        if path.fill_gradient is .Some(boxed) {
+            let grad = boxed.view()
             let bbox = compute_path_bbox(path.ops.view_of())
             if emit_linear_gradient_shading(mut w, mut tr, bbox, page_h, grad) is .Some(res) {
                 b_str(mut s, "q\n")
@@ -4374,7 +4377,8 @@ priv fn emit_vector_path_pass(
             } else if !grad.stops.is_empty() {
                 fallback_fill_color = .Some(grad.stops[grad.stops.len() - 1].color)
             }
-        } else if path.fill_radial_gradient is .Some(rgrad) {
+        } else if path.fill_radial_gradient is .Some(boxed) {
+            let rgrad = boxed.view()
             let bbox = compute_path_bbox(path.ops.view_of())
             if emit_radial_gradient_shading(mut w, mut tr, bbox, page_h, rgrad) is .Some(res) {
                 b_str(mut s, "q\n")
@@ -4395,24 +4399,6 @@ priv fn emit_vector_path_pass(
         .None => false
     }
     let do_solid_stroke = !has_stroke_grad && has_solid_stroke
-
-    if do_fill && !do_solid_stroke {
-        if path.clip_fill_rect is .Some(cfr) {
-            if eff_fill_color is .Some(fc) {
-                b_str(mut s, "q\n")
-                let fill_alpha = fc.alpha_f64() * path.fill_opacity
-                if fill_alpha < 0.999 {
-                    push_gs_op(mut s, get_or_add_gs(mut w, mut tr, fill_alpha, fill_alpha))
-                }
-                push_path_ops(mut s, path.ops.view_of(), page_h)
-                b_str(mut s, if path.fill_rule == FillRule.EvenOdd { "W* n\n" } else { "W n\n" })
-                push_rgb_rg(mut s, fc)
-                push_rounded_rect_path(mut s, cfr, CornerRadii.zero(), page_h)
-                b_str(mut s, "f\nQ\n")
-                return
-            }
-        }
-    }
 
     if do_fill || do_solid_stroke {
         // Thin axis-aligned butt-capped dashed 2-point line: emit a single multi-subpath filled
@@ -4530,14 +4516,16 @@ priv fn emit_vector_path_pass(
         let pad = if path.line_join == LineJoin.Miter { path.stroke_width * 5.0 } else { path.stroke_width }
         let smask_rect = Rect { x: bbox.x - pad, y: bbox.y - pad, w: bbox.w + 2.0 * pad, h: bbox.h + 2.0 * pad }
         let fallback_sc: Option<Color> = .None
-        if path.stroke_gradient is .Some(sgrad) {
+        if path.stroke_gradient is .Some(boxed) {
+            let sgrad = boxed.view()
             let grad_rect = if sgrad.has_coords { smask_rect } else { bbox }
             if emit_linear_gradient_shading(mut w, mut tr, grad_rect, page_h, sgrad) is .Some(res) {
                 emit_pattern_stroke_path(mut w, mut tr, mut s, path, page_h, res.sh_idx, .None, res.stop_alpha, res.gs_idx)
             } else if !sgrad.stops.is_empty() {
                 fallback_sc = .Some(sgrad.stops[sgrad.stops.len() - 1].color)
             }
-        } else if path.stroke_radial_gradient is .Some(srgrad) {
+        } else if path.stroke_radial_gradient is .Some(boxed) {
+            let srgrad = boxed.view()
             if emit_radial_gradient_shading(mut w, mut tr, bbox, page_h, srgrad, pad) is .Some(res) {
                 emit_pattern_stroke_path(mut w, mut tr, mut s, path, page_h, res.sh_idx, res.cm, res.stop_alpha, res.gs_idx)
             } else if !srgrad.stops.is_empty() {
@@ -5218,7 +5206,7 @@ priv fn emit_draw_commands_range(
                     if i + 1u64 < end_idx {
                         let check_stops: Option<[GradientStop]> = match cmds[i + 1u64] {
                             DrawCommand.FillLinearGradient { gradient, .. } => .Some(gradient.stops.view_of())
-                            DrawCommand.FillRadialGradient { gradient, .. } => .Some(gradient.stops.view_of())
+                            DrawCommand.FillRadialGradient { gradient, .. } => .Some(gradient.view().stops.view_of())
                             DrawCommand.FillConicGradient { gradient, .. } => .Some(gradient.stops.view_of())
                             _ => .None
                         }
@@ -5287,7 +5275,8 @@ priv fn emit_draw_commands_range(
                     }
                 }
             }
-            DrawCommand.FillRadialGradient { rect, radii, gradient } => {
+            DrawCommand.FillRadialGradient { rect, radii, gradient: boxed } => {
+                let gradient = boxed.view()
                 if rect.w > 0.0 && rect.h > 0.0 {
                     if gradient.stops.len() == 1 {
                         emit_fill_rect_solid(mut w, mut tr, mut s, mut st, rect, radii, gradient.stops[0].color, page_h)

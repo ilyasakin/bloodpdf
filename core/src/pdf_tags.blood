@@ -67,7 +67,7 @@ priv fn tag_link_owner(tree: TagTree, id: u32) -> u32 {
     let n = id
     while n > 0u32 && tree.is_resident(n) {
         let p = tree.phys_idx(n)
-        if str_eq(tree.nodes[p].role, "Link") { return n }
+        if tree.nodes[p].role == TagRole.Link { return n }
         n = tree.nodes[p].parent
     }
     0u32
@@ -78,31 +78,29 @@ priv fn tag_ref(mut b: std.bytes.Bytes, id: u32) -> () {
     b_str(mut b, " 0 R")
 }
 
-priv fn tag_can_fold_span(role: str) -> bool {
-    packed_str_has(";TD;TH;P;H1;H2;H3;H4;H5;H6;LBody;Caption;BlockQuote;Quote;Code;Link;Note;", role)
+priv fn tag_can_fold_span(role: TagRole) -> bool {
+    match role {
+        TagRole.TD | TagRole.TH | TagRole.P | TagRole.H1 | TagRole.H2 | TagRole.H3 | TagRole.H4 | TagRole.H5 | TagRole.H6 | TagRole.LBody
+            | TagRole.Caption | TagRole.BlockQuote | TagRole.Quote | TagRole.Code | TagRole.Link | TagRole.Note => true
+        _ => false
+    }
 }
 
 priv fn tag_table_attrs(mut b: std.bytes.Bytes, n: TagNode, default_th_scope: bool) -> () {
-    let scope = if !n.scope.is_empty() {
-        n.scope
-    } else if default_th_scope && str_eq(n.role, "TH") {
-        "Column"
-    } else {
-        ""
-    }
-    if n.row_span <= 1u32 && n.col_span <= 1u32 && scope.is_empty() { return }
+    let scope = if n.scope == TagScope.None && default_th_scope && n.role == TagRole.TH { TagScope.Column } else { n.scope }
+    if n.row_span <= 1u32 && n.col_span <= 1u16 && scope == TagScope.None { return }
     b_str(mut b, " /A << /O /Table")
     if n.row_span > 1u32 {
         b_str(mut b, " /RowSpan ")
         b.push_u64(n.row_span.to_u64())
     }
-    if n.col_span > 1u32 {
+    if n.col_span > 1u16 {
         b_str(mut b, " /ColSpan ")
         b.push_u64(n.col_span.to_u64())
     }
-    if !scope.is_empty() {
+    if scope != TagScope.None {
         b_str(mut b, " /Scope /")
-        b_str(mut b, scope)
+        b_str(mut b, scope.pdf_name())
     }
     b_str(mut b, " >>")
 }
@@ -148,21 +146,21 @@ priv fn tag_write_struct_elem_header(
     strict_tags: bool,
 ) -> () {
     b_str(mut b, "<< /Type /StructElem /S /")
-    b_str(mut b, n.role)
+    b_str(mut b, n.role.pdf_name())
     b_str(mut b, " /P ")
     tag_ref(mut b, parent_obj_id)
-    if str_eq(n.role, "Note") {
+    if n.role == TagRole.Note {
         b_str(mut b, " /ID (note-")
         b.push_u64(logical_id)
         b_byte(mut b, 41u8)
     }
-    if !n.alt.is_empty() {
+    if !n.alt().is_empty() {
         b_str(mut b, " /Alt ")
-        push_pdf_text_string(mut b, n.alt)
+        push_pdf_text_string(mut b, n.alt())
     }
-    if !n.lang.is_empty() {
+    if !n.lang().is_empty() {
         b_str(mut b, " /Lang ")
-        push_pdf_text_string(mut b, n.lang)
+        push_pdf_text_string(mut b, n.lang())
     }
     tag_table_attrs(mut b, n, strict_tags)
     b_str(mut b, " /K [")
@@ -206,7 +204,7 @@ priv fn tag_fold_spans_and_alloc(
             let ci = first_kid[pi].to_u64()
             if ci < n && (pin_guard == 0u64 || ci >= pin_guard) && live_kids[ci] == 0u32 && mcr_cnt[ci] > 0u32 {
                 let cn = nodes[pin_off + ci]
-                if str_eq(cn.role, "Span") && cn.alt.is_empty() && cn.lang.is_empty() {
+                if cn.role == TagRole.Span && cn.text is .None {
                     folded_span[pi] = ci.to_u32()
                     folded_into[ci] = pi.to_u32()
                     live_kids[pi] = 0u32
@@ -406,7 +404,7 @@ priv fn sw_emit_tag_forest(
     while li > start_i {
         li -= 1u64
         let node = tags.nodes[pin_off + li]
-        let cell = str_eq(node.role, "TH") || (str_eq(node.role, "TD") && !node.repeat)
+        let cell = node.role == TagRole.TH || (node.role == TagRole.TD && !node.repeat)
         let has_pin = is_final && (li == 1u64 || (pin > 0u64 && li < pin
             && (!tags.pinned_flushed_kids[li].is_empty() || tags.pinned_obj_ids[li] != 0u32)))
         if cell || mcr_cnt[li] > 0u32 || has_pin || ids[li] != 0u32 {
@@ -421,7 +419,7 @@ priv fn sw_emit_tag_forest(
         }
     }
     for i in start_i..n {
-        if ids[i] == 0u32 && str_eq(tags.nodes[pin_off + i].role, "TD") {
+        if ids[i] == 0u32 && tags.nodes[pin_off + i].role == TagRole.TD {
             let p = tags.nodes[pin_off + i].parent
             if tag_map_local_idx(tags, p, base, safe_limit, is_final) is .Some(pli) {
                 if ids[pli] != 0u32 {

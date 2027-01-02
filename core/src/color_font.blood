@@ -255,15 +255,14 @@ priv fn paint_synthetic_bold_glyphs(fonts: FontRegistry, mut run: TextRun) -> bo
     }
 
     if glyphs.is_empty() { return false }
-    run.t3_glyphs = move glyphs
-    run.t3_codes = move codes
-    run.t3_mark_codes = move mark_codes
+    run.painted = .Some(Box.new(PaintedGlyphs { t3_glyphs: move glyphs, t3_codes: move codes, t3_mark_codes: move mark_codes }))
     true
 }
 
 // Paint emoji from a separately registered face without changing the shaped
 // text's advances, subset, extraction or logical reading order.
 priv fn paint_color_glyphs(fonts: FontRegistry, mut run: TextRun) {
+    let painted = PaintedGlyphs {}
     if can_paint_color(fonts, run.font_id) && !run.gids.is_empty()
         && run.stroke_color.is_none() && !run.pos_marks && !run.color.is_transparent()
     {
@@ -286,14 +285,14 @@ priv fn paint_color_glyphs(fonts: FontRegistry, mut run: TextRun) {
                 let rise = if i < run.y_offsets.len() { run.y_offsets[i].to_f64() * run.font_size / 1000.0 } else { 0.0 }
                 // A bitmap font paints only its own glyphs: their pictures are collected by glyph.
                 if face.strike != 0 && face.index != idx { continue }
-                let painted = if face.strike != 0 {
-                    paint_emoji_picture(face, ttf, gid, x, run.y - rise, mut run)
+                let is_painted = if face.strike != 0 {
+                    paint_emoji_picture(face, ttf, gid, x, run.y - rise, run, mut painted)
                 } else {
-                    color_layers(mut run.color_layers, face, ttf, gid, x, run.y - rise, run.font_size, run.color)
+                    color_layers(mut painted.color_layers, face, ttf, gid, x, run.y - rise, run.font_size, run.color)
                 }
-                if painted {
-                    if run.color_glyphs.is_empty() { run.color_glyphs = Vec.filled<bool>(run.gids.len(), false) }
-                    run.color_glyphs[i] = true
+                if is_painted {
+                    if painted.color_glyphs.is_empty() { painted.color_glyphs = Vec.filled<bool>(run.gids.len(), false) }
+                    painted.color_glyphs[i] = true
                     break
                 }
             }
@@ -304,7 +303,9 @@ priv fn paint_color_glyphs(fonts: FontRegistry, mut run: TextRun) {
             if cp == 32 { x += run.word_spacing }
         }
     }
-    if run.color_layers.is_empty() && run.color_pictures.is_empty() && run.synthetic_bold {
+    if !painted.color_glyphs.is_empty() {
+        run.painted = .Some(Box.new(move painted))
+    } else if run.synthetic_bold {
         let _ = paint_synthetic_bold_glyphs(fonts, mut run)
     }
 }

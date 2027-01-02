@@ -630,8 +630,8 @@ function normalizeDecodedImageToDataUri(decoded) {
   return null;
 }
 
-/** Size of the scratch block an image is given to the engine through, in parts. */
-const IMAGE_PART_BYTES = 1 << 16;
+/** Size of the scratch block a picture or font is given to the engine through, in parts. */
+const PART_BYTES = 1 << 16;
 
 const EXT_IMAGE_DATA_URI_RE = /data:(image\/(?:webp|avif));base64,([A-Za-z0-9+/=\s]+)/gi;
 const WOFF2_DATA_URI_HAS_RE =
@@ -1126,18 +1126,26 @@ export class BloodPdfEngine {
     let trapped = false;
     try {
       famSlice = this._writeBytes(familyBytes);
-      dataSlice = this._writeBytes(dataBytes);
-      const rc = Number(
-        this._e.bloodpdf_register_font(
-          handle,
-          famSlice.ptr,
-          famSlice.len,
-          weight,
-          italic,
-          dataSlice.ptr,
-          dataSlice.len
-        )
-      );
+      let rc;
+      if (this._takesParts && typeof this._e.bloodpdf_font_register === 'function') {
+        this._writeParts(handle, dataBytes);
+        rc = Number(
+          this._e.bloodpdf_font_register(handle, famSlice.ptr, famSlice.len, weight, italic)
+        );
+      } else {
+        dataSlice = this._writeBytes(dataBytes);
+        rc = Number(
+          this._e.bloodpdf_register_font(
+            handle,
+            famSlice.ptr,
+            famSlice.len,
+            weight,
+            italic,
+            dataSlice.ptr,
+            dataSlice.len
+          )
+        );
+      }
       if (rc < 0) {
         const msg = this._readError(handle);
         throw new BloodPdfError(msg || `bloodpdf_register_font failed (${rc})`, { code: rc });
@@ -1273,20 +1281,14 @@ export class BloodPdfEngine {
       throw new BloodPdfError(`Image "${name}" has empty data`);
     }
     const nameBytes = textEncoder.encode(name.trim());
-    // Given in parts, the engine reserves the image's size and keeps those bytes: linear memory
-    // holds the picture once, not this copy and the engine's at the same time.
-    const parted =
-      typeof this._e.bloodpdf_image_begin === 'function' &&
-      typeof this._e.bloodpdf_image_append === 'function' &&
-      typeof this._e.bloodpdf_image_register === 'function';
     let nameSlice = { ptr: 0, len: 0, allocLen: 0 };
     let dataSlice = { ptr: 0, len: 0, allocLen: 0 };
     let trapped = false;
     try {
       nameSlice = this._writeBytes(nameBytes);
       let rc;
-      if (parted) {
-        this._writeImageParts(handle, dataBytes);
+      if (this._takesParts && typeof this._e.bloodpdf_image_register === 'function') {
+        this._writeParts(handle, dataBytes);
         rc = Number(this._e.bloodpdf_image_register(handle, nameSlice.ptr, nameSlice.len));
       } else {
         dataSlice = this._writeBytes(dataBytes);
@@ -1318,19 +1320,28 @@ export class BloodPdfEngine {
     }
   }
 
+  /** Whether the engine can take a picture or font in parts. */
+  get _takesParts() {
+    return (
+      typeof this._e.bloodpdf_image_begin === 'function' &&
+      typeof this._e.bloodpdf_image_append === 'function'
+    );
+  }
+
   /**
-   * Give the engine an image's bytes in parts (`bloodpdf_image_begin` / `bloodpdf_image_append`)
-   * through one small scratch block of linear memory.
+   * Give the engine a picture's or font's bytes in parts (`bloodpdf_image_begin` /
+   * `bloodpdf_image_append`) through one small scratch block. The engine reserves the whole size
+   * and keeps those bytes, so linear memory never holds them twice.
    * @param {bigint} handle
    * @param {Uint8Array} bytes
    */
-  _writeImageParts(handle, bytes) {
+  _writeParts(handle, bytes) {
     const total = bytes.byteLength >>> 0;
     const beginRc = Number(this._e.bloodpdf_image_begin(handle, total));
     if (beginRc < 0) {
       throw new BloodPdfError(`bloodpdf_image_begin failed (${beginRc})`, { code: beginRc });
     }
-    const scratchLen = Math.min(IMAGE_PART_BYTES, Math.max(16, total));
+    const scratchLen = Math.min(PART_BYTES, Math.max(16, total));
     const ptr = this._e.blood_alloc(scratchLen, 16) >>> 0;
     if (ptr === 0) {
       throw new BloodPdfError(`Wasm blood_alloc(${scratchLen}) failed`);

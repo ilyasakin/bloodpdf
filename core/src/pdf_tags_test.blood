@@ -7,7 +7,8 @@ test "tagged pages preserve content order across links, forms and list items" {
     <ol><li>Number</li><li>Word</li></ol><div style="opacity:.45">Transparent</div>
     <svg width="30" height="30" aria-label="Round"><circle cx="10" cy="10" r="8"/></svg>
     <table><thead><tr><th colspan="2">Group</th></tr></thead><tbody>
-    <tr><td rowspan="2">First</td><td>Second</td></tr><tr><td></td></tr></tbody></table>
+    <tr><td rowspan="2">First</td><td>Second</td></tr><tr><td></td></tr></tbody>
+    <tfoot><tr><td>Sum</td><td>2</td></tr></tfoot></table>
     </body></html>
     """
     let opts = RenderOptions.default()
@@ -20,10 +21,11 @@ test "tagged pages preserve content order across links, forms and list items" {
     assert res.page_count == plain.page_count
     for part in ["/MarkInfo << /Marked true", "/StructTreeRoot", "/Lang (en-GB)", "/Title (Results)",
         "/S /H1 ", "/S /P ", "/S /Link ", "/Type /OBJR", "/StructParent ", "/S /L ",
-        "/S /Lbl ", "/S /LBody ", "/Stm ", "/Alt (Round)", "/Scope /Column", "/ColSpan 2", "/RowSpan 2"] {
+        "/S /LI ", "/S /Lbl ", "/S /LBody ", "/S /Document ", "/S /THead ", "/S /TBody ", "/S /TFoot ",
+        "/Stm ", "/Alt (Round)", "/Scope /Column", "/ColSpan 2", "/RowSpan 2"] {
         assert engine_test_bytes_contains_ascii(pdf, part)
     }
-    assert engine_test_count_ascii(pdf, "/S /TD ") == 3
+    assert engine_test_count_ascii(pdf, "/S /TD ") == 5
     assert engine_test_count_ascii(pdf, "/Type /MCR ") == engine_test_count_ascii(pdf, " >> BDC")
 }
 

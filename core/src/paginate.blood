@@ -76,8 +76,8 @@ priv struct PageBuilder {
 
 // ============================================================================
 // Out-of-line DrawCommand push helpers
-// DrawCommand is 624 bytes; centralizing variant construction and Vec.push
-// avoids inlining 624-byte stack slots and buf_grow_val(624) across 350+ sites.
+// Centralizing variant construction and Vec.push avoids inlining stack slots
+// and buf_grow_val across 350+ sites.
 // ============================================================================
 
 @inline(never)
@@ -237,7 +237,7 @@ pub fn cmd_fill_linear_gradient(mut cmds: Vec<DrawCommand>, rect: Rect, radii: C
 
 @inline(never)
 pub fn cmd_fill_radial_gradient(mut cmds: Vec<DrawCommand>, rect: Rect, radii: CornerRadii, move gradient: RadialGradient) -> () {
-    cmd_push(mut cmds, DrawCommand.FillRadialGradient { rect, radii, gradient: move gradient })
+    cmd_push(mut cmds, DrawCommand.FillRadialGradient { rect, radii, gradient: Box.new(move gradient) })
 }
 
 @inline(never)
@@ -11487,8 +11487,8 @@ pub fn cull_run_to_clip(move run: TextRun, clip: Rect, fonts: FontRegistry) -> O
     if !paint_clip_active(clip) {
         return .Some(run)
     }
-    let whole_only = !run.y_offsets.is_empty() || run.pos_marks || !run.color_glyphs.is_empty()
-        || !run.color_layers.is_empty() || run.actual_text || run.synthetic_bold
+    let has_color = if run.painted is .Some(p) { !p.view().color_glyphs.is_empty() || !p.view().color_layers.is_empty() } else { false }
+    let whole_only = !run.y_offsets.is_empty() || run.pos_marks || has_color || run.actual_text || run.synthetic_bold
         || run.synthetic_oblique_tan != 0.0 || run.stroke_color.is_some() || run.stroke_width > 0.0
     let slack = if whole_only { run.font_size + run.stroke_width } else { 0.0 }
     let (cx0, cy0, cx1, cy1) = run_conservative_ink(fonts, run, slack)
@@ -12928,6 +12928,18 @@ priv fn apply_color_filter_to_stops(mut stops: Vec<GradientStop>, op: FilterOp) 
     }
 }
 
+priv fn filter_linear_grad(move boxed: Box<LinearGradient>, op: FilterOp) -> Box<LinearGradient> {
+    let g = (move boxed).into_inner()
+    apply_color_filter_to_stops(mut g.stops, op)
+    Box.new(move g)
+}
+
+priv fn filter_radial_grad(move boxed: Box<RadialGradient>, op: FilterOp) -> Box<RadialGradient> {
+    let g = (move boxed).into_inner()
+    apply_color_filter_to_stops(mut g.stops, op)
+    Box.new(move g)
+}
+
 priv fn apply_color_filter_to_cmds(move cmds: Vec<DrawCommand>, op: FilterOp) -> Vec<DrawCommand> {
     let out: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(cmds.len())
     for c in move cmds {
@@ -12955,8 +12967,7 @@ priv fn apply_color_filter_to_cmds(move cmds: Vec<DrawCommand>, op: FilterOp) ->
                 cmd_fill_linear_gradient(mut out, rect, radii, move gradient)
             }
             DrawCommand.FillRadialGradient { rect, radii, gradient } => {
-                apply_color_filter_to_stops(mut gradient.stops, op)
-                cmd_fill_radial_gradient(mut out, rect, radii, move gradient)
+                cmd_push(mut out, DrawCommand.FillRadialGradient { rect, radii, gradient: filter_radial_grad(move gradient, op) })
             }
             DrawCommand.FillConicGradient { rect, radii, gradient } => {
                 apply_color_filter_to_stops(mut gradient.stops, op)
@@ -12965,10 +12976,10 @@ priv fn apply_color_filter_to_cmds(move cmds: Vec<DrawCommand>, op: FilterOp) ->
             DrawCommand.DrawPath { path } => {
                 if path.fill_color is .Some(fc) { path.fill_color = .Some(apply_color_filter_op(fc, op)) }
                 if path.stroke_color is .Some(sc) { path.stroke_color = .Some(apply_color_filter_op(sc, op)) }
-                if std.mem.take(mut path.fill_gradient) is .Some(fg) { apply_color_filter_to_stops(mut fg.stops, op); path.fill_gradient = .Some(move fg) }
-                if std.mem.take(mut path.stroke_gradient) is .Some(sg) { apply_color_filter_to_stops(mut sg.stops, op); path.stroke_gradient = .Some(move sg) }
-                if std.mem.take(mut path.fill_radial_gradient) is .Some(frg) { apply_color_filter_to_stops(mut frg.stops, op); path.fill_radial_gradient = .Some(move frg) }
-                if std.mem.take(mut path.stroke_radial_gradient) is .Some(srg) { apply_color_filter_to_stops(mut srg.stops, op); path.stroke_radial_gradient = .Some(move srg) }
+                if std.mem.take(mut path.fill_gradient) is .Some(fg) { path.fill_gradient = .Some(filter_linear_grad(move fg, op)) }
+                if std.mem.take(mut path.stroke_gradient) is .Some(sg) { path.stroke_gradient = .Some(filter_linear_grad(move sg, op)) }
+                if std.mem.take(mut path.fill_radial_gradient) is .Some(frg) { path.fill_radial_gradient = .Some(filter_radial_grad(move frg, op)) }
+                if std.mem.take(mut path.stroke_radial_gradient) is .Some(srg) { path.stroke_radial_gradient = .Some(filter_radial_grad(move srg, op)) }
                 cmd_draw_path(mut out, move path)
             }
             DrawCommand.DrawText { run } => {
@@ -13063,7 +13074,7 @@ priv fn translate_draw_commands(move cmds: Vec<DrawCommand>, dx: f64, dy: f64) -
                 cmd_fill_linear_gradient(mut out, Rect { x: rect.x + dx, y: rect.y + dy, w: rect.w, h: rect.h }, radii, translate_linear_grad(move gradient, dx, dy))
             }
             DrawCommand.FillRadialGradient { rect, radii, gradient } => {
-                cmd_fill_radial_gradient(mut out, Rect { x: rect.x + dx, y: rect.y + dy, w: rect.w, h: rect.h }, radii, translate_radial_grad(move gradient, dx, dy))
+                cmd_fill_radial_gradient(mut out, Rect { x: rect.x + dx, y: rect.y + dy, w: rect.w, h: rect.h }, radii, translate_radial_grad((move gradient).into_inner(), dx, dy))
             }
             DrawCommand.FillConicGradient { rect, radii, gradient } => {
                 cmd_fill_conic_gradient(mut out, Rect { x: rect.x + dx, y: rect.y + dy, w: rect.w, h: rect.h }, radii, move gradient)
@@ -13076,13 +13087,11 @@ priv fn translate_draw_commands(move cmds: Vec<DrawCommand>, dx: f64, dy: f64) -
             }
             DrawCommand.DrawPath { path } => {
                 path.ops = translate_path_ops(move path.ops, dx, dy)
-                let lg_opt = std.mem.take(mut path.fill_gradient)
-                if lg_opt is .Some(lg) {
-                    path.fill_gradient = .Some(translate_linear_grad(lg.clone(), dx, dy))
+                if std.mem.take(mut path.fill_gradient) is .Some(g) {
+                    path.fill_gradient = .Some(Box.new(translate_linear_grad((move g).into_inner(), dx, dy)))
                 }
-                let rg_opt = std.mem.take(mut path.fill_radial_gradient)
-                if rg_opt is .Some(rg) {
-                    path.fill_radial_gradient = .Some(translate_radial_grad(rg.clone(), dx, dy))
+                if std.mem.take(mut path.fill_radial_gradient) is .Some(g) {
+                    path.fill_radial_gradient = .Some(Box.new(translate_radial_grad((move g).into_inner(), dx, dy)))
                 }
                 cmd_draw_path(mut out, move path)
             }
@@ -18155,9 +18164,11 @@ priv fn sess_scan_common_tag_bounds(sess: StreamingPaginatorSession, min_id: u32
 }
 
 priv fn tag_role_keep_for_audit(n: TagNode) -> bool {
-    if n.repeat || packed_str_has(";Link;H1;H2;H3;H4;H5;H6;", n.role) { return true }
-    if str_eq(n.role, "Figure") { return n.alt.is_empty() }
-    false
+    match n.role {
+        TagRole.Link | TagRole.H1 | TagRole.H2 | TagRole.H3 | TagRole.H4 | TagRole.H5 | TagRole.H6 => true
+        TagRole.Figure => n.repeat || n.alt().is_empty()
+        _ => n.repeat
+    }
 }
 
 @inline(never)
@@ -18167,7 +18178,7 @@ priv fn sess_init_tag_pin(sess: StreamingPaginatorSession, mut tags: TagTree, do
     for i in 0..lim {
         let tid = dom.nodes[i].pdf_tag_id
         if tid > max_pin { max_pin = tid }
-        if tid > 0u32 && tid.to_u64() < tags.nodes.len() && str_eq(tags.nodes[tid.to_u64()].role, "Lbl") {
+        if tid > 0u32 && tid.to_u64() < tags.nodes.len() && tags.nodes[tid.to_u64()].role == TagRole.Lbl {
             if tid + 1u32 > max_pin { max_pin = tid + 1u32 }
         }
     }

@@ -1656,8 +1656,8 @@ test "layout svg gradient stops take stop-color from the document cascade" {
     """
     let p = lt_svg_paths(lt_run_layout(html, 400.0, 400.0), "g")
     let .Some(g) = p[0].fill_gradient else { assert false; return }
-    assert g.stops[0].color == Color.rgb(242, 193, 78)
-    assert g.stops[1].color == Color.rgba(10, 127, 90, 128)
+    assert g.view().stops[0].color == Color.rgb(242, 193, 78)
+    assert g.view().stops[1].color == Color.rgba(10, 127, 90, 128)
 }
 
 test "layout inline svg images share raster resources and fit their viewport" {

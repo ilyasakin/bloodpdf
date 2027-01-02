@@ -4,13 +4,119 @@ namespace bloodpdf
 // and the parser recycling DOM indices for subsequent batches of table rows.
 pub struct TagNode {
     pub parent: u32
-    pub role: str
+    pub row_span: u32
+    // The few nodes that name themselves or their language have it here.
+    pub text: Option<Box<TagText>>
+    pub col_span: u16
+    pub role: TagRole
+    pub scope: TagScope
+    pub repeat: bool
+}
+
+pub struct TagText {
     pub alt: str
     pub lang: str
-    pub row_span: u32
-    pub col_span: u32
-    pub scope: str
-    pub repeat: bool
+}
+
+// Structure types of ISO 32000-1 §14.8.4.
+@derive(Copy, Eq, Show)
+pub enum TagRole {
+    // No element of its own: its children belong to its parent.
+    None
+    Document
+    H1
+    H2
+    H3
+    H4
+    H5
+    H6
+    P
+    BlockQuote
+    Quote
+    Code
+    Art
+    Sect
+    Div
+    L
+    LI
+    Lbl
+    LBody
+    Table
+    THead
+    TBody
+    TFoot
+    TR
+    TH
+    TD
+    Caption
+    Link
+    Figure
+    Formula
+    Note
+    Span
+}
+
+@derive(Copy, Eq, Show)
+pub enum TagScope {
+    None
+    Row
+    Column
+    Both
+}
+
+// As a PDF writes it.
+fn TagRole.pdf_name(role: TagRole) -> str {
+    match role {
+        TagRole.None => ""
+        TagRole.Document => "Document"
+        TagRole.H1 => "H1"
+        TagRole.H2 => "H2"
+        TagRole.H3 => "H3"
+        TagRole.H4 => "H4"
+        TagRole.H5 => "H5"
+        TagRole.H6 => "H6"
+        TagRole.P => "P"
+        TagRole.BlockQuote => "BlockQuote"
+        TagRole.Quote => "Quote"
+        TagRole.Code => "Code"
+        TagRole.Art => "Art"
+        TagRole.Sect => "Sect"
+        TagRole.Div => "Div"
+        TagRole.L => "L"
+        TagRole.LI => "LI"
+        TagRole.Lbl => "Lbl"
+        TagRole.LBody => "LBody"
+        TagRole.Table => "Table"
+        TagRole.THead => "THead"
+        TagRole.TBody => "TBody"
+        TagRole.TFoot => "TFoot"
+        TagRole.TR => "TR"
+        TagRole.TH => "TH"
+        TagRole.TD => "TD"
+        TagRole.Caption => "Caption"
+        TagRole.Link => "Link"
+        TagRole.Figure => "Figure"
+        TagRole.Formula => "Formula"
+        TagRole.Note => "Note"
+        TagRole.Span => "Span"
+    }
+}
+
+fn TagScope.pdf_name(scope: TagScope) -> str {
+    match scope {
+        TagScope.None => ""
+        TagScope.Row => "Row"
+        TagScope.Column => "Column"
+        TagScope.Both => "Both"
+    }
+}
+
+pub fn TagNode.alt(n: TagNode) -> str {
+    if n.text is .Some(t) { t.view().alt.clone() } else { "" }
+}
+
+pub fn TagNode.lang(n: TagNode) -> str {
+    if n.text is .Some(t) { t.view().lang.clone() } else { "" }
 }
 
 pub struct TagTree {
@@ -77,24 +183,19 @@ pub fn TagTree.evict_range(mut tree: TagTree, flush_end: u32) -> () {
     }
     let keep_tail = total - (pin + drop_n)
     for k in 0..keep_tail {
-        tree.nodes[pin + k] = std.mem.replace(mut tree.nodes[pin + drop_n + k], TagNode.new(0u32, "", false))
+        tree.nodes[pin + k] = std.mem.replace(mut tree.nodes[pin + drop_n + k], TagNode.new(0u32, TagRole.None, false))
     }
     tree.nodes.truncate(pin + keep_tail)
     tree.evicted_base = flush_end
 }
 
-@inline(never)
-priv fn TagNode.new(parent: u32, move role: str, repeat: bool) -> TagNode {
-    TagNode {
-        parent, role: move role, repeat
-        alt: "", lang: "", scope: ""
-        row_span: 1u32, col_span: 1u32
-    }
+priv fn TagNode.new(parent: u32, role: TagRole, repeat: bool) -> TagNode {
+    TagNode { parent, role, repeat, text: .None, scope: TagScope.None, row_span: 1u32, col_span: 1u16 }
 }
 
 pub fn TagTree.new() -> TagTree {
     TagTree {
-        nodes: [TagNode.new(0u32, "", false), TagNode.new(0u32, "Document", false)]
+        nodes: [TagNode.new(0u32, TagRole.None, false), TagNode.new(0u32, TagRole.Document, false)]
         lang: ""
     }
 }
@@ -104,14 +205,14 @@ priv fn tag_native_heading_level(tag: str) -> u8 {
     if idx >= 0 { (idx + 1).to_u8() } else { 0u8 }
 }
 
-priv fn tag_heading_role_for_level(lvl: u8) -> str {
+priv fn tag_heading_role_for_level(lvl: u8) -> TagRole {
     match lvl {
-        1u8 => "H1"
-        2u8 => "H2"
-        3u8 => "H3"
-        4u8 => "H4"
-        5u8 => "H5"
-        _ => "H6"
+        1u8 => TagRole.H1
+        2u8 => TagRole.H2
+        3u8 => TagRole.H3
+        4u8 => TagRole.H4
+        5u8 => TagRole.H5
+        _ => TagRole.H6
     }
 }
 
@@ -229,8 +330,8 @@ priv fn tag_aria_name(dom: DomTree, id: u32, mut id_map: Map<str, u32>, mut id_m
 // Blink AXNodeObject::DetermineAriaRole() — evaluates space-separated role token
 // list left-to-right and returns the first recognized role:
 // (pdf_role, implicit_scope, is_presentation_token)
-priv fn tag_parse_explicit_aria_role(tag: str, dom: DomTree, id: u32) -> (str, str, bool) {
-    let .Some(raw) = dom.node_get_attr(id, "role") else { return ("", "", false) }
+priv fn tag_parse_explicit_aria_role(tag: str, dom: DomTree, id: u32) -> (TagRole, TagScope, bool) {
+    let .Some(raw) = dom.node_get_attr(id, "role") else { return (TagRole.None, TagScope.None, false) }
     let b = std.bytes.of_str(raw)
     let pos: u64 = 0u64
     let n = b.len()
@@ -245,64 +346,64 @@ priv fn tag_parse_explicit_aria_role(tag: str, dom: DomTree, id: u32) -> (str, s
         if pos > s {
             let tok = std.text.ascii_lower_str(std.text.from_utf8_slice(b[s..pos]) ?? "")
             match packed_str_idx(";presentation;none;heading;img;graphics-document;graphics-symbol;list;listitem;table;grid;treegrid;rowgroup;row;columnheader;rowheader;cell;gridcell;blockquote;code;paragraph;article;main;navigation;region;complementary;search;form;note;doc-note;doc-footnote;caption;math;link;group;generic;document;", tok) {
-                0 | 1 => return ("", "", true)
-                2 => return (tag_heading_role_for_level(tag_heading_level_blink(tag, dom, id)), "", false)
-                3 | 4 | 5 => return ("Figure", "", false)
-                6 => return ("L", "", false)
-                7 => return ("LI", "", false)
-                8 | 9 | 10 => return ("Table", "", false)
-                11 => return ("TBody", "", false)
-                12 => return ("TR", "", false)
-                13 => return ("TH", "Column", false)
-                14 => return ("TH", "Row", false)
-                15 | 16 => return ("TD", "", false)
-                17 => return ("BlockQuote", "", false)
-                18 => return ("Code", "", false)
-                19 => return ("P", "", false)
-                20 => return ("Art", "", false)
-                21 | 22 | 23 | 24 | 25 | 26 => return ("Sect", "", false)
-                27 | 28 | 29 => return ("Note", "", false)
-                30 => return ("Caption", "", false)
-                31 => return ("Formula", "", false)
-                32 => return ("Link", "", false)
-                33 | 34 => return ("Div", "", false)
-                35 => return ("Document", "", false)
+                0 | 1 => return (TagRole.None, TagScope.None, true)
+                2 => return (tag_heading_role_for_level(tag_heading_level_blink(tag, dom, id)), TagScope.None, false)
+                3 | 4 | 5 => return (TagRole.Figure, TagScope.None, false)
+                6 => return (TagRole.L, TagScope.None, false)
+                7 => return (TagRole.LI, TagScope.None, false)
+                8 | 9 | 10 => return (TagRole.Table, TagScope.None, false)
+                11 => return (TagRole.TBody, TagScope.None, false)
+                12 => return (TagRole.TR, TagScope.None, false)
+                13 => return (TagRole.TH, TagScope.Column, false)
+                14 => return (TagRole.TH, TagScope.Row, false)
+                15 | 16 => return (TagRole.TD, TagScope.None, false)
+                17 => return (TagRole.BlockQuote, TagScope.None, false)
+                18 => return (TagRole.Code, TagScope.None, false)
+                19 => return (TagRole.P, TagScope.None, false)
+                20 => return (TagRole.Art, TagScope.None, false)
+                21 | 22 | 23 | 24 | 25 | 26 => return (TagRole.Sect, TagScope.None, false)
+                27 | 28 | 29 => return (TagRole.Note, TagScope.None, false)
+                30 => return (TagRole.Caption, TagScope.None, false)
+                31 => return (TagRole.Formula, TagScope.None, false)
+                32 => return (TagRole.Link, TagScope.None, false)
+                33 | 34 => return (TagRole.Div, TagScope.None, false)
+                35 => return (TagRole.Document, TagScope.None, false)
                 _ => ()
             }
         }
     }
-    ("", "", false)
+    (TagRole.None, TagScope.None, false)
 }
 
-priv fn tag_role(tag: str, dom: DomTree, id: u32) -> str {
+priv fn tag_role(tag: str, dom: DomTree, id: u32) -> TagRole {
     match packed_str_idx(";h1;h2;h3;h4;h5;h6;p;pre;blockquote;q;code;article;section;main;nav;aside;div;header;footer;figure;ol;ul;li;table;caption;figcaption;thead;tbody;tfoot;tr;th;td;a;img;svg;math;", tag) {
-        0 => "H1"
-        1 => "H2"
-        2 => "H3"
-        3 => "H4"
-        4 => "H5"
-        5 => "H6"
-        6 | 7 => "P"
-        8 => "BlockQuote"
-        9 => "Quote"
-        10 => "Code"
-        11 => "Art"
-        12 | 13 | 14 | 15 => "Sect"
-        16 | 17 | 18 | 19 => "Div"
-        20 | 21 => "L"
-        22 => "LI"
-        23 => "Table"
-        24 | 25 => "Caption"
-        26 => "THead"
-        27 => "TBody"
-        28 => "TFoot"
-        29 => "TR"
-        30 => "TH"
-        31 => "TD"
-        32 => if dom.node_has_attr(id, "href") { "Link" } else { "" }
-        33 | 34 => "Figure"
-        35 => "Formula"
-        _ => ""
+        0 => TagRole.H1
+        1 => TagRole.H2
+        2 => TagRole.H3
+        3 => TagRole.H4
+        4 => TagRole.H5
+        5 => TagRole.H6
+        6 | 7 => TagRole.P
+        8 => TagRole.BlockQuote
+        9 => TagRole.Quote
+        10 => TagRole.Code
+        11 => TagRole.Art
+        12 | 13 | 14 | 15 => TagRole.Sect
+        16 | 17 | 18 | 19 => TagRole.Div
+        20 | 21 => TagRole.L
+        22 => TagRole.LI
+        23 => TagRole.Table
+        24 | 25 => TagRole.Caption
+        26 => TagRole.THead
+        27 => TagRole.TBody
+        28 => TagRole.TFoot
+        29 => TagRole.TR
+        30 => TagRole.TH
+        31 => TagRole.TD
+        32 => if dom.node_has_attr(id, "href") { TagRole.Link } else { TagRole.None }
+        33 | 34 => TagRole.Figure
+        35 => TagRole.Formula
+        _ => TagRole.None
     }
 }
 
@@ -342,10 +443,10 @@ priv fn tag_cell_attrs(mut node: TagNode, dom: DomTree, id: u32) {
     // Blink AXTableCell: native colspan/rowspan take precedence over aria-colspan/aria-rowspan.
     if dom.node_get_attr(id, "colspan") is .Some(raw) {
         let n = parse_u64_ascii(raw.trim()) ?? 1u64
-        node.col_span = std.num.max(1u64, std.num.min(n, 1000u64)).to_u32()
+        node.col_span = std.num.max(1u64, std.num.min(n, 1000u64)).to_u16()
     } else if dom.node_get_attr(id, "aria-colspan") is .Some(raw) {
         let n = parse_u64_ascii(raw.trim()) ?? 1u64
-        node.col_span = std.num.max(1u64, std.num.min(n, 1000u64)).to_u32()
+        node.col_span = std.num.max(1u64, std.num.min(n, 1000u64)).to_u16()
     }
     if dom.node_get_attr(id, "rowspan") is .Some(raw) {
         let n = parse_u64_ascii(raw.trim()) ?? 1u64
@@ -354,12 +455,12 @@ priv fn tag_cell_attrs(mut node: TagNode, dom: DomTree, id: u32) {
         let n = parse_u64_ascii(raw.trim()) ?? 1u64
         node.row_span = std.num.min(n, 65534u64).to_u32()
     }
-    if str_eq(node.role, "TH") && dom.node_get_attr(id, "scope") is .Some(raw) {
+    if node.role == TagRole.TH && dom.node_get_attr(id, "scope") is .Some(raw) {
         node.scope = match std.text.ascii_lower_str(raw.trim()) {
-            "row" | "rowgroup" => "Row"
-            "col" | "colgroup" => "Column"
-            "both" => "Both"
-            _ => ""
+            "row" | "rowgroup" => TagScope.Row
+            "col" | "colgroup" => TagScope.Column
+            "both" => TagScope.Both
+            _ => TagScope.None
         }
     }
 }
@@ -373,7 +474,7 @@ priv fn TagTree.finish_row_spans(mut tree: TagTree, start: u64) {
     while i > start {
         i -= 1
         let parent = tree.nodes[i].parent
-        if str_eq(tree.nodes[i].role, "TR") {
+        if tree.nodes[i].role == TagRole.TR {
             let count = remaining.lookup(parent) ?? 0u32
             remaining.insert(parent, count + 1u32)
         } else if tree.nodes[i].row_span == 0u32 {
@@ -431,7 +532,7 @@ pub fn TagTree.append_dom(
         // The list marker is painted on the li itself. DOM children belong
         // to the LBody immediately following that marker's Lbl.
         let p_phys = tree.phys_idx(parent)
-        if str_eq(tree.nodes[p_phys].role, "Lbl") {
+        if tree.nodes[p_phys].role == TagRole.Lbl {
             parent += 1u32
             if !tree.is_resident(parent) { continue }
             p_phys = tree.phys_idx(parent)
@@ -455,7 +556,7 @@ pub fn TagTree.append_dom(
                     last_style = ps
                     last_text = tree.logical_len()
                     dom.nodes[i].pdf_tag_id = last_text
-                    tree.nodes.push(TagNode.new(parent, "Span", repeat))
+                    tree.nodes.push(TagNode.new(parent, TagRole.Span, repeat))
                 }
             }
             continue
@@ -486,77 +587,77 @@ pub fn TagTree.append_dom(
             pres_table[i] = true
         }
         let in_pres_table = pres_table[n.parent.to_u64()]
-        if in_pres_table && str_empty(explicit_role) && tag_k >= 6 && tag_k <= 9 {
+        if in_pres_table && explicit_role == TagRole.None && tag_k >= 6 && tag_k <= 9 {
             pres_table[i] = true
         }
         if (hidden || decorative) && (tag_k == 3 || tag_k == 4) { continue }
         // Transparent wrappers still pass through visible children. CSS
         // visibility, unlike display:none, can be reset by a descendant.
         let role = if hidden || decorative {
-            ""
-        } else if !str_empty(explicit_role) {
+            TagRole.None
+        } else if explicit_role != TagRole.None {
             explicit_role
         } else if styled && pool.styles[sid].is_footnote {
-            "Note"
+            TagRole.Note
         } else if in_pres_table && tag_k >= 6 {
-            ""
+            TagRole.None
         } else {
             tag_role(tag, dom, id)
         }
-        if str_empty(role) {
+        if role == TagRole.None {
             if str_empty(lang) && str_empty(aria_name) {
                 dom.nodes[i].pdf_tag_id = parent
                 continue
             }
-            role = if tag_k == 5 { "Div" } else { "Span" }
+            role = if tag_k == 5 { TagRole.Div } else { TagRole.Span }
         }
-        let node = TagNode.new(parent, move role, repeat || tag_k == 6 || tag_k == 7)
-        node.lang = move lang
-        if !str_empty(aria_scope) {
-            node.scope = aria_scope
-        }
-        let role_k = packed_str_idx(";Figure;TH;TD;Formula;LI;", node.role)
-        if role_k == 0 {
-            let .Some(alt) = tag_figure_alt_with_aria(dom, id, n.is_svg, aria_name) else { continue }
-            if n.is_svg && str_empty(alt.trim()) {
+        let node = TagNode.new(parent, role, repeat || tag_k == 6 || tag_k == 7)
+        node.scope = aria_scope
+        let alt = ""
+        if node.role == TagRole.Figure {
+            let .Some(figure_alt) = tag_figure_alt_with_aria(dom, id, n.is_svg, aria_name) else { continue }
+            if n.is_svg && str_empty(figure_alt.trim()) {
                 // Keep actual text in an unnamed diagram in reading order.
                 // A purely graphical SVG has no marked runs and is pruned.
                 if str_empty(dom_text_content(dom, id).trim()) { continue }
-                node.role = "Span"
+                node.role = TagRole.Span
             } else {
-                node.alt = move alt
+                alt = move figure_alt
             }
-        } else if role_k == 1 || role_k == 2 {
+        } else if node.role == TagRole.TH || node.role == TagRole.TD {
             tag_cell_attrs(mut node, dom, id)
             let group = tree.nodes[p_phys].parent
-            if role_k == 1 && str_empty(node.scope) && tree.is_resident(group) && str_eq(tree.nodes[tree.phys_idx(group)].role, "THead") {
-                node.scope = "Column"
+            if node.role == TagRole.TH && node.scope == TagScope.None && tree.is_resident(group) && tree.nodes[tree.phys_idx(group)].role == TagRole.THead {
+                node.scope = TagScope.Column
             }
             if node.row_span == 0u32 { open_spans = true }
             if !str_empty(aria_name) {
-                node.alt = move aria_name
+                alt = move aria_name
             }
-        } else if role_k == 3 {
+        } else if node.role == TagRole.Formula {
             // ISO 14289-1 §7.7 / MathML: aria-labelledby > aria-label > MathML alttext > expression text
             if !str_empty(aria_name) {
-                node.alt = move aria_name
+                alt = move aria_name
             } else if dom.node_get_attr(id, "alttext") is .Some(at) && !str_empty(at.trim()) {
-                node.alt = at.trim()
+                alt = at.trim()
             } else {
                 let txt = dom_text_content(dom, id).trim()
-                if !str_empty(txt) { node.alt = move txt }
+                if !str_empty(txt) { alt = move txt }
             }
         } else if !str_empty(aria_name) {
-            node.alt = move aria_name
+            alt = move aria_name
+        }
+        if !alt.is_empty() || !lang.is_empty() {
+            node.text = .Some(Box.new(TagText { alt: move alt, lang: move lang }))
         }
         let tag_id = tree.logical_len()
-        let list_item = role_k == 4
+        let list_item = node.role == TagRole.LI
         dom.nodes[i].pdf_tag_id = tag_id
         tree.nodes.push(move node)
         if list_item {
             dom.nodes[i].pdf_tag_id = tree.logical_len()
-            tree.nodes.push(TagNode.new(tag_id, "Lbl", repeat))
-            tree.nodes.push(TagNode.new(tag_id, "LBody", repeat))
+            tree.nodes.push(TagNode.new(tag_id, TagRole.Lbl, repeat))
+            tree.nodes.push(TagNode.new(tag_id, TagRole.LBody, repeat))
         }
     }
     if open_spans { tree.finish_row_spans(first_tag) }

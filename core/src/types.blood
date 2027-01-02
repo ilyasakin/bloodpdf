@@ -3305,7 +3305,8 @@ pub struct Type3GlyphDef {
     pub unicode_seq: str = ""
 }
 
-pub struct TextRun {
+// The glyphs of a run that are painted as shapes of their own: the layers of color glyphs, or a Type 3 font.
+pub struct PaintedGlyphs {
     pub color_glyphs: Vec<bool> = []
     pub color_layers: Vec<VectorPath> = []
     /// Image id and place of each bitmap emoji
@@ -3313,6 +3314,10 @@ pub struct TextRun {
     pub t3_glyphs: Vec<Type3GlyphDef> = []
     pub t3_codes: Vec<u8> = []
     pub t3_mark_codes: Vec<u8> = []
+}
+
+pub struct TextRun {
+    pub painted: Option<Box<PaintedGlyphs>> = .None
     pub x: f64
     pub y: f64
     pub font_id: u32
@@ -3442,10 +3447,15 @@ pub enum FillRule {
     EvenOdd
 }
 
+pub fn box_opt<T>(move value: Option<T>) -> Option<Box<T>> {
+    if move value is .Some(v) { .Some(Box.new(move v)) } else { .None }
+}
+
+// The gradients are boxed: few paths have one, and a page holds many paths.
 pub struct VectorPath {
     pub ops: Vec<PathOp>
     pub fill_color: Option<Color>
-    pub fill_gradient: Option<LinearGradient>
+    pub fill_gradient: Option<Box<LinearGradient>>
     pub fill_rule: FillRule
     pub stroke_color: Option<Color>
     pub stroke_width: f64
@@ -3455,11 +3465,10 @@ pub struct VectorPath {
     pub dash_offset: f64
     pub fill_opacity: f64
     pub stroke_opacity: f64
-    pub fill_radial_gradient: Option<RadialGradient> = .None
-    pub stroke_gradient: Option<LinearGradient> = .None
-    pub stroke_radial_gradient: Option<RadialGradient> = .None
+    pub fill_radial_gradient: Option<Box<RadialGradient>> = .None
+    pub stroke_gradient: Option<Box<LinearGradient>> = .None
+    pub stroke_radial_gradient: Option<Box<RadialGradient>> = .None
     pub paint_order_stroke_first: bool = false
-    pub clip_fill_rect: Option<Rect> = .None
 }
 
 @inline(never)
@@ -3503,6 +3512,7 @@ pub enum BoxKind {
     Anonymous
 }
 
+// A page holds thousands of commands and each takes the room of the largest, so what is large and rare is boxed.
 pub enum DrawCommand {
     BeginFigure { tag_id: u32 }
     EndFigure
@@ -3526,7 +3536,7 @@ pub enum DrawCommand {
     FillBlurredInsetRect { pad_rect: Rect, hole: Rect, hole_radii: CornerRadii, outer_rect: Rect, color: Color, sigma: f64 }
     StrokeRect { rect: Rect, radii: CornerRadii, color: Color, width: f64, style: BorderStyle }
     FillLinearGradient { rect: Rect, radii: CornerRadii, gradient: LinearGradient }
-    FillRadialGradient { rect: Rect, radii: CornerRadii, gradient: RadialGradient }
+    FillRadialGradient { rect: Rect, radii: CornerRadii, gradient: Box<RadialGradient> }
     FillConicGradient { rect: Rect, radii: CornerRadii, gradient: ConicGradient }
     DrawLine { x1: f64, y1: f64, x2: f64, y2: f64, color: Color, width: f64, style: BorderStyle }
     DrawTextDecoration { x1: f64, y1: f64, x2: f64, y2: f64, color: Color, width: f64, style: TextDecorationStyle }

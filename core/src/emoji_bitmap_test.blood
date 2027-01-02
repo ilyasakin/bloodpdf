@@ -137,7 +137,7 @@ test "CBDT emoji inside Form XObject opacity group does not OOM reserved_img_ids
     } catch { PdfError { .. } => { assert false; return } }
     let run = fonts.shape_run(eid, "😀", 16.0, Color.black(), 20.0, 40.0, 0.0, 0.0)
     paint_color_glyphs(fonts, mut run)
-    assert run.color_pictures.len() == 1u64
+    assert run.painted is .Some(p) && p.view().color_pictures.len() == 1u64
     let sw = StreamingPdfWriter.new(false)
     let enc = PageStreamEncoder.new()
     let page_id = enc.begin_page_direct(mut sw, fonts)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 import subprocess
@@ -138,6 +139,24 @@ class BloodPdfPythonTests(unittest.TestCase):
 
         with self.assertRaises(bloodpdf.BloodPdfError):
             engine.render("<p>Closed engine</p>")
+
+    def test_registered_fonts_and_images_are_in_linear_memory_once(self) -> None:
+        # 6 MiB each, as zeros after the end of the file count for nothing.
+        font = self._font_path("IBMPlexSans-Regular.ttf").read_bytes().ljust(6 << 20, b"\0")
+        image = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==").ljust(6 << 20, b"\0")
+        cases = (
+            ("bloodpdf_font_register", lambda e: e.register_font("Test", font), "<p style='font-family:Test'>Once</p>"),
+            ("bloodpdf_image_register", lambda e: e.register_image("icon", image), "<img src='icon'>"),
+        )
+        for export, register, html in cases:
+            with self.subTest(export), bloodpdf.Engine() as engine, bloodpdf.Engine() as older:
+                # A module without this export gets the whole file in one piece.
+                del older._funcs[export]
+                register(engine)
+                register(older)
+                self.assertLess(engine._memory.data_len(engine._store), 10 << 20)
+                self.assertGreater(older._memory.data_len(older._store), 12 << 20)
+                self.assertEqual(sha256_hex(engine.render(html)), sha256_hex(older.render(html)))
 
     def test_multipage_table(self) -> None:
         rows = "".join(
