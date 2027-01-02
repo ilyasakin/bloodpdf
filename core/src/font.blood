@@ -2083,35 +2083,31 @@ priv fn ot_calt_mark_gid(ag: [u16], gid: u16, mut lo: u64, mut hi: u64, mut non_
     if !found { non_ascii = true }
 }
 
-// The first and last glyph of the range `i` of a coverage table.
-priv fn ot_cov_range(b: [u8], cov_off: u64, end: u64, i: u64) -> Option<(u64, u64)> {
-    if cov_off + 4 > end { return .None }
-    let fmt = font_u16_be(b, cov_off)
-    let cnt = font_u16_be(b, cov_off + 2).to_u64()
-    if i >= cnt { return .None }
-    if fmt == 1 && cov_off + 4 + cnt * 2 <= end {
-        let g = font_u16_be(b, cov_off + 4 + i * 2).to_u64()
-        return .Some((g, g))
-    }
-    if fmt == 2 && cov_off + 4 + cnt * 6 <= end {
-        let ro = cov_off + 4 + i * 6
-        return .Some((font_u16_be(b, ro).to_u64(), font_u16_be(b, ro + 2).to_u64()))
-    }
-    .None
+// The bits of `first` to `last`, each counted modulo 64.
+priv fn ot_span_bits(first: u64, last: u64) -> u64 {
+    if last >= first + 63u64 { return 0xFFFF_FFFF_FFFF_FFFFu64 }
+    let run = (1u64 << (last - first + 1u64)) - 1u64
+    let at = first & 63u64
+    if at == 0u64 { run } else { (run << at) | (run >> (64u64 - at)) }
 }
 
 // The glyphs of a coverage table, by their low 6 bits and by the next 6. A glyph with a bit that isn't set isn't covered.
-priv fn ot_cov_digest(b: [u8], cov_off: u64, end: u64) -> (u64, u64) {
+// `entries` is how many more entries may be read for the font. After that, every bit is set.
+priv fn ot_cov_digest(b: [u8], cov_off: u64, end: u64, mut entries: u64) -> (u64, u64) {
+    let fmt = font_u16_be(b, cov_off)
+    let count = font_u16_be(b, cov_off + 2).to_u64()
+    if count > entries { return (0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64) }
+    entries -= count
     let (lo, hi): (u64, u64) = (0u64, 0u64)
-    let i: u64 = 0
-    while ot_cov_range(b, cov_off, end, i) is .Some((first, last)) {
-        if last >= first + 4032u64 { return (0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64) }
-        for g in first..(last + 1u64) {
-            if g > first + 63u64 && (g & 63u64) != 0u64 { continue }
-            lo = lo | (1u64 << (g & 63u64))
-            hi = hi | (1u64 << ((g >> 6u64) & 63u64))
-        }
-        i += 1u64
+    let size: u64 = if fmt == 1 { 2 } else { 6 }
+    if fmt == 0 || fmt > 2 || cov_off + 4 + count * size > end { return (lo, hi) }
+    for i in 0..count {
+        let at = cov_off + 4 + i * size
+        let first = font_u16_be(b, at).to_u64()
+        let last = if fmt == 1 { first } else { font_u16_be(b, at + 2).to_u64() }
+        if last < first { continue }
+        lo = lo | ot_span_bits(first, last)
+        hi = hi | ot_span_bits(first >> 6u64, last >> 6u64)
     }
     (lo, hi)
 }
@@ -2184,6 +2180,7 @@ priv fn font_init_ot_caches(mut ttf: ParsedTrueType) {
     let subs: Vec<u32> = Vec.with_capacity<u32>(total_l * 5)
     let lspan = Vec.filled<u32>(total_l, 0u32)
     let digests = Vec.filled<u64>(total_l * 2u64, 0u64)
+    let digest_entries: u64 = 262144 // The largest fonts have about 36,000.
     let empty_m: Vec<u64> = []
     let sp_gid = if ttf.ascii_gid.len() > 32 { ttf.ascii_gid[32] } else { 0u16 }
     let sp_in_gsub = false
@@ -2247,7 +2244,7 @@ priv fn font_init_ot_caches(mut ttf: ParsedTrueType) {
                 vpush_u32(mut subs, so.to_u32())
                 vpush_u32(mut subs, cov_off.to_u32())
                 vpush_u32(mut subs, mfs.to_u32())
-                let (dig_lo, dig_hi) = ot_cov_digest(b, cov_off, gsub_end)
+                let (dig_lo, dig_hi) = ot_cov_digest(b, cov_off, gsub_end, mut digest_entries)
                 digests[lidx * 2u64] = digests[lidx * 2u64] | dig_lo
                 digests[lidx * 2u64 + 1u64] = digests[lidx * 2u64 + 1u64] | dig_hi
             }
@@ -8570,7 +8567,7 @@ priv fn ascii_kern_units(entry: RegisteredTtf, left: u8, right: u8) -> i16 {
 @inline(never)
 priv fn ascii_kern_find(entry: RegisteredTtf, left: u8, right: u8) -> i16 {
     let raw = ttf_kerning_raw(entry.ttf, entry.ttf.ascii_gid[left.to_u64()], entry.ttf.ascii_gid[right.to_u64()])
-    let units = if raw == -32768 { 0i16 } else { raw.to_i16() }
+    let units = std.num.min(std.num.max(raw, -32767), 32767).to_i16() // -32768 is an empty slot
     entry.ascii_kern[(left - 32u8).to_u64() * 95u64 + (right - 32u8).to_u64()].set(units)
     units
 }

@@ -4634,6 +4634,19 @@ priv fn font_test_u16s(words: [u16]) -> Vec<u8> {
     b.into_vec()
 }
 
+test "the digest of a coverage table has the bits of its glyphs, and all bits when a font has too many entries" {
+    let all = 0xFFFF_FFFF_FFFF_FFFFu64
+    let entries: u64 = 4
+    let glyphs = font_test_u16s([1, 2, 3, 130])
+    assert ot_cov_digest(glyphs, 0, 8, mut entries) == ((1u64 << 3) | (1u64 << 2), 1u64 | (1u64 << 2))
+    let ranges = font_test_u16s([2, 1, 62, 65, 0])
+    assert ot_cov_digest(ranges, 0, 10, mut entries) == ((3u64 << 62) | 3u64, 3u64)
+    assert ot_cov_digest(font_test_u16s([2, 1, 5, 4200, 0]), 0, 10, mut entries) == (all, all)
+    // One entry was left, and now none is.
+    assert entries == 0
+    assert ot_cov_digest(glyphs, 0, 8, mut entries) == (all, all)
+}
+
 test "full shaping applies what an earlier lookup makes possible and the positions of each script" {
     // 1-4 are é, a, b and я, 500 wide. 'liga' makes éa 6, 300 wide, and 'calt' makes that 7, 700 wide.
     let gsub = font_test_u16s([
