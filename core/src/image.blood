@@ -1573,11 +1573,11 @@ pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u
         let kept_raster: Vec<NamedImageEntry> = []
         let old_raster = std.mem.take(mut c.named)
         for entry in move old_raster {
-            if entry.name != trimmed { kept_raster.push(move entry) }
+            if !img_name_matches(entry.name, trimmed) { kept_raster.push(move entry) }
         }
         c.named = move kept_raster
         for i in 0..c.named_svgs.len() {
-            if c.named_svgs[i].name == trimmed {
+            if img_name_matches(c.named_svgs[i].name, trimmed) {
                 c.named_svgs[i] = NamedSvgEntry { name: trimmed.clone(), source: move svg_src }
                 return (c.named.len() + c.named_svgs.len()).to_i32()
             }
@@ -1617,11 +1617,11 @@ pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u
     let kept_svgs: Vec<NamedSvgEntry> = []
     let old_svgs = std.mem.take(mut c.named_svgs)
     for entry in move old_svgs {
-        if entry.name != trimmed { kept_svgs.push(move entry) }
+        if !img_name_matches(entry.name, trimmed) { kept_svgs.push(move entry) }
     }
     c.named_svgs = move kept_svgs
     for i in 0..c.named.len() {
-        if c.named[i].name == trimmed {
+        if img_name_matches(c.named[i].name, trimmed) {
             c.named[i] = NamedImageEntry { name: trimmed.clone(), hash: h, raw_len: rl, image: move img }
             return (c.named.len() + c.named_svgs.len()).to_i32()
         }
