@@ -495,6 +495,8 @@ priv fn resolve_running_element_id(
 }
 
 priv const MAX_PAGINATE_DEPTH: u32 = 256u32
+// Splitting a box recurses with large frames, which have to fit in the Wasm stack. A nested table takes four levels.
+priv const MAX_SPLIT_DEPTH: u32 = 64u32
 priv const MAX_DOC_PAGES: u32 = 10000u32
 
 priv struct DeferredPageOverlay {
@@ -3648,10 +3650,17 @@ priv fn clone_shell_box(
     out.tag_id = b.tag_id
     out.measure_id = b.measure_id
     out.flags |= b.flags & (BOX_FLAG_SVG_TEXT | BOX_FLAG_EMPTY_CELL_HIDDEN | BOX_FLAG_SVG_IMG | BOX_FLAG_ICB_ABS | BOX_FLAG_ITEM)
+    // Only the first part sets named strings.
+    if !keep_top_edge { drop_string_set(mut out, mut style_pool) }
     box_set_content_rect(mut out, content_rect, edge_pool, mut extras)
     if b.extra_id != BOX_EXTRA_NONE {
         let src_eidx = b.extra_id.to_u64()
         if src_eidx < extras.len() {
+            // Links to the box go to its first part.
+            if keep_top_edge && !extras[src_eidx].anchor_id.is_empty() {
+                let dst_eidx = box_extra_ensure(mut out, mut extras)
+                extras[dst_eidx].anchor_id = extras[src_eidx].anchor_id.clone()
+            }
             let has_bg_img = !extras[src_eidx].background_tiles.is_empty()
             let z = extras[src_eidx].z_index
             let n_rules = extras[src_eidx].column_rule_xs.len()
@@ -3895,10 +3904,21 @@ priv fn detach_overflow_below(mut b: LayoutBox, end_y: f64, style_pool: StylePoo
 }
 
 // Whether a box that ends on this page has content past the page end `end_y` that the page breaks have to be
-// placed in: the rows of a grid that go on below the grid, and in an item next to others all of its content.
+// placed in: the rows of a grid that go on below the grid, a table, and in an item next to others all of its content.
 priv fn Paginator.flows_past(p: Paginator, b: LayoutBox, end_y: f64) -> bool {
     overflow_fragmentable(b, p.style_pool) && inflow_overflow_bottom(b, p.style_pool, 0u32) > end_y + FIT_SLACK
-        && (p.parallel_flow || grid_rows_pass(b, end_y, p.style_pool, 0u32))
+        && (p.parallel_flow || grid_rows_pass(b, end_y, p.style_pool, 0u32) || table_passes(b, end_y, p.style_pool, 0u32))
+}
+
+// Whether a table goes on below `end_y` in a box that ends above it, such as a body with `height: 100%`.
+priv fn table_passes(b: LayoutBox, end_y: f64, style_pool: StylePool, depth: u32) -> bool {
+    if depth >= 16u32 || !overflow_fragmentable(b, style_pool) { return false }
+    for c in b.children {
+        let pos = style_pool.styles[c.style_id.to_u64()].position
+        if pos == Position.Absolute || pos == Position.Fixed { continue }
+        if (is_table_box(c.kind) && c.rect.y + c.rect.h > end_y + FIT_SLACK) || table_passes(c, end_y, style_pool, depth + 1u32) { return true }
+    }
+    false
 }
 
 priv fn grid_rows_pass(b: LayoutBox, end_y: f64, style_pool: StylePool, depth: u32) -> bool {
@@ -5549,8 +5569,10 @@ priv fn Paginator.try_dispatch_or_push_frame(
         && !info.is_positioned
         && p.stream_active
         && p.stream_defer_depth == 0u32
+        && !spills
         && if slot is .Some(b) { !box_needs_stitched_total_h(b, p.style_pool, p.extras.view_of()) } else { false }
-    let deferred_flush = (info.draw_chrome || info.is_positioned || info.wrap_children) && !can_stream_chrome
+    // What follows a box that spills goes on at its end, so that page can't be written before.
+    let deferred_flush = spills || ((info.draw_chrome || info.is_positioned || info.wrap_children) && !can_stream_chrome)
     if deferred_flush {
         p.stream_defer_depth = p.stream_defer_depth + 1u32
     }
@@ -8204,14 +8226,64 @@ priv fn in_flow_child_count(p: Paginator, b: LayoutBox) -> u64 {
     n
 }
 
+// Whether a box in a cell moves on whole instead of being split, if a page has room for it. Its children are split one
+// after the other, which loses text if they share a height, such as grid items or text beside a float. Splitting a box
+// that clips would show what it hides.
+priv fn stays_whole(p: Paginator, b: LayoutBox) -> bool {
+    let st = p.style_pool.styles[b.style_id.to_u64()]
+    if st.break_inside == BreakValue.Avoid { return true }
+    if b.kind == BoxKind.TableRow || b.rect.h > p.page_content_h() + FIT_SLACK { return false }
+    if clips(st) && children_end(b, p.style_pool, 0u32) > b.rect.y + b.rect.h + 0.5 { return true }
+    let end = b.rect.y
+    for i in 0..in_flow_child_count(p, b) {
+        let r = b.children[i].rect
+        if i > 0u64 && r.y < end - 0.5 { return true }
+        end = f64_max(end, r.y + r.h)
+    }
+    false
+}
+
+priv fn clips(st: ComputedStyle) -> bool {
+    st.overflow != Overflow.Visible || st.overflow_y != Overflow.Visible
+}
+
+// Where the flow in a box ends. What is in a float or a box with a set height can go on below the box.
+priv fn flow_end(b: LayoutBox, style_pool: StylePool, depth: u32) -> f64 {
+    let end = b.rect.y + f64_max(0.0, b.rect.h)
+    if clips(style_pool.styles[b.style_id.to_u64()]) || depth >= MAX_SPLIT_DEPTH { return end }
+    f64_max(end, children_end(b, style_pool, depth))
+}
+
+priv fn children_end(b: LayoutBox, style_pool: StylePool, depth: u32) -> f64 {
+    let end = b.rect.y
+    for c in b.children {
+        let pos = style_pool.styles[c.style_id.to_u64()].position
+        if pos != Position.Absolute && pos != Position.Fixed { end = f64_max(end, flow_end(c, style_pool, depth + 1u32)) }
+    }
+    end
+}
+
+// The cells of a row are side by side, so the one that needs the most room decides.
+priv fn row_min_first_fragment_h(p: Paginator, row: LayoutBox, depth: u32) -> f64 {
+    if !row_is_fragmentable(row) || p.style_pool.styles[row.style_id.to_u64()].break_inside == BreakValue.Avoid {
+        return row.rect.h
+    }
+    let min_h = 0.0
+    for c in row.children {
+        if !c.children.is_empty() {
+            min_h = f64_max(min_h, box_min_first_fragment_h(p, c, true, depth + 1u32))
+        }
+    }
+    f64_min(row.rect.h, min_h)
+}
+
 priv fn box_min_first_fragment_h(p: Paginator, b: LayoutBox, is_cell_root: bool, depth: u32) -> f64 {
     let sid = b.style_id.to_u64()
-    let brk_inside = p.style_pool.styles[sid].break_inside
     let n = in_flow_child_count(p, b)
-    if depth >= 8u32
+    if depth >= MAX_PAGINATE_DEPTH
         || n == 0u64
         || is_atomic_kind(b.kind)
-        || (!is_cell_root && brk_inside == BreakValue.Avoid)
+        || (!is_cell_root && stays_whole(p, b))
     {
         return if is_cell_root && !b.children.is_empty() { cell_natural_h_children(p, b) } else { b.rect.h }
     }
@@ -8229,20 +8301,12 @@ priv fn box_min_first_fragment_h(p: Paginator, b: LayoutBox, is_cell_root: bool,
             } else if ch.kind == BoxKind.TableBodyGroup {
                 if !got_row && !ch.children.is_empty() {
                     let r0 = ch.children[0]
-                    first_row_h = if row_is_fragmentable(r0) && r0.children.len() == 1u64 && !r0.children[0].children.is_empty() {
-                        f64_min(r0.rect.h, box_min_first_fragment_h(p, r0.children[0], true, depth + 1u32))
-                    } else {
-                        r0.rect.h
-                    }
+                    first_row_h = row_min_first_fragment_h(p, r0, depth)
                     got_row = true
                 }
             } else if ch.kind == BoxKind.TableRow {
                 if !got_row {
-                    first_row_h = if row_is_fragmentable(ch) && ch.children.len() == 1u64 && !ch.children[0].children.is_empty() {
-                        f64_min(ch.rect.h, box_min_first_fragment_h(p, ch.children[0], true, depth + 1u32))
-                    } else {
-                        ch.rect.h
-                    }
+                    first_row_h = row_min_first_fragment_h(p, ch, depth)
                     got_row = true
                 }
             } else if ch.kind != BoxKind.TableFooterGroup {
@@ -8345,6 +8409,140 @@ priv fn un_align_and_tighten_cell(mut p: Paginator, mut c: LayoutBox, fonts: Fon
     }
 }
 
+// Splits the row of a nested table. Each cell is a flow of its own, and both parts of the row keep all cells.
+priv fn split_row_vertical(
+    mut p: Paginator,
+    move row: LayoutBox,
+    avail_h: f64,
+    extra_bot_reserve: f64,
+    force_progress: bool,
+    has_following: bool,
+    fonts: FontRegistry,
+    depth: u32,
+) -> (Option<LayoutBox>, Option<LayoutBox>) {
+    if !force_progress && row_min_first_fragment_h(p, row, depth) + extra_bot_reserve > avail_h + 0.05 {
+        return (.None, .Some(move row))
+    }
+    let cells = std.mem.take(mut row.children)
+    let nc = cells.len()
+    let shells: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(nc)
+    let heads: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(nc)
+    let tails: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(nc)
+    for c in move cells {
+        un_align_and_tighten_cell(mut p, mut c, fonts)
+        let cr = box_content_rect(c, p.edge_pool, p.extras.view_of())
+        box_push(mut shells, clone_shell_box(c, c.rect, cr, true, true, [], mut p.style_pool, mut p.edge_pool, mut p.extras))
+        heads.push(.None)
+        tails.push(.Some(move c))
+    }
+    // An empty cell always fits. It doesn't count as progress.
+    let progress = false
+    for pass in 0..2u32 {
+        if progress || (pass == 1u32 && !force_progress) { break }
+        for ci in 0..nc {
+            if std.mem.take(mut tails[ci]) is .Some(c) {
+                let has_content = !c.children.is_empty() || c.run_len > 0u16
+                let (h, t) = split_box_vertical(
+                    mut p, move c, avail_h, extra_bot_reserve, pass == 1u32, has_following, fonts, depth + 1u32,
+                )
+                progress = progress || (has_content && h.is_some())
+                if h.is_some() { heads[ci] = move h }
+                tails[ci] = move t
+            }
+        }
+    }
+    let any_tail = false
+    let head_h = 0.0
+    let tail_h = 0.0
+    for ci in 0..nc {
+        if heads[ci] is .Some(h) { head_h = f64_max(head_h, h.rect.h) }
+        if tails[ci] is .Some(t) {
+            any_tail = true
+            tail_h = f64_max(tail_h, t.rect.h)
+        }
+    }
+    // A row with a set height can go on below its content.
+    let rest_h = if progress { row.rect.h - avail_h } else { row.rect.h }
+    if rest_h > 0.05 {
+        any_tail = true
+        tail_h = f64_max(tail_h, rest_h)
+    }
+    if any_tail { head_h = f64_max(head_h, avail_h) }
+    let head_cells: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(nc)
+    let tail_cells: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(nc)
+    for ci in 0..nc {
+        let head = std.mem.take(mut heads[ci])
+        let tail = std.mem.take(mut tails[ci])
+        if progress {
+            box_push(mut head_cells, row_cell_part(mut p, std.mem.take(mut head), shells[ci], true, !any_tail, head_h))
+        }
+        if any_tail {
+            // Without progress, the cells that fit are put back, and the whole row moves on.
+            let part = if !progress && tail.is_none() { std.mem.take(mut head) } else { move tail }
+            box_push(mut tail_cells, row_cell_part(mut p, move part, shells[ci], !progress, true, tail_h))
+        }
+    }
+    let r = row.rect
+    let head_row: Option<LayoutBox> = if progress {
+        let hr = Rect { x: r.x, y: r.y, w: r.w, h: head_h }
+        let part = clone_shell_box(row, hr, hr, true, !any_tail, move head_cells, mut p.style_pool, mut p.edge_pool, mut p.extras)
+        keep_metadata(mut p, row, mut part)
+        .Some(move part)
+    } else {
+        .None
+    }
+    let tail_row: Option<LayoutBox> = if any_tail {
+        let tr = Rect { x: r.x, y: r.y, w: r.w, h: tail_h }
+        let part = clone_shell_box(row, tr, tr, !progress, true, move tail_cells, mut p.style_pool, mut p.edge_pool, mut p.extras)
+        if !progress { keep_metadata(mut p, row, mut part) }
+        .Some(move part)
+    } else {
+        .None
+    }
+    (move head_row, move tail_row)
+}
+
+// The first part of a split box gets its bookmark and the texts for its named strings.
+priv fn keep_metadata(mut p: Paginator, from: LayoutBox, mut to: LayoutBox) -> () {
+    if from.extra_id == BOX_EXTRA_NONE { return }
+    let src = from.extra_id.to_u64()
+    let sets_string = !p.style_pool.styles[from.style_id.to_u64()].string_set.is_empty()
+    if p.extras[src].heading_level == 0u8 && !sets_string { return }
+    let dst = box_extra_ensure(mut to, mut p.extras)
+    p.extras[dst].heading_level = p.extras[src].heading_level
+    p.extras[dst].heading_text = p.extras[src].heading_text.clone()
+    p.extras[dst].bookmark_closed = p.extras[src].bookmark_closed
+    p.extras[dst].dom_text = p.extras[src].dom_text.clone()
+    p.extras[dst].before_text = p.extras[src].before_text.clone()
+    p.extras[dst].after_text = p.extras[src].after_text.clone()
+}
+
+priv fn drop_string_set(mut b: LayoutBox, mut style_pool: StylePool) -> () {
+    if style_pool.styles[b.style_id.to_u64()].string_set.is_empty() { return }
+    let st = style_pool.get(b.style_id)
+    st.string_set = []
+    b.style_id = style_pool.intern(move st)
+}
+
+// A cell's part of a split row, or its empty box where the cell has no content in that part
+priv fn row_cell_part(
+    mut p: Paginator,
+    move part: Option<LayoutBox>,
+    shell: LayoutBox,
+    is_first: bool,
+    is_last: bool,
+    h: f64,
+) -> LayoutBox {
+    if move part is .Some(cell) {
+        set_box_slice_edges(mut p, mut cell, is_first, is_last, h)
+        return move cell
+    }
+    let r = Rect { x: shell.rect.x, y: shell.rect.y, w: shell.rect.w, h }
+    let empty = clone_shell_box(shell, r, r, is_first, is_last, [], mut p.style_pool, mut p.edge_pool, mut p.extras)
+    drop_string_set(mut empty, mut p.style_pool)
+    move empty
+}
+
 priv fn split_box_vertical(
     mut p: Paginator,
     move box: LayoutBox,
@@ -8352,20 +8550,27 @@ priv fn split_box_vertical(
     extra_bot_reserve: f64,
     force_progress: bool,
     has_following: bool,
+    fonts: FontRegistry,
     depth: u32,
 ) -> (Option<LayoutBox>, Option<LayoutBox>) {
     if box.rect.h + extra_bot_reserve <= avail_h + 0.05
         && !children_have_forced_break(box, p.style_pool, p.cur_page_name)
+        && flow_end(box, p.style_pool, 0u32) <= box.rect.y + avail_h + 0.5
     {
         return (.Some(move box), .None)
     }
     let flow_len = in_flow_child_count(p, box)
     let sid = box.style_id.to_u64()
     let brk_inside = p.style_pool.styles[sid].break_inside
-    if depth >= 24u32
+    if box.kind == BoxKind.TableRow && depth < MAX_SPLIT_DEPTH && row_is_fragmentable(box)
+        && (brk_inside != BreakValue.Avoid || force_progress)
+    {
+        return split_row_vertical(mut p, move box, avail_h, extra_bot_reserve, force_progress, has_following, fonts, depth)
+    }
+    if depth >= MAX_SPLIT_DEPTH
         || flow_len == 0u64
         || is_atomic_kind(box.kind)
-        || (depth > 0u32 && brk_inside == BreakValue.Avoid && !force_progress)
+        || (depth > 0u32 && !force_progress && stays_whole(p, box))
     {
         if force_progress {
             return (.Some(move box), .None)
@@ -8379,7 +8584,7 @@ priv fn split_box_vertical(
         let positioned = box_take_tail(mut box.children, flow_len)
         let start = box.rect.y
         let end = start + box.rect.h
-        let (head, tail) = split_box_vertical(mut p, move box, avail_h, extra_bot_reserve, force_progress, has_following, depth)
+        let (head, tail) = split_box_vertical(mut p, move box, avail_h, extra_bot_reserve, force_progress, has_following, fonts, depth)
         for child in move positioned {
             let style = p.style_pool.styles[child.style_id.to_u64()]
             let bottom = style.top.is_auto() && !style.bottom.is_auto()
@@ -8445,7 +8650,7 @@ priv fn split_box_vertical(
     if is_text_only {
         let orphans = std.num.max(1u64, p.style_pool.styles[sid].orphans.to_u64())
         let widows = std.num.max(1u64, p.style_pool.styles[sid].widows.to_u64())
-        let fit_i = split_children_fit_count(all_kids.view_of(), top_inset, end_reserve, content_limit, 0.05, 0.0, false, orphans, widows, force_progress, false)
+        let fit_i = split_children_fit_count(all_kids.view_of(), top_inset, end_reserve, content_limit, 0.05, box.rect.y + top_inset, true, orphans, widows, force_progress, false)
         if fit_i < 0 {
             box.children = move all_kids
             return (.None, .Some(move box))
@@ -8493,7 +8698,8 @@ priv fn split_box_vertical(
             let gap = c_y - prev_end_y
             let tail_res = if (k + 1u64) == n { bottom_margin_gap + end_reserve } else { 0.0 }
             let child_has_inner_break = children_have_forced_break(child, p.style_pool, p.cur_page_name)
-            if !child_has_inner_break && used + gap + c_h + tail_res <= content_limit + 0.05 {
+            let passes = flow_end(child, p.style_pool, 0u32) - c_y > content_limit - used - gap + 0.5
+            if !child_has_inner_break && !passes && used + gap + c_h + tail_res <= content_limit + 0.05 {
                 let dy_k = (box.rect.y + used + gap) - c_y
                 if std.f64.abs(dy_k) > 0.001 {
                     shift_box_tree_pools(mut child, 0.0, dy_k, mut p.run_pool, mut p.extras)
@@ -8511,7 +8717,7 @@ priv fn split_box_vertical(
                 if child_avail > 0.5 || child_force {
                     let (ch_h, ch_t) = split_box_vertical(
                         mut p, move child, child_avail, tail_res, child_force,
-                        has_following || k + 1u64 < n, depth + 1u32,
+                        has_following || k + 1u64 < n, fonts, depth + 1u32,
                     )
                     if ch_h is .Some(hb) {
                         let dy_h = (box.rect.y + used + gap) - hb.rect.y
@@ -8575,6 +8781,7 @@ priv fn split_box_vertical(
     )
     head.run_start = box.run_start
     head.run_len = box.run_len
+    keep_metadata(mut p, box, mut head)
     if box.extra_id != BOX_EXTRA_NONE {
         let src_eidx = box.extra_id.to_u64()
         if src_eidx < p.extras.len() && !p.extras[src_eidx].svg_commands.is_empty() {
@@ -8687,7 +8894,7 @@ priv fn place_fragmented_table_row(
                 if std.mem.take(mut cell_rem[ci]) is .Some(rem_c) {
                     let rem_forced_fit = rem_c.rect.h <= avail_slice_h + 0.05
                         && children_have_forced_break(rem_c, p.style_pool, p.cur_page_name)
-                    let (h_opt, t_opt) = split_box_vertical(mut p, move rem_c, avail_slice_h, 0.0, force_p, false, 0u32)
+                    let (h_opt, t_opt) = split_box_vertical(mut p, move rem_c, avail_slice_h, 0.0, force_p, false, fonts, 0u32)
                     if h_opt.is_some() { any_head = true }
                     if t_opt.is_some() {
                         any_tail = true

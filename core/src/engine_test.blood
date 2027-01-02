@@ -5786,3 +5786,17 @@ test "engine std14 missing glyph warning for Whangarei macron with no registered
     assert spc >= 2u32
     assert swarns == ["no glyph for U+0101"]
 }
+
+// The page where the box with the set height ends is still needed after its table has gone on to the next one.
+test "text after a box whose table overflows it stays on the first page" {
+    let rows = ""
+    for i in 0..30u64 { rows = "${rows}<tr><td>ROW</td></tr>" }
+    let html = "<style>@page { size: 300pt 300pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-spacing: 0 } td { padding: 0 }</style>
+      <div style='height: 100pt'><table>${rows}</table></div><p>AFTER</p>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "(ROW) Tj") == 30u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "(AFTER) Tj") == 1u32
+}

@@ -6927,3 +6927,126 @@ test "reg182 nested wrapper does not leak splits_few_lines into padded flex colu
     assert pt_page_contains_text(out.pages[1], "Line 1")
     assert pt_page_contains_text(out.pages[1], "Line 2")
 }
+
+// Rows "R0;" to "R39;", 20pt each, as tables of their own like in HTML mails
+priv fn pt_mail_rows() -> str {
+    let rows = ""
+    for i in 0..40u64 { rows = "${rows}<table><tr><td>R${i};</td></tr></table>" }
+    rows
+}
+
+// Every row is there once, in order, and the first page starts with rows.
+priv fn pt_check_mail_rows(body: str) -> () {
+    let css = "<style>@page { size: 300pt 420pt; margin: 10pt } body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-spacing: 0; width: 100% } td { padding: 0 } .side { width: 10pt }</style>"
+    let out = pt_run_paginate("${css}${body}", RenderOptions.default())
+    assert out.pages.len() == 2u64
+    for i in 0..40u64 {
+        let on_first = pt_page_count_matching_runs(out.pages[0], "R${i};")
+        let on_second = pt_page_count_matching_runs(out.pages[1], "R${i};")
+        assert on_first == (if i < 20u64 { 1u32 } else { 0u32 })
+        assert on_second == (if i < 20u64 { 0u32 } else { 1u32 })
+    }
+}
+
+test "paginate nested tables beside empty side cells break between their rows" {
+    let side = "<td class='side'></td>"
+    let rows = pt_mail_rows()
+    let inner = "<table><tr>${side}<td>${rows}</td>${side}</tr></table>"
+    pt_check_mail_rows(inner)
+    pt_check_mail_rows("<table><tr><td>${inner}</td></tr></table>")
+    pt_check_mail_rows("<table><tr>${side}<td>${inner}</td>${side}</tr></table>")
+}
+
+test "paginate deeply nested tables without empty pages or lost rows" {
+    for depth in [5u32, 9u32, 20u32] {
+        let html = pt_mail_rows()
+        for _ in 0..depth { html = "<table><tr><td>${html}</td></tr></table>" }
+        pt_check_mail_rows(html)
+    }
+}
+
+test "paginate a table that overflows a box with a set height" {
+    let side = "<td class='side'></td>"
+    let rows = pt_mail_rows()
+    pt_check_mail_rows("<div style='height: 100pt'><table><tr><td>${rows}</td></tr></table></div>")
+    pt_check_mail_rows("<div style='height: 400pt'><table><tr>${side}<td>${rows}</td></tr></table></div>")
+    pt_check_mail_rows("<style>html, body { background: #eee } body { height: 100% }</style><table><tr>${side}<td>${rows}</td></tr></table>")
+}
+
+test "paginate a nested row with a grid or a set height without losing text or height" {
+    let css = "<style>@page { size: 300pt 200pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-spacing: 0 } td { padding: 0; vertical-align: top } .g { display: grid; grid-template-columns: 1fr 1fr }</style>"
+    let left = ""
+    let right = ""
+    for i in 0..8u64 {
+        left = "${left}L${i};<br>"
+        right = "${right}R${i};<br>"
+    }
+    let grid = pt_run_paginate("${css}<table><tr><td><div style='height: 100pt'></div><table><tr><td><div class='g'><div>${left}</div><div>${right}</div></div></td><td></td></tr></table></td><td></td></tr></table>", RenderOptions.default())
+    assert grid.pages.len() == 2u64
+    for i in 0..8u64 {
+        assert pt_page_count_matching_runs(grid.pages[1], "L${i};") == 1u32
+        assert pt_page_count_matching_runs(grid.pages[1], "R${i};") == 1u32
+    }
+    // The row goes on for 100pt on page 2, so 5 of the 10 lines after it still fit there.
+    let after = ""
+    for i in 0..10u64 { after = "${after}<tr><td>A${i};</td></tr>" }
+    let set = pt_run_paginate("${css}<table><tr><td><div style='height: 100pt'></div><table><tr style='height: 200pt'><td><div>TALL</div></td><td></td></tr>${after}</table></td><td></td></tr></table>", RenderOptions.default())
+    assert set.pages.len() == 3u64
+    assert pt_page_contains_text(set.pages[0], "TALL")
+    for i in 0..10u64 {
+        assert pt_page_count_matching_runs(set.pages[if i < 5u64 { 1u64 } else { 2u64 }], "A${i};") == 1u32
+    }
+}
+
+test "paginate keeps the ids and bookmarks of nested table boxes that split" {
+    let lines = ""
+    for i in 0..8u64 { lines = "${lines}<div>L${i};</div>" }
+    let out = pt_run_paginate("<style>@page { size: 300pt 200pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-spacing: 0 } td { padding: 0 } #o, #r, #c, #d { bookmark-level: 1; bookmark-label: attr(id) }</style><a href='#t'>t</a> <a href='#r'>r</a> <a href='#c'>c</a> <a href='#d'>d</a>
+      <table><tr><td id='o'><div style='height: 80pt'></div>
+      <table id='t'><tr id='r'><td id='c'><div id='d'>${lines}</div></td></tr></table></td><td></td></tr></table>", RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert out.outlines.len() == 4u64
+    for o in out.outlines { assert o.page_index == 0u32 }
+    assert out.pages[0].links.len() == 4u64
+    for lnk in out.pages[0].links {
+        assert match lnk.target { LinkTarget.Internal { page_index, y } => page_index == 0u32, _ => false }
+    }
+}
+
+test "paginate a split nested row sets its named string once, with all its text" {
+    let lines = ""
+    for i in 0..8u64 { lines = "${lines}<div>L${i};</div>" }
+    let out = pt_run_paginate("<style>@page { size: 300pt 220pt; margin: 20pt 0 0; @top-left { content: string(s) } } body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-spacing: 0 } td { padding: 0 } #r { string-set: s content() }</style><table><tr><td><div style='height: 100pt'></div>
+      <table><tr id='r'><td><div>${lines}</div></td></tr></table></td><td></td></tr></table>", RenderOptions.default())
+    assert out.pages.len() == 2u64
+    for i in 0..2u64 {
+        assert pt_page_contains_text(out.pages[i], "L0;") && pt_page_contains_text(out.pages[i], "L7;")
+    }
+}
+
+// The words of each page, for boxes in a row of a nested table that starts 100pt above the page end
+test "paginate boxes that stay whole in a split nested row" {
+    let left = ""
+    for i in 0..8u64 { left = "${left}<div>L${i};</div>" }
+    let right = left.replace("L", "R")
+    for (body, first, second) in [
+        // Grid items in any order or place, and text beside a float, also if the float goes on below its parent
+        ("<div>TOP</div><div class='g'><div>${left}</div><div>${right}</div></div>", "TOP", "L0; L7; R0; R7;"),
+        ("<div>TOP</div><div class='g'><div style='grid-area: 1 / 1'>${left}</div><div style='grid-area: 2 / 1'>END</div><div style='grid-area: 1 / 2'>${right}</div></div>", "TOP", "L0; L7; R0; R7; END"),
+        ("<div>TOP</div><div class='g'><div style='grid-area: 1 / 1'>${left}</div><div style='grid-area: 1 / 1'>${right}</div></div>", "TOP", "L0; L7; R0; R7;"),
+        ("<div>TOP</div><div><div style='float: left; width: 50%'>${left}</div><div>TEXT</div></div>", "TOP", "L0; L7; TEXT"),
+        // A box that hides its last lines
+        ("<div>TOP</div><div style='height: 120pt; overflow: hidden'>${left}</div>", "TOP", "L0; L5;"),
+    ] {
+        let out = pt_run_paginate("<style>@page { size: 300pt 200pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif } table { border-spacing: 0; width: 100% }
+          td { padding: 0 } .g { display: grid; grid-template-columns: 1fr 1fr }</style><table><tr><td><div style='height: 100pt'></div>
+          <table><tr><td>${body}</td><td></td></tr></table></td><td></td></tr></table>", RenderOptions.default())
+        assert out.pages.len() == 2u64
+        for word in first.split(" ") { assert pt_page_contains_text(out.pages[0], word) && !pt_page_contains_text(out.pages[1], word) }
+        for word in second.split(" ") { assert pt_page_contains_text(out.pages[1], word) && !pt_page_contains_text(out.pages[0], word) }
+    }
+}
