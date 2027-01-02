@@ -1888,6 +1888,28 @@ async function main() {
     }
   });
 
+  await test('registerFont: a font is given in parts and held once in linear memory; same PDF as in one slice', async () => {
+    const html = '<p style="font-family:Parted">Given in parts</p>';
+    const parted = await createEngine(rawWasmBytes);
+    const oneSlice = await createEngine(rawWasmBytes);
+    try {
+      assert.equal(typeof parted._e.bloodpdf_font_register, 'function');
+      // The one-slice path, as with a module without bloodpdf_font_register.
+      oneSlice._e = { ...oneSlice._e, bloodpdf_font_register: undefined };
+      for (const engine of [parted, oneSlice]) engine.registerFont({ family: 'Parted', data: plexSansRegular });
+      assert.ok(
+        parted.memoryBytes < oneSlice.memoryBytes,
+        `in parts ${parted.memoryBytes} should be below one slice ${oneSlice.memoryBytes} after registering`
+      );
+      const pdf = parted.render(html);
+      assert.ok(assertValidPdf(pdf, 'font in parts').text.includes('IBMPlexSans'));
+      assert.equal(sha256(pdf), sha256(oneSlice.render(html)));
+    } finally {
+      parted.dispose();
+      oneSlice.dispose();
+    }
+  });
+
   await test('GH #4: engine.registerImage(name, bytes), clearImages(), content-hash cache & custom imageDecoder', async () => {
     const pngBytes = buildSyntheticRgbaPng(16, 16);
     const engine = await createEngine(rawWasmBytes);

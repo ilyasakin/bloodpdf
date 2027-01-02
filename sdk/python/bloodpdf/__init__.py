@@ -47,6 +47,9 @@ PAGE_SIZES: dict[str, tuple[float, float]] = {
 
 _LENGTH_RE = re.compile(r"^(-?\d+(?:\.\d+)?)\s*(mm|cm|in|pt|px)?$", re.IGNORECASE)
 
+# Fonts and images go to the engine in parts of this size.
+_PART_BYTES = 1 << 16
+
 _REQUIRED_EXPORTS = (
     "blood_alloc",
     "blood_free",
@@ -489,6 +492,10 @@ class Engine:
             "bloodpdf_set_measure_attr",
             "bloodpdf_measurements_len",
             "bloodpdf_copy_measurements",
+            "bloodpdf_image_begin",
+            "bloodpdf_image_append",
+            "bloodpdf_image_register",
+            "bloodpdf_font_register",
         ):
             opt_fn = exports.get(opt_name)
             if isinstance(opt_fn, wasmtime.Func):
@@ -567,6 +574,34 @@ class Engine:
             raise BloodPdfError(f"Wasm blood_alloc({n}) failed")
         self._memory.write(self._store, data, ptr)
         return (ptr, n)
+
+    def _takes_parts(self, register: str) -> bool:
+        return all(name in self._funcs for name in ("bloodpdf_image_begin", "bloodpdf_image_append", register))
+
+    def _write_parts(self, handle: int, data: bytes) -> None:
+        """Give the engine a font or image through one small block.
+
+        It keeps the bytes it is given, so linear memory, which never shrinks, doesn't hold a second copy of them.
+        """
+        rc = int(self._funcs["bloodpdf_image_begin"](self._store, handle, len(data)))
+        if rc < 0:
+            raise BloodPdfError(f"bloodpdf_image_begin failed ({rc})", code=rc)
+        size = min(_PART_BYTES, len(data))
+        ptr = int(self._funcs["blood_alloc"](self._store, size, 16)) & 0xFFFFFFFF
+        if ptr == 0:
+            raise BloodPdfError(f"Wasm blood_alloc({size}) failed")
+        try:
+            for at in range(0, len(data), size):
+                part = data[at : at + size]
+                self._memory.write(self._store, part, ptr)
+                rc = int(self._funcs["bloodpdf_image_append"](self._store, handle, ptr, len(part)))
+                if rc < 0:
+                    raise BloodPdfError(f"bloodpdf_image_append failed ({rc})", code=rc)
+        except (wasmtime.Trap, wasmtime.WasmtimeError):
+            ptr = 0  # The store is thrown away after a trap, so nothing in it is freed.
+            raise
+        finally:
+            self._free_slice(ptr, size)
 
     def _free_slice(self, ptr: int, length: int) -> None:
         if ptr != 0 and length > 0:
@@ -662,23 +697,30 @@ class Engine:
         fam_ptr = fam_len = data_ptr = data_len = 0
         try:
             fam_ptr, fam_len = self._write_bytes(fam_bytes)
-            data_ptr, data_len = self._write_bytes(ttf_bytes)
-            rc = int(
-                self._funcs["bloodpdf_register_font"](
-                    self._store,
-                    handle,
-                    fam_ptr,
-                    fam_len,
-                    w,
-                    it,
-                    data_ptr,
-                    data_len,
+            if self._takes_parts("bloodpdf_font_register"):
+                self._write_parts(handle, ttf_bytes)
+                rc = int(self._funcs["bloodpdf_font_register"](self._store, handle, fam_ptr, fam_len, w, it))
+            else:
+                data_ptr, data_len = self._write_bytes(ttf_bytes)
+                rc = int(
+                    self._funcs["bloodpdf_register_font"](
+                        self._store,
+                        handle,
+                        fam_ptr,
+                        fam_len,
+                        w,
+                        it,
+                        data_ptr,
+                        data_len,
+                    )
                 )
-            )
             if rc < 0:
                 msg = self._read_error(handle)
                 raise BloodPdfError(msg or f"bloodpdf_register_font failed ({rc})", code=rc)
             return rc
+        except (wasmtime.Trap, wasmtime.WasmtimeError):
+            fam_ptr = data_ptr = 0
+            raise
         finally:
             self._free_slice(data_ptr, data_len)
             self._free_slice(fam_ptr, fam_len)
@@ -732,21 +774,28 @@ class Engine:
         name_ptr = name_len = data_ptr = data_len = 0
         try:
             name_ptr, name_len = self._write_bytes(name_bytes)
-            data_ptr, data_len = self._write_bytes(img_bytes)
-            rc = int(
-                self._funcs["bloodpdf_register_image"](
-                    self._store,
-                    handle,
-                    name_ptr,
-                    name_len,
-                    data_ptr,
-                    data_len,
+            if self._takes_parts("bloodpdf_image_register"):
+                self._write_parts(handle, img_bytes)
+                rc = int(self._funcs["bloodpdf_image_register"](self._store, handle, name_ptr, name_len))
+            else:
+                data_ptr, data_len = self._write_bytes(img_bytes)
+                rc = int(
+                    self._funcs["bloodpdf_register_image"](
+                        self._store,
+                        handle,
+                        name_ptr,
+                        name_len,
+                        data_ptr,
+                        data_len,
+                    )
                 )
-            )
             if rc < 0:
                 msg = self._read_error(handle)
                 raise BloodPdfError(msg or f"bloodpdf_register_image failed ({rc})", code=rc)
             return rc
+        except (wasmtime.Trap, wasmtime.WasmtimeError):
+            name_ptr = data_ptr = 0
+            raise
         finally:
             self._free_slice(data_ptr, data_len)
             self._free_slice(name_ptr, name_len)

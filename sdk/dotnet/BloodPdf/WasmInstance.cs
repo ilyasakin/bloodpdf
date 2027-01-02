@@ -18,6 +18,10 @@ internal sealed class WasmInstance
     private readonly Function _registerFont;
     private readonly Function _registerImage;
     private readonly Func<long, int> _clearImages;
+    private readonly Func<long, int, int>? _beginParts;
+    private readonly Func<long, int, int, int>? _appendPart;
+    private readonly Function? _registerFontParts;
+    private readonly Func<long, int, int, int>? _registerImageParts;
     private readonly Function? _registerAttachment;
     private readonly Func<long, int>? _clearAttachments;
     private readonly Function _setPageTemplates;
@@ -41,6 +45,7 @@ internal sealed class WasmInstance
     private static readonly JsonSerializerOptions MeasurementJson = new(JsonSerializerDefaults.Web);
 
     private const long MiB = 1024 * 1024;
+    private const int PartBytes = 64 * 1024;
     private long _retentionLimit;
 
     public int AbiVersion { get; }
@@ -65,6 +70,13 @@ internal sealed class WasmInstance
         _registerFont = RequireFunction("bloodpdf_register_font");
         _registerImage = RequireFunction("bloodpdf_register_image");
         _clearImages = RequireFunc<long, int>("bloodpdf_clear_images");
+        _beginParts = _instance.GetFunction<long, int, int>("bloodpdf_image_begin");
+        _appendPart = _instance.GetFunction<long, int, int, int>("bloodpdf_image_append");
+        if (_beginParts is not null && _appendPart is not null)
+        {
+            _registerFontParts = _instance.GetFunction("bloodpdf_font_register");
+            _registerImageParts = _instance.GetFunction<long, int, int, int>("bloodpdf_image_register");
+        }
         _registerAttachment = _instance.GetFunction("bloodpdf_register_attachment");
         _clearAttachments = _instance.GetFunction<long, int>("bloodpdf_clear_attachments");
         _setPageTemplates = RequireFunction("bloodpdf_set_page_templates");
@@ -98,15 +110,26 @@ internal sealed class WasmInstance
         var familyBytes = Encoding.UTF8.GetBytes(family.Trim());
 
         var famSlice = WriteBytes(familyBytes);
-        var dataSlice = WriteBytes(ttfData);
-        var rc = Convert.ToInt32(_registerFont.Invoke(
-            _handle,
-            famSlice.Ptr,
-            famSlice.Len,
-            normalizedWeight,
-            italic ? 1 : 0,
-            dataSlice.Ptr,
-            dataSlice.Len));
+        (int Ptr, int Len) dataSlice = default;
+        int rc;
+        if (_registerFontParts is not null)
+        {
+            WriteParts(ttfData);
+            rc = Convert.ToInt32(_registerFontParts.Invoke(
+                _handle, famSlice.Ptr, famSlice.Len, normalizedWeight, italic ? 1 : 0));
+        }
+        else
+        {
+            dataSlice = WriteBytes(ttfData);
+            rc = Convert.ToInt32(_registerFont.Invoke(
+                _handle,
+                famSlice.Ptr,
+                famSlice.Len,
+                normalizedWeight,
+                italic ? 1 : 0,
+                dataSlice.Ptr,
+                dataSlice.Len));
+        }
 
         if (rc < 0)
         {
@@ -126,13 +149,23 @@ internal sealed class WasmInstance
         var nameBytes = Encoding.UTF8.GetBytes(name.Trim());
 
         var nameSlice = WriteBytes(nameBytes);
-        var dataSlice = WriteBytes(imageData);
-        var rc = Convert.ToInt32(_registerImage.Invoke(
-            _handle,
-            nameSlice.Ptr,
-            nameSlice.Len,
-            dataSlice.Ptr,
-            dataSlice.Len));
+        (int Ptr, int Len) dataSlice = default;
+        int rc;
+        if (_registerImageParts is not null)
+        {
+            WriteParts(imageData);
+            rc = _registerImageParts(_handle, nameSlice.Ptr, nameSlice.Len);
+        }
+        else
+        {
+            dataSlice = WriteBytes(imageData);
+            rc = Convert.ToInt32(_registerImage.Invoke(
+                _handle,
+                nameSlice.Ptr,
+                nameSlice.Len,
+                dataSlice.Ptr,
+                dataSlice.Len));
+        }
 
         if (rc < 0)
         {
@@ -390,6 +423,32 @@ internal sealed class WasmInstance
 
         bytes.AsSpan().CopyTo(_memory.GetSpan((long)(uint)ptr, bytes.Length));
         return (ptr, bytes.Length);
+    }
+
+    // Gives the guest a font or image through one small block. It keeps the bytes it is given, so linear
+    // memory, which never shrinks, doesn't hold a second copy of them.
+    private void WriteParts(byte[] bytes)
+    {
+        var begun = _beginParts!(_handle, bytes.Length);
+        if (begun < 0)
+            throw new BloodPdfException($"bloodpdf_image_begin failed ({begun})", begun);
+
+        var size = Math.Min(PartBytes, bytes.Length);
+        var ptr = _bloodAlloc(size, 16);
+        if (ptr == 0)
+            throw new BloodPdfException($"Wasm blood_alloc({size}) failed.");
+
+        var at = 0;
+        while (at < bytes.Length)
+        {
+            var part = bytes.AsSpan(at, Math.Min(size, bytes.Length - at));
+            part.CopyTo(_memory.GetSpan((long)(uint)ptr, part.Length));
+            var rc = _appendPart!(_handle, ptr, part.Length);
+            if (rc < 0)
+                throw new BloodPdfException($"bloodpdf_image_append failed ({rc})", rc);
+            at += part.Length;
+        }
+        _bloodFree(ptr, size);
     }
 
     private void FreeSlice((int Ptr, int Len) slice)

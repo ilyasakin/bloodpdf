@@ -487,6 +487,27 @@ public sealed class BloodPdfEngineTests
     }
 
     [Fact]
+    public void RegisteredFontsAndImagesAreInGuestMemoryOnce()
+    {
+        static void Check(byte[] file, Action<BloodPdfEngine, byte[]> register, string html)
+        {
+            using var plain = new BloodPdfEngine();
+            register(plain, file);
+            // 6 MiB, as zeros after the end of the file count for nothing. Twice that is over the limit.
+            var large = new byte[6 * 1024 * 1024];
+            file.CopyTo(large, 0);
+            using var limited = new BloodPdfEngine(maxMemoryBytes: 10 * 1024 * 1024);
+            register(limited, large);
+            Assert.Equal(plain.Render(html), limited.Render(html));
+        }
+
+        Check(File.ReadAllBytes(FontPath("IBMPlexSans-Regular.ttf")),
+            (engine, font) => engine.RegisterFont("Test", font), "<p style='font-family:Test'>Once</p>");
+        Check(Convert.FromBase64String("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="),
+            (engine, image) => engine.RegisterImage("icon", image), "<img src='icon'>");
+    }
+
+    [Fact]
     public void DisposedEngineThrowsObjectDisposedException()
     {
         var engine = new BloodPdfEngine();
