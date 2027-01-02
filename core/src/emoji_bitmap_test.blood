@@ -98,3 +98,30 @@ test "text after an emoji starts where its picture's own advance ends" {
         assert ttf_glyph_advance_raw(ttf, ttf_cmap_lookup(ttf, cp)) == 2555
     }
 }
+
+test "a space in the emoji font needs no picture, but another character without one is reported" {
+    let bytes = try { decode_base64(EMOJI_TTF)? } catch { PdfError { .. } => { assert false; return } }
+    let whole = try { parse_truetype(bytes)? } catch { PdfError { .. } => { assert false; return } }
+    for (cp, warnings) in [(0x31u8, 1u64), (0x20u8, 0u64)] {
+        let data = bytes.clone()
+        // Take the picture of the 1 out of the font's index.
+        let .Some(table) = font_find_table(whole.tables.view_of(), 0x43424C43u32) else { assert false; return }
+        let index = table.offset.to_u64()
+        let list = index + font_u32_be(data.view_of(), index + 8).to_u64()
+        assert font_u32_be(data.view_of(), list) == 0x0001_0001u32
+        data[list + 1] = 0u8
+        data[list + 3] = 0u8
+        for at in 0..data.len() - 12 {
+            // From 1 to 1, glyph 1.
+            if font_u32_be(data.view_of(), at) == 0x31u32 && font_u32_be(data.view_of(), at + 4) == 0x31u32 && font_u32_be(data.view_of(), at + 8) == 1u32 {
+                data[at + 3] = cp
+                data[at + 7] = cp
+            }
+        }
+        let opts = RenderOptions.default()
+        add_font_option(mut opts, "Emoji", 400, FontStyle.Normal, data)
+        let text = if cp == 0x20u8 { "✅ ✅" } else { "✅1✅" }
+        let res = render_html_to_pdf("<p style='font-family:Emoji'>${text}</p>", opts)
+        assert res.warnings.len() == warnings
+    }
+}

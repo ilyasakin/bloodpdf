@@ -158,7 +158,8 @@ pub fn FontRegistry.collect_emoji_pictures(reg: FontRegistry, mut images: Vec<De
     for face in reg.color_faces {
         if face.strike == 0 { continue }
         let entry = reg.ttfs[face.index]
-        let seen: Vec<u16> = []
+        // A space has nothing to draw.
+        let seen: Vec<u16> = [ttf_cmap_lookup(entry.ttf, 32u32)]
         for slot in 1..entry.new_to_orig.len() {
             let gid = entry.new_to_orig[slot]
             if gid == 0 || gid == 0xFFFFu16 || seen.contains(gid) { continue }
