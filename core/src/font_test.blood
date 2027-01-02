@@ -4628,6 +4628,41 @@ priv fn font_test_build_ot_ttf(
     font_assemble_sfnt(mut tables)
 }
 
+priv fn font_test_u16s(words: [u16]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for w in words { b.push_u16_be(w) }
+    b.into_vec()
+}
+
+test "full shaping applies what an earlier lookup makes possible and the positions of each script" {
+    // 1-4 are é, a, b and я, 500 wide. 'liga' makes éa 6, 300 wide, and 'calt' makes that 7, 700 wide.
+    let gsub = font_test_u16s([
+        1, 0, 10, 32, 58, 1, 0x4446, 0x4C54, 8, 4, 0, 0, 0xFFFF, 2, 0, 1,
+        2, 0x6361, 0x6C74, 14, 0x6C69, 0x6761, 20, 0, 1, 1, 0, 1, 0,
+        2, 6, 38, 4, 0, 1, 8, 1, 8, 1, 14, 1, 1, 1, 1, 4, 6, 2, 2, 1, 0, 1, 8, 1, 6, 1, 1, 1, 6,
+    ])
+    // 'kern' makes я narrower by 100 in Cyrillic, and does nothing in other scripts
+    let gpos = font_test_u16s([
+        1, 0, 10, 46, 60, 2, 0x4446, 0x4C54, 14, 0x6379, 0x726C, 24, 4, 0, 0, 0xFFFF, 0, 4, 0, 0, 0xFFFF, 1, 0,
+        1, 0x6B65, 0x726E, 8, 0, 1, 0, 1, 4, 1, 0, 1, 8, 1, 8, 4, 0xFF9C, 1, 1, 4,
+    ])
+    let cmap: Vec<GlyphUnicodeEntry> = [
+        GlyphUnicodeEntry { gid: 2, codepoint: 0x61 }, GlyphUnicodeEntry { gid: 3, codepoint: 0x62 },
+        GlyphUnicodeEntry { gid: 1, codepoint: 0xE9 }, GlyphUnicodeEntry { gid: 4, codepoint: 0x44F },
+    ]
+    let data = font_test_build_ot_ttf(
+        1000, [500, 500, 500, 500, 500, 500, 300, 700], cmap.view_of(), [], gsub.view_of(), gpos.view_of(),
+    )
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf_owned(FontInput { family: "Calt", weight: 400, style: FontStyle.Normal, data })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let cases: Vec<(str, f64)> = [("éab", 1200.0), ("яb", 900.0), ("яb", 900.0), ("éb", 1000.0), ("яb", 900.0)]
+    for (text, units) in cases {
+        assert std.f64.abs(reg.measure_text(fid, text, 10.0, 0.0) - units * font_adv_pt_per_unit(10.0, 1000)) < 1.0e-6
+    }
+}
+
 test "g1 gdef mark attachment type and accurate ignore marks" {
     // GID 1=base(0DC1), GID 2=virama(0DCA, GDEF class=0!), GID 3=M1(0DD0, MarkAttachClass=1),
     // GID 4=M2(0DD3, MarkAttachClass=2), GID 5=Lig(1+4)

@@ -376,6 +376,7 @@ pub struct ParsedTrueType {
     pub gdef_mfs_mask: Vec<u64>
     pub gsub_subs: Vec<u32> // 5 u32 per subtable: [eff<<24|fmt<<16|lflag, min<<16|max, sub_off, cov_off, mfs]
     pub gsub_lspan: Vec<u32>
+    pub gsub_digests: Vec<u64> = [] // 2 per lookup: the low 6 bits of the glyphs it can start at, and the next 6
     pub arab_gsub_lookups: Vec<u16>
     pub arab_stage_offs: [u16; 8]
     pub gsub_gid_mask: Vec<u64>
@@ -392,6 +393,7 @@ pub struct ParsedTrueType {
     pub ascii_calt_lo: u64 = 0u64
     pub ascii_calt_hi: u64 = 0u64
     pub has_non_ascii_calt: bool = false
+    pub unmoved_script: Vec<std.cell.Cell<u32>> = [] // one: the last script gpos_apply_pos_lookups has nothing to do for
     /// Set for a font with CFF outlines, which has no `glyf` and `loca`
     pub cff: Option<CffFont> = .None
 }
@@ -2081,7 +2083,41 @@ priv fn ot_calt_mark_gid(ag: [u16], gid: u16, mut lo: u64, mut hi: u64, mut non_
     if !found { non_ascii = true }
 }
 
+// The first and last glyph of the range `i` of a coverage table.
+priv fn ot_cov_range(b: [u8], cov_off: u64, end: u64, i: u64) -> Option<(u64, u64)> {
+    if cov_off + 4 > end { return .None }
+    let fmt = font_u16_be(b, cov_off)
+    let cnt = font_u16_be(b, cov_off + 2).to_u64()
+    if i >= cnt { return .None }
+    if fmt == 1 && cov_off + 4 + cnt * 2 <= end {
+        let g = font_u16_be(b, cov_off + 4 + i * 2).to_u64()
+        return .Some((g, g))
+    }
+    if fmt == 2 && cov_off + 4 + cnt * 6 <= end {
+        let ro = cov_off + 4 + i * 6
+        return .Some((font_u16_be(b, ro).to_u64(), font_u16_be(b, ro + 2).to_u64()))
+    }
+    .None
+}
+
+// The glyphs of a coverage table, by their low 6 bits and by the next 6. A glyph with a bit that isn't set isn't covered.
+priv fn ot_cov_digest(b: [u8], cov_off: u64, end: u64) -> (u64, u64) {
+    let (lo, hi): (u64, u64) = (0u64, 0u64)
+    let i: u64 = 0
+    while ot_cov_range(b, cov_off, end, i) is .Some((first, last)) {
+        if last >= first + 4032u64 { return (0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64) }
+        for g in first..(last + 1u64) {
+            if g > first + 63u64 && (g & 63u64) != 0u64 { continue }
+            lo = lo | (1u64 << (g & 63u64))
+            hi = hi | (1u64 << ((g >> 6u64) & 63u64))
+        }
+        i += 1u64
+    }
+    (lo, hi)
+}
+
 priv fn font_init_ot_caches(mut ttf: ParsedTrueType) {
+    ttf.unmoved_script = [std.cell.Cell.new(0u32)]
     let b = ttf.raw_bytes.view_of()
     let ng = ttf.num_glyphs.to_u64()
     // 1. Pre-index GDEF GlyphClassDef (O(1) byte lookup) & MarkGlyphSetsDef offset
@@ -2089,19 +2125,17 @@ priv fn font_init_ot_caches(mut ttf: ParsedTrueType) {
     let gdef_end = gdef_off + ttf.gdef_length.to_u64()
     if gdef_off != 0 && gdef_off + 6 <= gdef_end && gdef_end <= b.len() {
         let gc_rel = font_u16_be(b, gdef_off + 4).to_u64()
-        if gc_rel != 0 && ng <= 8192 {
+        if gc_rel != 0 {
             let co = gdef_off + gc_rel
             if co + 4 <= gdef_end {
                 let gcls = Vec.filled<u8>(ng, 0u8)
                 let fmt = font_u16_be(b, co)
                 if fmt == 1 && co + 6 <= gdef_end {
                     let sg = font_u16_be(b, co + 2).to_u64()
-                    let cnt = font_u16_be(b, co + 4).to_u64()
-                    if co + 6 + cnt * 2 <= gdef_end {
-                        for i in 0..cnt {
-                            let g = sg + i
-                            if g < ng { gcls[g] = font_u16_be(b, co + 6 + i * 2).to_u8() }
-                        }
+                    let cnt = std.num.min(font_u16_be(b, co + 4).to_u64(), (gdef_end - co - 6) / 2)
+                    for i in 0..cnt {
+                        let g = sg + i
+                        if g < ng { gcls[g] = font_u16_be(b, co + 6 + i * 2).to_u8() }
                     }
                 } else if fmt == 2 {
                     let rcnt = font_u16_be(b, co + 2).to_u64()
@@ -2149,6 +2183,7 @@ priv fn font_init_ot_caches(mut ttf: ParsedTrueType) {
     if total_l == 0 || ll + 2 + total_l * 2 > gsub_end { return }
     let subs: Vec<u32> = Vec.with_capacity<u32>(total_l * 5)
     let lspan = Vec.filled<u32>(total_l, 0u32)
+    let digests = Vec.filled<u64>(total_l * 2u64, 0u64)
     let empty_m: Vec<u64> = []
     let sp_gid = if ttf.ascii_gid.len() > 32 { ttf.ascii_gid[32] } else { 0u16 }
     let sp_in_gsub = false
@@ -2212,6 +2247,9 @@ priv fn font_init_ot_caches(mut ttf: ParsedTrueType) {
                 vpush_u32(mut subs, so.to_u32())
                 vpush_u32(mut subs, cov_off.to_u32())
                 vpush_u32(mut subs, mfs.to_u32())
+                let (dig_lo, dig_hi) = ot_cov_digest(b, cov_off, gsub_end)
+                digests[lidx * 2u64] = digests[lidx * 2u64] | dig_lo
+                digests[lidx * 2u64 + 1u64] = digests[lidx * 2u64 + 1u64] | dig_hi
             }
         }
         let s_end = subs.len() / 5
@@ -2345,6 +2383,7 @@ priv fn font_init_ot_caches(mut ttf: ParsedTrueType) {
     ttf.has_space_in_gsub = sp_in_gsub
     ttf.gsub_subs = move subs
     ttf.gsub_lspan = move lspan
+    ttf.gsub_digests = move digests
     ttf.arab_gsub_lookups = move arab_l
     ttf.arab_stage_offs = offs
 }
@@ -5553,17 +5592,32 @@ priv fn ot_run_lookups(
     if lookups.is_empty() { return false }
     let max_items = ot_gsub_max_items(items.len())
     let ops_budget: u32 = ot_gsub_initial_budget(items.len(), lookups.len())
+    let (run_lo, run_hi): (u64, u64) = (0u64, 0u64) // the digest of the run's glyphs
     for li in 0..lookups.len() {
         if ops_budget == 0u32 { break }
         let lidx = lookups[li]
+        let di = lidx.to_u64() * 2u64
+        if di >= ttf.gsub_digests.len() { continue }
+        let (dig_lo, dig_hi) = (ttf.gsub_digests[di], ttf.gsub_digests[di + 1u64])
+        if run_lo == 0u64 {
+            for it in items {
+                let g = it.orig_gid.to_u64()
+                run_lo = run_lo | (1u64 << (g & 63u64))
+                run_hi = run_hi | (1u64 << ((g >> 6u64) & 63u64))
+            }
+        }
+        if (dig_lo & run_lo) == 0u64 || (dig_hi & run_hi) == 0u64 { continue }
         let pos: u64 = 0
         while pos < items.len() && ops_budget > 0u32 {
-            if req_mask != 0u8 && items[pos].feat_mask != req_mask {
+            let g = items[pos].orig_gid.to_u64()
+            if ((dig_lo >> (g & 63u64)) & (dig_hi >> ((g >> 6u64) & 63u64)) & 1u64) == 0u64 || req_mask != 0u8 && items[pos].feat_mask != req_mask {
                 pos += 1
                 continue
             }
             if ot_gsub_apply_lookup_at(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, lidx, pos, req_mask, 0u8, max_items, mut ops_budget, mut items) is .Some(np) {
                 pos = if np > pos { np } else { pos + 1 }
+                run_lo = 0u64
+                run_hi = 0u64
             } else {
                 pos += 1
             }
@@ -7163,6 +7217,8 @@ priv fn gpos_apply_pos_lookups(
 ) {
     let gpos_off = ttf.gpos_offset.to_u64()
     let gpos_end = gpos_off + ttf.gpos_length.to_u64()
+    let moves = apply_pair_adv
+    if !moves && !ttf.unmoved_script.is_empty() && ttf.unmoved_script[0].get() == v1_tag { return }
     if gpos_off == 0 || gpos_off + 10 > gpos_end || gpos_end > b.len() || items.is_empty() || ttf.units_per_em == 0 {
         return
     }
@@ -7176,7 +7232,6 @@ priv fn gpos_apply_pos_lookups(
     if do_pair_adv {
         for k in 0..items.len() { items[k].feat_mask = items[k].feat_mask | 0x40u8 }
     }
-    if lookups.is_empty() { return }
     let scale = 1000.0 / ttf.units_per_em.to_f64()
     let ops_budget = ot_gsub_initial_budget(items.len(), lookups.len())
     let start_depth: u8 = if do_pair_adv { 1u8 } else { 0u8 }
@@ -7198,6 +7253,7 @@ priv fn gpos_apply_pos_lookups(
             }
         } else { false }
         if !has_work { continue }
+        moves = true
         let pos: u64 = 0
         while pos < items.len() && ops_budget > 0u32 {
             if gpos_apply_lookup_at(ttf, b, ll_off, total_l, gpos_end, gdef_off, gdef_end, lidx, pos, start_depth, scale, mut ops_budget, mut items) is .Some(np) {
@@ -7207,6 +7263,7 @@ priv fn gpos_apply_pos_lookups(
             }
         }
     }
+    if !moves && !ttf.unmoved_script.is_empty() { ttf.unmoved_script[0].set(v1_tag) }
 }
 
 @inline(never)
@@ -7623,7 +7680,7 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
             }
         }
     }
-    let out: Vec<ShapedGlyphItem> = Vec.with_capacity<ShapedGlyphItem>(cps.len())
+    let out: Vec<ShapedGlyphItem> = []
     if cps.is_empty() {
         return out
     }
@@ -7863,6 +7920,7 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
             let gpos_v1: u32 = 0x44464C54u32
             for k in 0..slen {
                 let cp = cps[span.start + k]
+                if cp < 0x0370u32 { continue } // Latin
                 let (v2_t, v1_t, shp) = ot_script_info(cp)
                 if v1_t != 0x44464C54u32 && v1_t != 0x6C61746Eu32 && gpos_v1 == 0x44464C54u32 {
                     gpos_v2 = v2_t
@@ -8225,7 +8283,7 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
                     }
                 }
             }
-            for m in 0..items.len() { out.push(items[m]) }
+            if spans.len() == 1 { out = move items } else { for it in items { out.push(it) } }
         }
     }
     if ttf_numeric_active(ttf, numeric) {
