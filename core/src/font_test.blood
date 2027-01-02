@@ -5366,3 +5366,52 @@ test "gpos_apply_val_rec saturates x_adv_raw instead of overflowing i32" {
     gpos_apply_pos_lookups(ttf, ttf.raw_bytes.view_of(), 0u64, 0u64, 0x44464C54u32, 0x44464C54u32, mut items)
     assert items[0].x_adv_raw == 2147483647i32
 }
+
+test "gpos cursive cycle between two lookups does not overflow i32" {
+    let raw = font_test_build_synthetic_ttf()
+    let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => { assert false; return } }
+    // Two CursivePos Format 1 subtables covering glyphs [1, 2]:
+    //   Subtable 0 (offset 0, lflag=0):     glyph 1 exit=(0, 100), glyph 2 entry=(0, 0) -> parent[1] = 0, y_off[1] = 100
+    //   Subtable 1 (offset 34, lflag=1):    glyph 1 exit=(0, 0),   glyph 2 entry=(0, 100) -> parent[0] = 1, y_off[0] = 100
+    let gpos_buf = std.bytes.Bytes.new()
+    // Subtable 0 at 0 (34 bytes):
+    //   0: fmt=1, 2: covOff=14, 4: count=2, 6: rec0(exit=22,entry=0), 10: rec1(exit=0,entry=28)
+    //   14: cov fmt=1, cnt=2, [1, 2] (8 bytes -> 22)
+    //   22: anchor fmt=1, x=0, y=100 (6 bytes -> 28)
+    //   28: anchor fmt=1, x=0, y=0   (6 bytes -> 34)
+    gpos_buf.push_u16_be(1u16); gpos_buf.push_u16_be(14u16); gpos_buf.push_u16_be(2u16)
+    gpos_buf.push_u16_be(0u16); gpos_buf.push_u16_be(22u16)
+    gpos_buf.push_u16_be(28u16); gpos_buf.push_u16_be(0u16)
+    gpos_buf.push_u16_be(1u16); gpos_buf.push_u16_be(2u16); gpos_buf.push_u16_be(1u16); gpos_buf.push_u16_be(2u16)
+    gpos_buf.push_u16_be(1u16); gpos_buf.push_u16_be(0u16); gpos_buf.push_u16_be(100u16)
+    gpos_buf.push_u16_be(1u16); gpos_buf.push_u16_be(0u16); gpos_buf.push_u16_be(0u16)
+    // Subtable 1 at 34 (34 bytes):
+    //   0: fmt=1, 2: covOff=14, 4: count=2, 6: rec0(exit=22,entry=0), 10: rec1(exit=0,entry=28)
+    //   14: cov fmt=1, cnt=2, [1, 2]
+    //   22: anchor fmt=1, x=0, y=0
+    //   28: anchor fmt=1, x=0, y=100
+    gpos_buf.push_u16_be(1u16); gpos_buf.push_u16_be(14u16); gpos_buf.push_u16_be(2u16)
+    gpos_buf.push_u16_be(0u16); gpos_buf.push_u16_be(22u16)
+    gpos_buf.push_u16_be(28u16); gpos_buf.push_u16_be(0u16)
+    gpos_buf.push_u16_be(1u16); gpos_buf.push_u16_be(2u16); gpos_buf.push_u16_be(1u16); gpos_buf.push_u16_be(2u16)
+    gpos_buf.push_u16_be(1u16); gpos_buf.push_u16_be(0u16); gpos_buf.push_u16_be(0u16)
+    gpos_buf.push_u16_be(1u16); gpos_buf.push_u16_be(0u16); gpos_buf.push_u16_be(100u16)
+    let gpos_bytes = gpos_buf.into_vec()
+    let g_end = gpos_bytes.len().to_u32()
+    let refs: Vec<GposCursRef> = [
+        GposCursRef {
+            lookup_idx: 0u16, lflag: 0u16, mfs: 0u16, min_gid: 1u16, max_gid: 2u16,
+            sub_off: 0u32, cov_off: 14u32, rec_cnt: 2u16, g_end
+        },
+        GposCursRef {
+            lookup_idx: 1u16, lflag: 1u16, mfs: 0u16, min_gid: 1u16, max_gid: 2u16,
+            sub_off: 34u32, cov_off: 48u32, rec_cnt: 2u16, g_end
+        },
+    ]
+    let items: Vec<ShapedGlyphItem> = [
+        ShapedGlyphItem { orig_gid: 1u16, to_uni_cp: 65u32, is_mark: false, is_space: false, has_gpos: false, lig_comp_idx: 0u8, feat_mask: 0u8, x_off_1000: 0.0, y_off_1000: 0.0 },
+        ShapedGlyphItem { orig_gid: 2u16, to_uni_cp: 66u32, is_mark: false, is_space: false, has_gpos: false, lig_comp_idx: 0u8, feat_mask: 0u8, x_off_1000: 0.0, y_off_1000: 0.0 },
+    ]
+    gpos_apply_cursive(ttf, gpos_bytes.view_of(), 0u64, 0u64, refs.view_of(), false, mut items)
+    assert items[0].has_gpos && items[1].has_gpos
+}
