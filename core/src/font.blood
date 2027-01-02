@@ -6902,8 +6902,8 @@ priv fn gpos_apply_val_rec(
             let da = font_i16_be(b, p).to_i32()
             if da != 0i32 {
                 let cur = if items[idx].x_adv_raw >= 0 { items[idx].x_adv_raw } else { ttf_glyph_advance_raw(ttf, items[idx].orig_gid).to_i32() }
-                let nxt = cur + da
-                items[idx].x_adv_raw = if nxt < 0i32 { 0i32 } else { nxt }
+                let nxt = cur.to_i64() + da.to_i64()
+                items[idx].x_adv_raw = if nxt < 0i64 { 0i32 } else if nxt > 2147483647i64 { 2147483647i32 } else { nxt.to_i32() }
                 changed = true
             }
         }
