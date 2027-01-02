@@ -2853,48 +2853,26 @@ fn CssNodePropStore.get_own(st: CssNodePropStore, node_id: u32, name: str) -> Op
     .None
 }
 
+@inline(never)
 priv fn css_validate_property_single_syntax(syn: str, val: str, vw_pt: f64, vh_pt: f64) -> bool {
     let s = syn.trim()
     let v = val.trim()
     if str_eq(s, "*") { return true }
     if v.is_empty() { return false }
-    if str_eq(s, "<color>") {
-        return parse_color(v).is_some()
+    match packed_str_idx(";<color>;<length>;<percentage>;<length-percentage>;<number>;<integer>;<angle>;<custom-ident>;<ident>;<string>;", s) {
+        0 => parse_color(v).is_some()
+        1 => if parse_length_value(v, 12.0, 12.0, vw_pt, vh_pt) is .Some(l) { l.kind == LengthKind.Pt } else { false }
+        2 => v.ends_with("%") && css_parse_f64(css_slice(v, 0, v.len() - 1)).is_some()
+        3 => if parse_length_value(v, 12.0, 12.0, vw_pt, vh_pt) is .Some(l) {
+            l.kind == LengthKind.Pt || l.kind == LengthKind.Percent || l.kind == LengthKind.Calc
+        } else { false }
+        4 => css_parse_f64(v).is_some()
+        5 => css_parse_i32(v).is_some()
+        6 => css_parse_angle_deg(v).is_some()
+        7 | 8 => !v.contains(" ")
+        9 => (v.starts_with("\"") && v.ends_with("\"")) || (v.starts_with("'") && v.ends_with("'"))
+        _ => if !s.starts_with("<") { std.text.eq_ignore_ascii_case(s, v) } else { true }
     }
-    if str_eq(s, "<length>") {
-        if parse_length_value(v, 12.0, 12.0, vw_pt, vh_pt) is .Some(l) {
-            return l.kind == LengthKind.Pt
-        }
-        return false
-    }
-    if str_eq(s, "<percentage>") {
-        return v.ends_with("%") && css_parse_f64(css_slice(v, 0, v.len() - 1)).is_some()
-    }
-    if str_eq(s, "<length-percentage>") {
-        if parse_length_value(v, 12.0, 12.0, vw_pt, vh_pt) is .Some(l) {
-            return l.kind == LengthKind.Pt || l.kind == LengthKind.Percent || l.kind == LengthKind.Calc
-        }
-        return false
-    }
-    if str_eq(s, "<number>") {
-        return css_parse_f64(v).is_some()
-    }
-    if str_eq(s, "<integer>") {
-        return css_parse_i32(v).is_some()
-    }
-    if str_eq(s, "<angle>") {
-        return css_parse_angle_deg(v).is_some()
-    }
-    if str_eq(s, "<custom-ident>") || str_eq(s, "<ident>") {
-        return !v.is_empty() && !v.contains(" ")
-    }
-    if str_eq(s, "<string>") {
-        return (v.starts_with("\"") && v.ends_with("\"")) || (v.starts_with("'") && v.ends_with("'"))
-    }
-    if !s.starts_with("<") {
-        return std.text.eq_ignore_ascii_case(s, v)
-    }
-    true
 }
 
 priv fn css_validate_property_syntax(syntax_raw: str, val: str, vw_pt: f64, vh_pt: f64) -> bool {
@@ -3007,6 +2985,7 @@ priv fn css_var_budget_new() -> CssVarBudget {
     CssVarBudget { expansions: 0, bytes_emitted: 0, exhausted: false }
 }
 
+@inline(never)
 priv fn css_resolve_var_core(
     raw: str,
     flat_kv: [str],
@@ -3267,6 +3246,7 @@ priv fn css_push_content(mut tokens: Vec<ContentToken>, move tok: ContentToken) 
     tokens.push(move tok)
 }
 
+@inline(never)
 priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
     let t = raw.trim()
     let lower = std.text.ascii_lower_str(t)
@@ -4194,19 +4174,18 @@ priv fn css_margin_position(raw: str, ctx: CssEvalCtx) -> BackgroundPosition {
     let pos = BackgroundPosition.zero()
     let i: u64 = 0
     while i < toks.len() {
-        let edge = std.text.ascii_lower_str(toks[i])
+        let eid = packed_str_idx(";left;right;top;bottom;center;", std.text.ascii_lower_str(toks[i]))
         i += 1
-        let is_x = str_eq(edge, "left") || str_eq(edge, "right")
-            || (str_eq(edge, "center") && i == 1 && (str_eq(toks[i], "top") || str_eq(toks[i], "bottom")))
-        let far = str_eq(edge, "right") || str_eq(edge, "bottom")
+        let is_x = eid == 0 || eid == 1 || (eid == 4 && i == 1 && packed_str_has(";top;bottom;", toks[i]))
+        let far = eid == 1 || eid == 3
         let off = Length.pt(0.0)
-        if i < toks.len() && !str_eq(edge, "center") {
+        if i < toks.len() && eid != 4 {
             if css_len(toks[i], ctx) is .Some(l) {
                 off = l
                 i += 1
             }
         }
-        let v = if str_eq(edge, "center") { Length.percent(50.0) }
+        let v = if eid == 4 { Length.percent(50.0) }
             else if far { Length.calc(-off.value, 100.0 - off.pct) } else { off }
         if is_x { pos.x = v } else { pos.y = v }
     }
@@ -4371,6 +4350,7 @@ priv fn css_page_prelude_has_outer_space_or_comma(s: str) -> bool {
     false
 }
 
+@inline(never)
 priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_fs: f64, vw_pt: f64, vh_pt: f64) -> PageRule {
     let trimmed_pre = prelude.trim()
     let valid = true
@@ -5308,6 +5288,7 @@ priv fn css_split_at_head(head: str) -> (str, str) {
     (aname, apre)
 }
 
+@inline(never)
 priv fn css_parse_rule_body_with_nesting(
     parent_selectors: Vec<str>,
     decl_body: str,
@@ -8493,6 +8474,7 @@ priv fn css_parse_pos_axis(tok: str, is_x: bool, ctx: CssEvalCtx) -> Option<Leng
     parse_length_value(tok, ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt)
 }
 
+@inline(never)
 priv fn css_parse_position_2d(raw: str, ctx: CssEvalCtx, default_pct: f64) -> (Length, Length) {
     let toks = css_split_ws_tokens(raw)
     let x = Length.percent(default_pct)
@@ -8512,32 +8494,29 @@ priv fn css_parse_position_2d(raw: str, ctx: CssEvalCtx, default_pct: f64) -> (L
         let has_y = false
         let i: u64 = 0
         while i < toks.len() {
-            let edge = std.text.ascii_lower_str(toks[i])
+            let eid = packed_str_idx(";left;right;top;bottom;center;", std.text.ascii_lower_str(toks[i]))
             i += 1
             let next_l = if i < toks.len() { std.text.ascii_lower_str(toks[i]) } else { "" }
-            let is_x = if str_eq(edge, "left") || str_eq(edge, "right") {
+            let is_x = if eid == 0 || eid == 1 {
                 true
-            } else if str_eq(edge, "top") || str_eq(edge, "bottom") {
+            } else if eid == 2 || eid == 3 {
                 false
-            } else if str_eq(edge, "center") {
-                !has_x && (str_eq(next_l, "top") || str_eq(next_l, "bottom") || has_y)
+            } else if eid == 4 {
+                !has_x && (packed_str_has(";top;bottom;", next_l) || has_y)
             } else {
                 !has_x
             }
-            let far = str_eq(edge, "right") || str_eq(edge, "bottom")
             let off = Length.pt(0.0)
-            if packed_str_has(";left;right;top;bottom;", edge) {
-                if i < toks.len() {
-                    if css_len(toks[i], ctx) is .Some(l) {
-                        off = l
-                        i += 1
-                    }
+            if eid >= 0 && eid <= 3 && i < toks.len() {
+                if css_len(toks[i], ctx) is .Some(l) {
+                    off = l
+                    i += 1
                 }
             }
-            let v = if str_eq(edge, "center") {
+            let v = if eid == 4 {
                 Length.percent(50.0)
-            } else if packed_str_has(";left;right;top;bottom;", edge) {
-                if far { Length.calc(-off.value, 100.0 - off.pct) } else { off }
+            } else if eid >= 0 && eid <= 3 {
+                if eid == 1 || eid == 3 { Length.calc(-off.value, 100.0 - off.pct) } else { off }
             } else {
                 css_len(toks[i - 1], ctx) ?? Length.percent(default_pct)
             }
@@ -12051,6 +12030,7 @@ priv fn css_sel_scan_requirements(
     }
 }
 
+@inline(never)
 priv fn css_add_sheet_rules(
     sheet: Stylesheet,
     is_ua: bool,
@@ -12125,23 +12105,22 @@ priv fn css_add_sheet_rules(
     }
 }
 
-// The browser's own rules, parsed and indexed when the engine is compiled.
-const CSS_UA_INDEX: CssRuleIndex = css_index_sheet(
-    CssRuleIndex {
-        rules: [], buckets: [], by_id: Map.new(), by_class: Map.new(), by_tag: Map.new(), universal: []
-        need_elem_idx: false, need_elem_cnt: false, need_prev_elem: false, need_type_idx: false
-        fast_elem_cache_ok: true, has_first_child: false, has_container_features: false
-    },
-    ua_stylesheet(), true,
-)
-
 priv fn css_index_rules(author: Stylesheet) -> CssRuleIndex {
-    css_index_sheet(CSS_UA_INDEX.clone(), author, false)
-}
-
-priv fn css_index_sheet(move base: CssRuleIndex, sheet: Stylesheet, is_ua: bool) -> CssRuleIndex {
-    let CssRuleIndex { rules, buckets, by_id, by_class, by_tag, universal, need_elem_idx, need_elem_cnt, need_prev_elem, need_type_idx, fast_elem_cache_ok, has_first_child, has_container_features } = base
-    css_add_sheet_rules(sheet, is_ua, mut rules, mut buckets, mut by_id, mut by_class, mut by_tag, mut universal, mut need_elem_idx, mut need_elem_cnt, mut need_prev_elem, mut need_type_idx, mut fast_elem_cache_ok, mut has_first_child, mut has_container_features)
+    let rules: Vec<CssCompiledRule> = []
+    let buckets: Vec<Vec<u32>> = []
+    let by_id: Map<str, u32> = Map.new()
+    let by_class: Map<str, u32> = Map.new()
+    let by_tag: Map<str, u32> = Map.new()
+    let universal: Vec<u32> = []
+    let need_elem_idx = false
+    let need_elem_cnt = false
+    let need_prev_elem = false
+    let need_type_idx = false
+    let fast_elem_cache_ok = true
+    let has_first_child = false
+    let has_container_features = false
+    css_add_sheet_rules(ua_stylesheet(), true, mut rules, mut buckets, mut by_id, mut by_class, mut by_tag, mut universal, mut need_elem_idx, mut need_elem_cnt, mut need_prev_elem, mut need_type_idx, mut fast_elem_cache_ok, mut has_first_child, mut has_container_features)
+    css_add_sheet_rules(author, false, mut rules, mut buckets, mut by_id, mut by_class, mut by_tag, mut universal, mut need_elem_idx, mut need_elem_cnt, mut need_prev_elem, mut need_type_idx, mut fast_elem_cache_ok, mut has_first_child, mut has_container_features)
     CssRuleIndex { rules, buckets, by_id, by_class, by_tag, universal, need_elem_idx, need_elem_cnt, need_prev_elem, need_type_idx, fast_elem_cache_ok, has_first_child, has_container_features }
 }
 
@@ -12188,6 +12167,7 @@ priv fn css_decoration_parent(parent: ComputedStyle, sid: u32, child: ComputedSt
     if parent.has_own_decoration() { sid } else { parent.decoration_parent }
 }
 
+@inline(never)
 priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
     let s = ComputedStyle.default()
     s.color = parent.color
@@ -12273,17 +12253,43 @@ priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
 // (color and the font properties reach it through the computed style).
 const CSS_SVG_HTML_INHERITED: str = ";fill;fill-opacity;fill-rule;stroke;stroke-width;stroke-linecap;stroke-linejoin;stroke-miterlimit;stroke-dasharray;stroke-dashoffset;stroke-opacity;clip-rule;paint-order;text-anchor;dominant-baseline;"
 
+priv fn css_svg_paint_valid(val: str, vl: str, cur: Color) -> bool {
+    if packed_str_has(";none;currentcolor;initial;", vl) {
+        return true
+    }
+    if vl.starts_with("url(") {
+        let close = val.find(")") catch { NotFound => return false }
+        let inner = val[4..close].trim()
+        if inner.len() >= 2 {
+            let f = str_byte(inner, 0)
+            let l = str_byte(inner, inner.len() - 1)
+            if (f == 34 && l == 34) || (f == 39 && l == 39) {
+                inner = inner[1..inner.len() - 1].trim()
+            }
+        }
+        if !inner.starts_with("#") { return false }
+        let rest = val[close + 1..val.len()].trim()
+        if rest.is_empty() { return true }
+        let rl = std.text.ascii_lower_str(rest)
+        return str_eq(rl, "none") || str_eq(rl, "currentcolor") || css_parse_color_with_current(rest, cur).is_some()
+    }
+    css_parse_color_with_current(val, cur).is_some()
+}
+
 // An HTML element's own inherited SVG properties (author and inline declarations, in cascade
 // order) go on top of the ones it inherited, into style.svg_inherited.
+@inline(never)
 priv fn css_collect_svg_inherited(
     mut style: ComputedStyle,
+    parent_svg: str,
     matched: [CssMatchedDecl],
     tree: DomTree,
     node_id: u32,
     mut node_props: CssNodePropStore,
 ) {
     let own = for i in 0..matched.len() {
-        if matched[i].priority_tier >= 2 && matched[i].priority_tier <= 5 && packed_str_has(CSS_SVG_HTML_INHERITED, matched[i].property) {
+        let tier = matched[i].priority_tier
+        if tier >= 2 && tier <= 5 && packed_str_has(CSS_SVG_HTML_INHERITED, matched[i].property) {
             break true
         }
     } else {
@@ -12292,55 +12298,81 @@ priv fn css_collect_svg_inherited(
     if !own {
         return
     }
-    let names: Vec<str> = []
-    let vals: Vec<str> = []
-    let inherited = style.svg_inherited.split(";")
-    for i in 0..inherited.len() {
-        let d = inherited[i]
-        let colon = for k in 0..d.len() {
-            if d.byte(k) == ':' { break k }
-        } else {
-            d.len()
-        }
-        if colon < d.len() {
-            names.push(d[0..colon].clone())
-            vals.push(d[colon + 1..d.len()].clone())
+    let parent_names: Vec<str> = []
+    let parent_vals: Vec<str> = []
+    if !parent_svg.is_empty() {
+        let inherited = parent_svg.split(";")
+        for i in 0..inherited.len() {
+            let d = inherited[i]
+            let colon = d.find(":") catch { NotFound => d.len() }
+            if colon < d.len() {
+                parent_names.push(d[0..colon].clone())
+                parent_vals.push(d[colon + 1..d.len()].clone())
+            }
         }
     }
-    let parent_count = names.len()
-    let parent_vals = vals.clone()
+    let names = parent_names.clone()
+    let vals = parent_vals.clone()
     for i in 0..matched.len() {
         let tier = matched[i].priority_tier
-        if tier < 2 || tier > 5 || !packed_str_has(CSS_SVG_HTML_INHERITED, matched[i].property) {
+        if tier < 2 || tier > 5 {
             continue
         }
-        let resolved = css_resolve_var_chain_depth(matched[i].value, tree, node_id, mut node_props, 0).trim()
-        if resolved.contains(";") {
-            continue
-        }
-        let vl = std.text.ascii_lower_str(resolved)
-        // `inherit` / `unset` / `revert`, and a var() that does not resolve (invalid at computed
-        // value time), take the parent's value again (these properties inherit): they override an
-        // earlier declaration on this element. "" means the parent has none.
-        let val = if resolved.is_empty() || str_eq(vl, "inherit") || str_eq(vl, "unset") || str_eq(vl, "revert") || str_eq(vl, "revert-layer") {
-            let pk = for k in 0..parent_count {
-                if str_eq(names[k], matched[i].property) { break k }
-            } else {
-                parent_count
+        let prop = matched[i].property
+        if str_eq(prop, "all") {
+            let vl = match css_resolve_var_chain_opt(matched[i].value, tree, node_id, mut node_props) {
+                .Some(rv) => css_norm(rv)
+                .None => "unset"
             }
-            if pk < parent_count { parent_vals[pk].clone() } else { "" }
+            if str_eq(vl, "initial") {
+                names.truncate(0)
+                vals.truncate(0)
+            } else if packed_str_has(";inherit;unset;revert;revert-layer;", vl) {
+                names = parent_names.clone()
+                vals = parent_vals.clone()
+            }
+            continue
+        }
+        if !packed_str_has(CSS_SVG_HTML_INHERITED, prop) {
+            continue
+        }
+        let has_var = css_has_var_call(matched[i].value)
+        let resolved_opt: Option<str> = if has_var {
+            css_resolve_var_chain_opt(matched[i].value, tree, node_id, mut node_props)
+        } else {
+            .Some(matched[i].value.clone())
+        }
+        let resolved = (resolved_opt ?? "").trim()
+        let vl = std.text.ascii_lower_str(resolved)
+        let is_kw_inherit = packed_str_has(";inherit;unset;revert;revert-layer;", vl)
+        let is_paint = str_eq(prop, "fill") || str_eq(prop, "stroke")
+        let invalid = resolved_opt.is_none() || resolved.is_empty() || resolved.contains(";")
+            || (!is_kw_inherit && is_paint && !css_svg_paint_valid(resolved, vl, style.color))
+        if invalid && !has_var {
+            continue
+        }
+        // `inherit` / `unset` / `revert`, and a var() that does not resolve or is invalid at
+        // computed-value time, take the parent's value again (these properties inherit): they
+        // override an earlier declaration on this element. "" means the parent has none.
+        let val = if invalid || is_kw_inherit {
+            let pk = for k in 0..parent_names.len() {
+                if str_eq(parent_names[k], prop) { break k }
+            } else {
+                parent_names.len()
+            }
+            if pk < parent_names.len() { parent_vals[pk].clone() } else { "" }
         } else {
             resolved
         }
         let at = for k in 0..names.len() {
-            if str_eq(names[k], matched[i].property) { break k }
+            if str_eq(names[k], prop) { break k }
         } else {
             names.len()
         }
         if at < names.len() {
             vals[at] = val
         } else if !val.is_empty() {
-            names.push(matched[i].property.clone())
+            names.push(prop.clone())
             vals.push(val)
         }
     }
@@ -12349,9 +12381,10 @@ priv fn css_collect_svg_inherited(
         if vals[k].is_empty() {
             continue
         }
-        let n = names[k].clone()
-        let v = vals[k].clone()
-        out.push("$n:$v;")
+        out.push(names[k])
+        out.push(":")
+        out.push(vals[k])
+        out.push(";")
     }
     style.svg_inherited = out
 }
@@ -12759,6 +12792,7 @@ priv fn css_custom_prop_keyword_value(nodes: [DomNode], node_id: u32, node_props
     css_lookup_var_in_chain(nodes, par, node_props, name) ?? "__css_invalid_var__"
 }
 
+@inline(never)
 priv fn css_apply_matched_list(
     mut style: ComputedStyle,
     parent: ComputedStyle,
@@ -13213,37 +13247,29 @@ priv fn css_html_pixel_count(raw: str) -> Option<f64> {
     .None
 }
 
-priv fn css_hex_digit_val(c: u8) -> u32 {
-    if c >= '0' && c <= '9' { (c - 48u8).to_u32() }
-    else if c >= 'a' && c <= 'f' { (c - 87u8).to_u32() }
-    else if c >= 'A' && c <= 'F' { (c - 55u8).to_u32() }
-    else { 0u32 }
-}
-
 // HTML "rules for parsing a legacy colour value" (<font color>, <body text>): the CSS colour names
 // (not transparent) and #rgb are read as such; anything else, bare hex digits ("ff0000") or other
 // text ("chucknorris" is #c00000), goes through the legacy hex rules, as in Chrome. Functional
 // notations (rgb(), hsl(), color-mix() ...) and system colours are not evaluated. Returns a CSS
 // colour, or "" when the value gives no colour.
+@inline(never)
 priv fn css_html_legacy_color(raw: str) -> str {
-    let t = raw.trim()
-    if t.is_empty() { return "" }
-    let lower = std.text.ascii_lower_str(t)
-    if str_eq(lower, "transparent") { return "" }
+    let lower = css_norm(raw)
+    if lower.is_empty() || str_eq(lower, "transparent") { return "" }
     let all_alpha = for i in 0..lower.len() {
         if !std.text.is_ascii_alpha(lower.byte(i)) { break false }
     } else { true }
     if all_alpha && packed_str_idx(CSS_COLOR_NAMES, lower) >= 0 { return lower }
-    if t.len() == 4 && t.byte(0) == '#' {
-        if css_hex_digit(t.byte(1)) is .Some(_) && css_hex_digit(t.byte(2)) is .Some(_) && css_hex_digit(t.byte(3)) is .Some(_) {
-            return t.clone()
+    if lower.len() == 4 && lower.byte(0) == '#' {
+        if css_hex_digit(lower.byte(1)) is .Some(_) && css_hex_digit(lower.byte(2)) is .Some(_) && css_hex_digit(lower.byte(3)) is .Some(_) {
+            return lower
         }
     }
     // Chrome's legacy rules: after a leading '#', the first 128 UTF-16 code units (a code point
-    // outside the BMP is two, each read as "0"), anything but a hex digit read as '0'.
+    // outside the BMP is two, each read as 0), anything but a hex digit read as 0.
     let digits: Vec<u8> = []
     let first = true
-    for ch in t.chars() {
+    for ch in lower.chars() {
         let cp: u32 = ch
         if first {
             first = false
@@ -13251,34 +13277,34 @@ priv fn css_html_legacy_color(raw: str) -> str {
         }
         if digits.len() >= 128 { break }
         if cp > 0xFFFFu32 {
-            digits.push('0')
-            if digits.len() < 128 { digits.push('0') }
+            digits.push(0u8)
+            if digits.len() < 128 { digits.push(0u8) }
             continue
         }
-        let is_hex = cp < 128u32 && css_hex_digit(cp.to_u8()) is .Some(_)
-        digits.push(if is_hex { cp.to_u8() } else { '0' })
+        digits.push(if cp < 128u32 { css_hex_digit(cp.to_u8()) ?? 0u8 } else { 0u8 })
     }
     // One to three digits: one hex digit (0-15) per component ("fff" is #0f0f0f).
-    if digits.len() <= 3 {
-        if digits.len() < 3 { digits.resize_u8(3, '0') }
-        return "rgb(${css_hex_digit_val(digits[0])}, ${css_hex_digit_val(digits[1])}, ${css_hex_digit_val(digits[2])})"
+    let (r, g, b) = if digits.len() <= 3 {
+        if digits.len() < 3 { digits.resize_u8(3, 0u8) }
+        (digits[0].to_u32(), digits[1].to_u32(), digits[2].to_u32())
+    } else {
+        let need = (digits.len() + 2) / 3 * 3
+        if need > digits.len() { digits.resize_u8(need, 0u8) }
+        let clen = digits.len() / 3
+        let off: u64 = 0
+        let len = clen
+        if len > 8 { off = len - 8; len = 8 }
+        while len > 2 && digits[off] == 0u8 && digits[clen + off] == 0u8 && digits[2 * clen + off] == 0u8 {
+            off += 1
+            len -= 1
+        }
+        (
+            digits[off].to_u32() * 16 + digits[off + 1].to_u32(),
+            digits[clen + off].to_u32() * 16 + digits[clen + off + 1].to_u32(),
+            digits[2 * clen + off].to_u32() * 16 + digits[2 * clen + off + 1].to_u32(),
+        )
     }
-    let need = (digits.len() + 2) / 3 * 3
-    if need > digits.len() { digits.resize_u8(need, '0') }
-    let clen = digits.len() / 3
-    let off: u64 = 0
-    let len = clen
-    if len > 8 { off = len - 8; len = 8 }
-    while len > 2 && digits[off] == '0' && digits[clen + off] == '0' && digits[2 * clen + off] == '0' {
-        off += 1
-        len -= 1
-    }
-    let comps: Vec<u32> = []
-    for k in 0u64..3u64 {
-        let base = k * clen + off
-        comps.push(css_hex_digit_val(digits[base]) * 16 + css_hex_digit_val(digits[base + 1]))
-    }
-    "rgb(${comps[0]}, ${comps[1]}, ${comps[2]})"
+    "rgb($r, $g, $b)"
 }
 
 // Chrome's HTMLTableElement draws solid table and cell borders when bordercolor is not empty,
@@ -13291,6 +13317,7 @@ priv fn css_html_table_has_bordercolor(tree: DomTree, table_id: u32) -> bool {
 // function (var(), env() ...), a CSS-wide keyword (inherit, revert ...) or `default` as a
 // family name, or a value that could end the declaration gives "", and is never handed to the
 // cascade, where var() would be substituted and revert applied.
+@inline(never)
 priv fn css_html_font_face(raw: str) -> str {
     let t = raw.trim()
     if t.is_empty() { return "" }
@@ -13310,14 +13337,14 @@ priv fn css_html_font_face(raw: str) -> str {
     if q != 0u8 { return "" }
     for part in css_split_top_level(t, ',') {
         if part.is_empty() { return "" }
-        let lp = std.text.ascii_lower_str(part)
-        if packed_str_has(";inherit;initial;unset;revert;revert-layer;default;", lp) { return "" }
+        if packed_str_has(";inherit;initial;unset;revert;revert-layer;default;", std.text.ascii_lower_str(part)) { return "" }
     }
     t.clone()
 }
 
 // <font size>: 1-7, or +n / -n from 3 (HTML "rules for parsing a legacy font size"), as the
 // keywords x-small .. xxx-large.
+@inline(never)
 priv fn css_html_font_size_kw(raw: str) -> str {
     let t = raw.trim()
     if t.is_empty() { return "" }
@@ -13455,6 +13482,7 @@ priv fn css_is_sized_outer_svg(tree: DomTree, node_id: u32) -> bool {
         && (tree.node_has_attr(node_id, "width") || tree.node_has_attr(node_id, "height"))
 }
 
+@inline(never)
 priv fn css_collect_presentational_decls(
     tree: DomTree,
     node_id: u32,
@@ -13748,8 +13776,8 @@ priv fn css_collect_presentational_decls(
                         // 1px solid in the table's bordercolor (Chrome's HTMLTableElement cell
                         // style), 1px inset without one.
                         css_push_pres(mut matched, "border-width", "1px", mut di)
-                        if css_html_table_has_bordercolor(tree, cur) {
-                            let cv = css_html_legacy_color(tree.node_get_attr(cur, "bordercolor") ?? "")
+                        if tree.node_get_attr(cur, "bordercolor") is .Some(bcv) && !bcv.is_empty() {
+                            let cv = css_html_legacy_color(bcv)
                             css_push_pres(mut matched, "border-style", "solid", mut di)
                             css_push_pres(mut matched, "border-color", if cv.is_empty() { "currentcolor" } else { cv }, mut di)
                         } else {
@@ -14229,7 +14257,7 @@ priv fn css_compute_single_element(
     let svg_decls: Vec<(str, str)> = []
     let defined_cp = css_apply_matched_list(mut computed, parent_style, mut matched_main, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut svg_decls, node.is_svg, ch_faces)
     if !node.is_svg && !matched_main.is_empty() {
-        css_collect_svg_inherited(mut computed, matched_main.view_of(), tree, node_id, mut node_props)
+        css_collect_svg_inherited(mut computed, parent_style.svg_inherited, matched_main.view_of(), tree, node_id, mut node_props)
     }
     if !svg_decls.is_empty() {
         pool.insert_svg_decls(node_id, move svg_decls)
