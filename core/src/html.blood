@@ -1123,14 +1123,24 @@ priv fn HtmlBuilder.handle_end_tag(mut b: HtmlBuilder, raw_tag: str) {
     }
 }
 
+fn str_matches_ascii_ci_at(s: str, off: u64, target_lower: str) -> bool {
+    let tlen = target_lower.len()
+    if off + tlen > s.len() { return false }
+    for k in 0u64..tlen {
+        let b = str_byte(s, off + k)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb != str_byte(target_lower, k) { return false }
+    }
+    true
+}
+
 priv fn html_find_closing_raw_tag(input: str, start: u64, tag_lower: str) -> (u64, u64) {
     let n = input.len()
     let tlen = tag_lower.len()
     let i = start
     while i + 2 + tlen <= n {
         if str_byte(input, i) == '<' && str_byte(input, i + 1) == '/' {
-            let candidate: view str = input[i + 2..i + 2 + tlen]
-            if std.text.eq_ignore_ascii_case(candidate, tag_lower) {
+            if str_matches_ascii_ci_at(input, i + 2, tag_lower) {
                 let after = i + 2 + tlen
                 if after == n || str_byte(input, after) == '>' || html_is_space(str_byte(input, after)) || str_byte(input, after) == '/' {
                     let end_gt = after
