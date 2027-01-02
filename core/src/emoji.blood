@@ -83,7 +83,9 @@ priv fn emoji_font(fonts: FontRegistry, text: str) -> Option<(u32, u16)> {
                 // before changing faces, so unsupported artwork can fall back.
                 let .Some(face) = color_face(ttf, i) else { continue }
                 let paths: Vec<VectorPath> = []
-                if !color_layers(mut paths, face, ttf, gid, 0.0, 0.0, 1.0, Color.black()) { continue }
+                if face.strike != 0 {
+                    if emoji_picture(ttf, face, gid).is_none() { continue }
+                } else if !color_layers(mut paths, face, ttf, gid, 0.0, 0.0, 1.0, Color.black()) { continue }
             }
             return .Some((i.to_u32() + 14, gid))
         }

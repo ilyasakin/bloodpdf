@@ -3308,6 +3308,8 @@ pub struct Type3GlyphDef {
 pub struct TextRun {
     pub color_glyphs: Vec<bool> = []
     pub color_layers: Vec<VectorPath> = []
+    /// Image id and place of each bitmap emoji
+    pub color_pictures: Vec<(u32, Rect)> = []
     pub t3_glyphs: Vec<Type3GlyphDef> = []
     pub t3_codes: Vec<u8> = []
     pub t3_mark_codes: Vec<u8> = []

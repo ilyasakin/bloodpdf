@@ -11,10 +11,14 @@ priv struct ColorFace {
     layer_count: u64
     colors: u64
     color_count: u64
+    strike: u64 = 0 // the CBLC record of a font with pictures, which has none of the above
 }
 
 priv fn color_face(ttf: ParsedTrueType, index: u64) -> Option<ColorFace> {
-    let .Some(colr) = font_find_table(ttf.tables.view_of(), 0x434F4C52u32) else { return .None }
+    let .Some(colr) = font_find_table(ttf.tables.view_of(), 0x434F4C52u32) else {
+        let .Some(strike) = emoji_strike(ttf) else { return .None }
+        return .Some(ColorFace { index, bases: 0, base_count: 0, layers: 0, layer_count: 0, colors: 0, color_count: 0, strike })
+    }
     let .Some(cpal) = font_find_table(ttf.tables.view_of(), 0x4350414Cu32) else { return .None }
     let b = ttf.raw_bytes.view_of()
     let c = colr.offset.to_u64()
@@ -280,7 +284,14 @@ priv fn paint_color_glyphs(fonts: FontRegistry, mut run: TextRun) {
                 let gid = if face.index == idx { orig } else { ttf_cmap_lookup(ttf, cp) }
                 if gid == 0 { continue }
                 let rise = if i < run.y_offsets.len() { run.y_offsets[i].to_f64() * run.font_size / 1000.0 } else { 0.0 }
-                if color_layers(mut run.color_layers, face, ttf, gid, x, run.y - rise, run.font_size, run.color) {
+                // A bitmap font paints only its own glyphs: their pictures are collected by glyph.
+                if face.strike != 0 && face.index != idx { continue }
+                let painted = if face.strike != 0 {
+                    paint_emoji_picture(face, ttf, gid, x, run.y - rise, mut run)
+                } else {
+                    color_layers(mut run.color_layers, face, ttf, gid, x, run.y - rise, run.font_size, run.color)
+                }
+                if painted {
                     if run.color_glyphs.is_empty() { run.color_glyphs = Vec.filled<bool>(run.gids.len(), false) }
                     run.color_glyphs[i] = true
                     break
@@ -293,7 +304,7 @@ priv fn paint_color_glyphs(fonts: FontRegistry, mut run: TextRun) {
             if cp == 32 { x += run.word_spacing }
         }
     }
-    if run.color_layers.is_empty() && run.synthetic_bold {
+    if run.color_layers.is_empty() && run.color_pictures.is_empty() && run.synthetic_bold {
         let _ = paint_synthetic_bold_glyphs(fonts, mut run)
     }
 }

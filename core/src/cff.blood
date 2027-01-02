@@ -1,0 +1,474 @@
+namespace bloodpdf
+
+// CFF version 1 outlines ("PostScript flavoured" OpenType, which most CJK fonts are). A glyph is
+// turned into the bytes of a simple `glyf` outline when it is needed, so measuring, subsetting and
+// embedding work on the same data as for a TrueType font.
+
+@derive(Copy)
+priv struct CffRange {
+    start: u64
+    end: u64
+}
+
+pub struct CffFont {
+    priv char_strings: u64
+    priv global_subrs: u64
+    priv fd_select: u64 // 0 without one
+    priv local_subrs: Vec<u64> // per font dict, 0 without one
+    priv end: u64
+}
+
+// An INDEX: count, offset size, count + 1 offsets, data. None for an item it doesn't have.
+priv fn cff_index_item(b: [u8], index: u64, end: u64, i: u64) -> Option<CffRange> {
+    if index + 3 > end { return .None }
+    let count = font_u16_be(b, index).to_u64()
+    let size = b[index + 2].to_u64()
+    if i >= count || size == 0 || size > 4 || index + 3 + (count + 1) * size > end { return .None }
+    let data = index + 2 + (count + 1) * size
+    let start = data + cff_offset(b, index + 3 + i * size, size)
+    let stop = data + cff_offset(b, index + 3 + (i + 1) * size, size)
+    if start > stop || stop > end { return .None }
+    .Some(CffRange { start, end: stop })
+}
+
+priv fn cff_offset(b: [u8], pos: u64, size: u64) -> u64 {
+    let v = 0u64
+    for k in 0..size { v = v * 256 + b[pos + k].to_u64() }
+    v
+}
+
+priv fn cff_index_count(b: [u8], index: u64, end: u64) -> u64 {
+    if index == 0 || index + 2 > end { return 0 }
+    font_u16_be(b, index).to_u64()
+}
+
+priv fn cff_index_end(b: [u8], index: u64, end: u64) -> Option<u64> {
+    if index + 2 > end { return .None }
+    let count = font_u16_be(b, index).to_u64()
+    if count == 0 { return .Some(index + 2) }
+    let .Some(last) = cff_index_item(b, index, end, count - 1) else { return .None }
+    .Some(last.end)
+}
+
+// The whole number operands of a DICT operator (12 x is 1200 + x). Empty when the DICT lacks it.
+priv fn cff_dict(b: [u8], dict: CffRange, op: u32) -> Vec<i64> {
+    let args: Vec<i64> = []
+    let p = dict.start
+    while p < dict.end {
+        let v = b[p].to_u32()
+        p += 1
+        if v <= 21 {
+            let found = v
+            if v == 12 {
+                if p >= dict.end { return [] }
+                found = 1200 + b[p].to_u32()
+                p += 1
+            }
+            if found == op { return args }
+            args.clear()
+        } else if v == 28 {
+            if p + 2 > dict.end { return [] }
+            args.push(font_i16_be(b, p).to_i64())
+            p += 2
+        } else if v == 29 {
+            if p + 4 > dict.end { return [] }
+            args.push(font_i32_be(b, p).to_i64())
+            p += 4
+        } else if v == 30 {
+            // A real number: nibbles up to an 0xF. None of the operators read here uses one.
+            while p < dict.end && (b[p] & 15u8) != 15u8 && (b[p] >> 4u8) != 15u8 { p += 1 }
+            p += 1
+            args.push(0)
+        } else if v >= 32 && v <= 246 {
+            args.push(v.to_i64() - 139)
+        } else if v >= 247 && v <= 254 {
+            if p >= dict.end { return [] }
+            let low = b[p].to_i64()
+            p += 1
+            args.push(if v <= 250 { (v.to_i64() - 247) * 256 + low + 108 } else { -(v.to_i64() - 251) * 256 - low - 108 })
+        } else {
+            return []
+        }
+    }
+    []
+}
+
+// Where a DICT's operator points, from `base`. 0 when it is missing or outside the table.
+priv fn cff_dict_offset(b: [u8], dict: CffRange, op: u32, base: u64, end: u64) -> u64 {
+    let args = cff_dict(b, dict, op)
+    if args.is_empty() { return 0 }
+    let v = args[args.len() - 1]
+    if v <= 0 || v.to_u64() > end - base { return 0 }
+    base + v.to_u64()
+}
+
+priv fn cff_local_subrs(b: [u8], dict: CffRange, table: u64, end: u64) -> u64 {
+    let args = cff_dict(b, dict, 18) // Private: size, offset
+    if args.len() < 2 || args[0] <= 0 || args[1] <= 0 { return 0 }
+    let size = args[0].to_u64()
+    let offset = args[1].to_u64()
+    if offset > end - table || size > end - table - offset { return 0 }
+    let start = table + offset
+    cff_dict_offset(b, CffRange { start, end: start + size }, 19, start, end)
+}
+
+priv fn parse_cff(b: [u8], rec: TtfTableRecord, num_glyphs: u64) -> CffFont fails { PdfError } {
+    let bad = "unsupported or damaged 'CFF ' table"
+    let table = rec.offset.to_u64()
+    let end = table + rec.length.to_u64()
+    if rec.length < 4 || end > b.len() || b[table] != 1u8 { fail PdfError { message: bad } }
+    let .Some(top_index) = cff_index_end(b, table + b[table + 2].to_u64(), end) else { fail PdfError { message: bad } }
+    let .Some(top) = cff_index_item(b, top_index, end, 0) else { fail PdfError { message: bad } }
+    let .Some(strings) = cff_index_end(b, top_index, end) else { fail PdfError { message: bad } }
+    let .Some(global_subrs) = cff_index_end(b, strings, end) else { fail PdfError { message: bad } }
+    let char_strings = cff_dict_offset(b, top, 17, table, end)
+    if cff_index_count(b, char_strings, end) < num_glyphs { fail PdfError { message: bad } }
+
+    let local_subrs: Vec<u64> = []
+    let fd_select = 0u64
+    let fd_array = cff_dict_offset(b, top, 1236, table, end)
+    if fd_array == 0 {
+        local_subrs.push(cff_local_subrs(b, top, table, end))
+    } else {
+        fd_select = cff_dict_offset(b, top, 1237, table, end)
+        for i in 0..cff_index_count(b, fd_array, end) {
+            let .Some(dict) = cff_index_item(b, fd_array, end, i) else { fail PdfError { message: bad } }
+            local_subrs.push(cff_local_subrs(b, dict, table, end))
+        }
+    }
+    CffFont { char_strings, global_subrs, fd_select, local_subrs, end }
+}
+
+priv fn cff_local_subrs_of(font: CffFont, b: [u8], gid: u64) -> u64 {
+    let fd = 0u64
+    let p = font.fd_select
+    if p != 0 && p + 5 <= font.end {
+        if b[p] == 0u8 {
+            if p + 1 + gid < font.end { fd = b[p + 1 + gid].to_u64() }
+        } else if b[p] == 3u8 {
+            // Ranges of (first glyph u16, font dict u8), closed by one more glyph number.
+            let lo = 0u64
+            let hi = font_u16_be(b, p + 1).to_u64()
+            if p + 5 + hi * 3 > font.end { return 0 }
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2
+                if font_u16_be(b, p + 3 + mid * 3).to_u64() <= gid { lo = mid } else { hi = mid }
+            }
+            fd = b[p + 5 + lo * 3].to_u64()
+        }
+    }
+    if fd < font.local_subrs.len() { font.local_subrs[fd] } else { 0 }
+}
+
+priv struct CffPen {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    points: Vec<(i32, i32, bool)> = []
+    ends: Vec<u64> = []
+    stack: Vec<f64> = []
+    hints: u64 = 0
+    steps: u32 = 0
+    started: bool = false
+    done: bool = false
+}
+
+priv fn CffPen.point(mut pen: CffPen, x: f64, y: f64, on: bool) {
+    pen.points.push((std.f64.floor(x + 0.5).to_i32(), std.f64.floor(y + 0.5).to_i32(), on))
+}
+
+priv fn CffPen.close(mut pen: CffPen) {
+    let first = if pen.ends.is_empty() { 0u64 } else { pen.ends[pen.ends.len() - 1] }
+    let n = pen.points.len()
+    if n == first { return }
+    let (ax, ay, _) = pen.points[first]
+    let (bx, by, _) = pen.points[n - 1]
+    // `glyf` closes a contour by itself.
+    if n - first > 1 && ax == bx && ay == by { pen.points.truncate(n - 1) }
+    pen.ends.push(pen.points.len())
+}
+
+priv fn CffPen.move_by(mut pen: CffPen, dx: f64, dy: f64) {
+    pen.close()
+    pen.x += dx
+    pen.y += dy
+    let x = pen.x
+    let y = pen.y
+    pen.point(x, y, true)
+    pen.started = true
+}
+
+priv fn CffPen.line_by(mut pen: CffPen, dx: f64, dy: f64) {
+    pen.x += dx
+    pen.y += dy
+    let x = pen.x
+    let y = pen.y
+    pen.point(x, y, true)
+}
+
+// A cubic curve as quadratic ones, at most 0.3 font units off.
+priv fn CffPen.curve_by(mut pen: CffPen, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) {
+    let x0 = pen.x
+    let y0 = pen.y
+    let x1 = x0 + a
+    let y1 = y0 + b
+    let x2 = x1 + c
+    let y2 = y1 + d
+    let x3 = x2 + e
+    let y3 = y2 + f
+    let ex = x3 - 3.0 * x2 + 3.0 * x1 - x0
+    let ey = y3 - 3.0 * y2 + 3.0 * y1 - y0
+    let miss = std.f64.sqrt(ex * ex + ey * ey) * 0.0481125 // sqrt(3) / 36
+    let n = 1u32
+    while n < 16 && miss > 0.3 * (n * n * n).to_f64() { n += 1 }
+    let step = 1.0 / n.to_f64()
+    let px = x0
+    let py = y0
+    for i in 1..(n + 1) {
+        let t = i.to_f64() * step
+        let u = 1.0 - t
+        let qx = u * u * u * x0 + 3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t * x3
+        let qy = u * u * u * y0 + 3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t * y3
+        // The control point where the tangents of this piece meet: its start plus half the start's slope,
+        // averaged with the same from its end.
+        let s = t - step
+        let r = 1.0 - s
+        let sx = r * r * (x1 - x0) + 2.0 * r * s * (x2 - x1) + s * s * (x3 - x2)
+        let sy = r * r * (y1 - y0) + 2.0 * r * s * (y2 - y1) + s * s * (y3 - y2)
+        let tx = u * u * (x1 - x0) + 2.0 * u * t * (x2 - x1) + t * t * (x3 - x2)
+        let ty = u * u * (y1 - y0) + 2.0 * u * t * (y2 - y1) + t * t * (y3 - y2)
+        pen.point((px + qx) * 0.5 + (sx - tx) * step * 0.75, (py + qy) * 0.5 + (sy - ty) * step * 0.75, false)
+        pen.point(qx, qy, true)
+        px = qx
+        py = qy
+    }
+    pen.x = x3
+    pen.y = y3
+}
+
+// Curves that start horizontal and vertical in turn (hvcurveto, vhcurveto).
+priv fn CffPen.alternate_curves(mut pen: CffPen, starts_across: bool) -> bool {
+    let across = starts_across
+    let n = pen.stack.len()
+    if n % 4 > 1 || n < 4 { return false }
+    let i = 0u64
+    while i + 4 <= n {
+        let a = pen.stack[i]
+        let b = pen.stack[i + 1]
+        let c = pen.stack[i + 2]
+        let d = pen.stack[i + 3]
+        let last = if n - i == 5 { pen.stack[i + 4] } else { 0.0 }
+        if across { pen.curve_by(a, 0.0, b, c, last, d) } else { pen.curve_by(0.0, a, b, c, d, last) }
+        across = !across
+        i += 4
+    }
+    true
+}
+
+priv fn cff_run(font: CffFont, b: [u8], code: CffRange, local_subrs: u64, depth: u32, mut pen: CffPen) -> bool {
+    if depth > 10 { return false }
+    let p = code.start
+    while p < code.end && !pen.done {
+        pen.steps += 1
+        if pen.steps > 200000 || pen.stack.len() > 513 || pen.points.len() > 20000 { return false }
+        let op = b[p].to_u32()
+        p += 1
+        if op == 28 {
+            if p + 2 > code.end { return false }
+            pen.stack.push(font_i16_be(b, p).to_f64())
+            p += 2
+            continue
+        }
+        if op >= 32 {
+            if op <= 246 {
+                pen.stack.push(op.to_f64() - 139.0)
+            } else if op < 255 {
+                if p >= code.end { return false }
+                let low = b[p].to_f64()
+                p += 1
+                pen.stack.push(if op <= 250 { (op.to_f64() - 247.0) * 256.0 + low + 108.0 } else { (251.0 - op.to_f64()) * 256.0 - low - 108.0 })
+            } else {
+                if p + 4 > code.end { return false }
+                pen.stack.push(font_i32_be(b, p).to_f64() / 65536.0)
+                p += 4
+            }
+            continue
+        }
+        let n = pen.stack.len()
+        if op == 10 || op == 29 {
+            let subrs = if op == 10 { local_subrs } else { font.global_subrs }
+            if n == 0 || subrs == 0 { return false }
+            let count = cff_index_count(b, subrs, font.end)
+            let bias = if count < 1240 { 107i64 } else if count < 33900 { 1131i64 } else { 32768i64 }
+            let which = pen.stack[n - 1].to_i64() + bias
+            pen.stack.truncate(n - 1)
+            if which < 0 { return false }
+            let .Some(sub) = cff_index_item(b, subrs, font.end, which.to_u64()) else { return false }
+            if !cff_run(font, b, sub, local_subrs, depth + 1, mut pen) { return false }
+            continue
+        }
+        if op == 11 { return true }
+        // Moves take their operands from the top: the glyph's first operator may carry its width below them.
+        if op == 1 || op == 3 || op == 18 || op == 23 || op == 19 || op == 20 {
+            pen.hints += n / 2
+            if op == 19 || op == 20 { p += (pen.hints + 7) / 8 }
+        } else if op == 21 {
+            if n < 2 { return false }
+            let dx = pen.stack[n - 2]
+            let dy = pen.stack[n - 1]
+            pen.move_by(dx, dy)
+        } else if op == 22 || op == 4 {
+            if n < 1 { return false }
+            let by = pen.stack[n - 1]
+            if op == 22 { pen.move_by(by, 0.0) } else { pen.move_by(0.0, by) }
+        } else if op == 14 {
+            if n >= 4 { return false } // An accented letter built from two others: deprecated, not read here.
+            pen.close()
+            pen.done = true
+        } else if !pen.started || !cff_draw(op, b, mut p, code.end, mut pen) {
+            return false
+        }
+        pen.stack.clear()
+    }
+    true
+}
+
+priv fn cff_draw(op: u32, b: [u8], mut p: u64, end: u64, mut pen: CffPen) -> bool {
+    let n = pen.stack.len()
+    let i = 0u64
+    if op == 12 {
+        if p >= end { return false }
+        let flex = b[p]
+        p += 1
+        return cff_flex(flex, mut pen)
+    }
+    if op == 5 { // rlineto
+        if n < 2 || n % 2 != 0 { return false }
+        while i < n {
+            let dx = pen.stack[i]
+            let dy = pen.stack[i + 1]
+            pen.line_by(dx, dy)
+            i += 2
+        }
+        return true
+    }
+    if op == 6 || op == 7 { // hlineto, vlineto
+        if n == 0 { return false }
+        let across = op == 6
+        while i < n {
+            let by = pen.stack[i]
+            if across { pen.line_by(by, 0.0) } else { pen.line_by(0.0, by) }
+            across = !across
+            i += 1
+        }
+        return true
+    }
+    if op == 30 || op == 31 { return pen.alternate_curves(op == 31) }
+    if op == 26 || op == 27 { // vvcurveto, hhcurveto
+        if n < 4 || n % 4 > 1 { return false }
+        let side = 0.0
+        if n % 4 == 1 {
+            side = pen.stack[0]
+            i = 1
+        }
+        while i < n {
+            let first = pen.stack[i]
+            let dx = pen.stack[i + 1]
+            let dy = pen.stack[i + 2]
+            let last = pen.stack[i + 3]
+            if op == 26 { pen.curve_by(side, first, dx, dy, 0.0, last) } else { pen.curve_by(first, side, dx, dy, last, 0.0) }
+            side = 0.0
+            i += 4
+        }
+        return true
+    }
+    // rrcurveto (8), rcurveline (24), rlinecurve (25)
+    if op != 8 && op != 24 && op != 25 { return false }
+    let tail = if op == 8 { 0u64 } else if op == 24 { 2u64 } else { 6u64 }
+    let unit = if op == 25 { 2u64 } else { 6u64 }
+    if n < tail + unit || (n - tail) % unit != 0 { return false }
+    while i < n {
+        let curve = if op == 25 { n - i == 6 } else { n - i >= 6 }
+        let dx = pen.stack[i]
+        let dy = pen.stack[i + 1]
+        if curve {
+            let c = pen.stack[i + 2]
+            let d = pen.stack[i + 3]
+            let e = pen.stack[i + 4]
+            let f = pen.stack[i + 5]
+            pen.curve_by(dx, dy, c, d, e, f)
+            i += 6
+        } else {
+            pen.line_by(dx, dy)
+            i += 2
+        }
+    }
+    true
+}
+
+priv fn cff_flex(op: u8, mut pen: CffPen) -> bool {
+    let s = pen.stack.clone()
+    let n = s.len()
+    if op == 35u8 && n >= 12 { // flex
+        pen.curve_by(s[0], s[1], s[2], s[3], s[4], s[5])
+        pen.curve_by(s[6], s[7], s[8], s[9], s[10], s[11])
+    } else if op == 34u8 && n >= 7 { // hflex
+        pen.curve_by(s[0], 0.0, s[1], s[2], s[3], 0.0)
+        pen.curve_by(s[4], 0.0, s[5], -s[2], s[6], 0.0)
+    } else if op == 36u8 && n >= 9 { // hflex1
+        pen.curve_by(s[0], s[1], s[2], s[3], s[4], 0.0)
+        pen.curve_by(s[5], 0.0, s[6], s[7], s[8], -(s[1] + s[3] + s[7]))
+    } else if op == 37u8 && n >= 11 { // flex1
+        let dx = s[0] + s[2] + s[4] + s[6] + s[8]
+        let dy = s[1] + s[3] + s[5] + s[7] + s[9]
+        pen.curve_by(s[0], s[1], s[2], s[3], s[4], s[5])
+        if std.f64.abs(dx) > std.f64.abs(dy) {
+            pen.curve_by(s[6], s[7], s[8], s[9], s[10], -dy)
+        } else {
+            pen.curve_by(s[6], s[7], s[8], s[9], -dx, s[10])
+        }
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn cff_put_i16(mut out: std.bytes.Bytes, v: i32) {
+    out.push_u16_be((if v < 0 { v + 65536 } else { v }).to_u16())
+}
+
+// The glyph as a simple `glyf` outline, without bytes when it is blank. None when it cannot be read.
+priv fn cff_glyf(font: CffFont, b: [u8], gid: u16) -> Option<Vec<u8>> {
+    let .Some(code) = cff_index_item(b, font.char_strings, font.end, gid.to_u64()) else { return .None }
+    let pen = CffPen {}
+    if !cff_run(font, b, code, cff_local_subrs_of(font, b, gid.to_u64()), 0, mut pen) { return .None }
+    if !pen.done { pen.close() }
+    if pen.points.is_empty() { return .Some([]) }
+
+    let (x0, y0, _) = pen.points[0]
+    let x1 = x0
+    let y1 = y0
+    for (x, y, _) in pen.points {
+        if x < -16000 || x > 16000 || y < -16000 || y > 16000 { return .None }
+        if x < x0 { x0 = x }
+        if x > x1 { x1 = x }
+        if y < y0 { y0 = y }
+        if y > y1 { y1 = y }
+    }
+    let out = std.bytes.Bytes.with_capacity(12 + pen.points.len() * 4)
+    out.push_u16_be(pen.ends.len().to_u16())
+    for v in [x0, y0, x1, y1] { cff_put_i16(mut out, v) }
+    for e in pen.ends { out.push_u16_be((e - 1).to_u16()) }
+    out.push_u16_be(0u16) // no hinting instructions
+    for (_, _, on) in pen.points { out.push_byte(if on { 1u8 } else { 0u8 }) }
+    let prev = 0
+    for (x, _, _) in pen.points {
+        cff_put_i16(mut out, x - prev)
+        prev = x
+    }
+    prev = 0
+    for (_, y, _) in pen.points {
+        cff_put_i16(mut out, y - prev)
+        prev = y
+    }
+    .Some(out.into_vec())
+}

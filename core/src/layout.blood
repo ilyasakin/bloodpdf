@@ -8013,8 +8013,8 @@ priv fn has_cross_span_whitespace(src: [InlineAtom]) -> bool {
     false
 }
 
-// Kerning between words and spaces that are drawn as one text run. Atoms are measured
-// apart, so their summed widths miss pairs such as "Y " that the intrinsic width has.
+// Kerning between words and spaces, or between CJK characters, that are drawn as one text run. Atoms are
+// measured apart, so their summed widths miss pairs such as "Y " that the intrinsic width has.
 priv fn placed_space_kerning(fonts: FontRegistry, atoms: [InlineAtom], placed: [u64]) -> f64 {
     let total = 0.0
     for i in 1..placed.len() {
@@ -8024,6 +8024,12 @@ priv fn placed_space_kerning(fonts: FontRegistry, atoms: [InlineAtom], placed: [
             || a.props.letter_spacing != b.props.letter_spacing { continue }
         let (left, right) = match a.kind {
             InlineAtomKind.Word { text } => {
+                if b.kind is InlineAtomKind.Word { text: next } {
+                    if word_ends_cjk_expand(a) {
+                        total += fonts.measure_kerning(a.font_id, str_last_cp(text), str_first_cp(next), a.props.font_size)
+                    }
+                    continue
+                }
                 if str_empty(text) || !(b.kind is InlineAtomKind.Space { .. }) { continue }
                 (text.byte(str_len(text) - 1u64), 32u8)
             }

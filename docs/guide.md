@@ -122,11 +122,12 @@ Standard W3C CSS Paged Media & Generated Content for Paged Media (GCPM Level 3) 
 
 ## Colour Emoji (COLR v0 / CPAL & `ccmp`)
 
-Register a TrueType font containing `COLR` v0 and `CPAL` tables **after** your normal text and monochrome fallback fonts (for example, `--font "Emoji=emoji.ttf"` on the CLI). No colour emoji font is bundled; verify the font's redistribution and artwork license before shipping it.
+Register a font with `COLR` v0 and `CPAL` tables, or with `CBLC` and `CBDT` tables such as Noto Color Emoji, **after** your normal text and monochrome fallback fonts (for example, `--font "Emoji=emoji.ttf"` on the CLI). No colour emoji font is bundled; verify the font's redistribution and artwork license before shipping it.
 
 - **Supplementary pictographs (`U+1F000`–`U+1FAFF`):** The renderer paints colour layers from the colour face while preserving original glyph advances and searchable Unicode text.
 - **Variation selectors:** `U+FE0F` requests colour presentation for symbols such as `❤️`; plain `❤` and `✓` stay in the active text face.
-- **Palette & fallback:** Uses the first palette (`CPAL` palette 0) and simple TrueType outlines. If a layer cannot be decoded, rendering falls back cleanly to the base glyph. Keep a monochrome fallback font registered for unsupported glyphs. Bitmap-only colour fonts (`CBDT`/`sbix`) and `COLR` v1 paints are unsupported.
+- **Palette & fallback:** Uses the first palette (`CPAL` palette 0) and simple TrueType outlines. If a layer cannot be decoded, rendering falls back cleanly to the base glyph. Keep a monochrome fallback font registered for unsupported glyphs. `sbix` fonts and `COLR` v1 paints are unsupported.
+- **Bitmap fonts (`CBDT`):** The PNG of each emoji is embedded once as an image and painted over its invisible, searchable glyph. Characters with `Emoji_Presentation`, and sequences with `U+FE0F`, use this font even if the text font has the character.
 - **OpenType `ccmp` sequences:** Inline text supports direct `ccmp` ligatures for keycaps, skin-tone modifiers, regional indicator flags, and ZWJ sequences (`1️⃣`, `👍🏽`, `🇸🇪`, `👨‍👩‍👧`). Each composed glyph occupies one advance and preserves the original Unicode sequence in PDF `ActualText`. Without a matching ligature, flags and joined pictographs appear as separate symbols; uncombined skin-tone modifiers and enclosing keycap marks are omitted visually.
 
 ---
