@@ -6830,25 +6830,35 @@ priv fn gpos_apply_cursive(
         }
     }
     if !any_curs { return }
-    // Propagate cumulative y_off along parent chains (HarfBuzz propagate_attachment_offsets)
-    let resolved = Vec.filled<bool>(n, false)
+    // Propagate cumulative y_off along parent chains (HarfBuzz propagate_attachment_offsets).
+    // Break cycles across multiple 'curs' lookups (e.g. opposite rtl_flag) so unwinding cannot
+    // repeatedly double y_off into an i32 overflow trap.
+    let state = Vec.filled<u8>(n, 0u8)
     for i in 0..n {
-        if parent[i] >= 0 && !resolved[i] {
+        if parent[i] >= 0 && state[i] == 0u8 {
             let chain: Vec<u64> = []
             let cur = i
             let steps: u32 = 0u32
-            while parent[cur] >= 0 && !resolved[cur] && steps < 64u32 {
+            while parent[cur] >= 0 && state[cur] == 0u8 && steps < 64u32 {
+                state[cur] = 1u8
                 chain.push(cur)
-                cur = parent[cur].to_u64()
+                let next = parent[cur].to_u64()
+                if state[next] == 1u8 {
+                    parent[cur] = -1i32
+                    break
+                }
+                cur = next
                 steps += 1u32
             }
             let k = chain.len()
             while k > 0 {
                 k -= 1
                 let ci = chain[k]
-                let pi = parent[ci].to_u64()
-                y_off[ci] += y_off[pi]
-                resolved[ci] = true
+                if parent[ci] >= 0 {
+                    let pi = parent[ci].to_u64()
+                    y_off[ci] += y_off[pi]
+                }
+                state[ci] = 2u8
             }
         }
     }
