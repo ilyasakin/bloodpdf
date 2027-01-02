@@ -2125,6 +2125,7 @@ priv fn font_init_ot_caches(mut ttf: ParsedTrueType) {
             let co = gdef_off + gc_rel
             if co + 4 <= gdef_end {
                 let gcls = Vec.filled<u8>(ng, 0u8)
+                let writes: u64 = 262144 // Ranges don't overlap, so a sound table needs at most 65,536.
                 let fmt = font_u16_be(b, co)
                 if fmt == 1 && co + 6 <= gdef_end {
                     let sg = font_u16_be(b, co + 2).to_u64()
@@ -2142,6 +2143,10 @@ priv fn font_init_ot_caches(mut ttf: ParsedTrueType) {
                             let ge = font_u16_be(b, ro + 2).to_u64()
                             let cv = font_u16_be(b, ro + 4).to_u8()
                             let lim = if ge < ng { ge + 1 } else { ng }
+                            if lim > gs {
+                                if lim - gs > writes { gcls = []; break } // The table is read directly instead.
+                                writes -= lim - gs
+                            }
                             let g = gs
                             while g < lim { gcls[g] = cv; g += 1 }
                         }
