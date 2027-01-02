@@ -221,23 +221,10 @@ priv fn PageTemplates.build(
         }
     }
 
-    let sheets: Vec<Stylesheet> = []
-    let order: u32 = 1000u32
-    let (base, base_order) = parse_stylesheet_with_order_vp(PAGE_TEMPLATE_CSS, order, spec.width, spec.height)
-    sheets.push(move base)
-    order = base_order
-    for i in 0..header_src.styles.len() {
-        let (sh, next) = parse_stylesheet_with_order_vp(header_src.styles[i], order, spec.width, spec.height)
-        sheets.push(move sh)
-        order = next
-    }
-    for i in 0..footer_src.styles.len() {
-        let (sh, next) = parse_stylesheet_with_order_vp(footer_src.styles[i], order, spec.width, spec.height)
-        sheets.push(move sh)
-        order = next
-    }
-    let _ = order
-    let sheet = merge_stylesheets(sheets)
+    let styles: Vec<str> = [PAGE_TEMPLATE_CSS]
+    for css in header_src.styles { styles.push(css.clone()) }
+    for css in footer_src.styles { styles.push(css.clone()) }
+    let sheet = parse_stylesheets(styles.view_of(), spec.width, spec.height)
     if register_faces {
         let face_warnings = fonts.register_font_faces(sheet.font_faces)
         for w in move face_warnings { warnings.push(move w) }

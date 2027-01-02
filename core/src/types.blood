@@ -1903,6 +1903,8 @@ pub struct Stylesheet {
     pub layer_order: Vec<str> = []
     pub property_defs: Vec<CssPropertyDef> = []
     pub counter_styles: Vec<CssCounterStyle> = []
+    // The media queries that the size of the viewport answers, and whether their rules are in `rules`
+    pub size_queries: Vec<(str, bool)> = []
     // Computed style of the root element (<html>), once styles are computed: the page
     // context, and through it the page-margin boxes, inherit from it (CSS Paged Media 3).
     // (a Vec of 0 or 1, so a Stylesheet stays small where it is copied)

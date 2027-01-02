@@ -19,8 +19,7 @@ priv fn tpl_options(header: str, footer: str) -> RenderOptions {
 }
 
 priv fn tpl_spec(o: RenderOptions) -> ResolvedPageStyle {
-    let no_sheets: Vec<Stylesheet> = []
-    resolve_page_geometry(merge_stylesheets(no_sheets), o, 0u32)
+    resolve_page_geometry(parse_stylesheet(""), o, 0u32)
 }
 
 priv fn tpl_paint(o: RenderOptions, spec: ResolvedPageStyle, page: u32, total: u32) -> Vec<DrawCommand> {

@@ -25,7 +25,6 @@ pub struct StyledTree {
     pub first_letter_styles: Map<u32, u32> = Map.new()
     pub footnote_call_styles: Map<u32, u32> = Map.new()
     pub footnote_marker_styles: Map<u32, u32> = Map.new()
-    pub container_sheet: Option<Stylesheet> = .None
     pub counter_styles: Vec<CssCounterStyle> = []
     // The fonts' "0" advances the styles were computed with (for container query restyles)
     pub ch_faces: FontChFaces = FontChFaces {}
@@ -35,9 +34,14 @@ pub struct StyledTree {
     container_index: Option<CssRuleIndex> = .None
     container_dom: Option<CssDomIndex> = .None
     container_props: Option<CssPropStore> = .None
+    // The registered custom properties, for when there are no `container_props`
+    container_prop_defs: Vec<CssPropertyDef> = []
     container_rlh_pt: f64 = 15.6
     container_restyle_nodes: u32 = 0u32
 }
+
+// Whether a container query, or a length in container units, can change a style once the containers have a size.
+pub fn StyledTree.has_containers(st: StyledTree) -> bool { st.container_index.is_some() }
 
 @inline(never)
 pub fn StyledTree.node_style_id(st: StyledTree, node_id: u32) -> u32 {
@@ -123,6 +127,13 @@ priv fn css_slice(s: str, a: u64, b: u64) -> str {
     v.to_owned()
 }
 
+// The text from `a` to `b`, without the spaces around it.
+@inline(never)
+priv fn css_trim_slice(s: str, a: u64, b: u64) -> view str from { s } {
+    let v: view str = s[a..b]
+    v.trim_view()
+}
+
 priv fn css_is_space(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
 }
@@ -144,27 +155,88 @@ priv fn css_strip_quotes(s: str) -> str {
     t
 }
 
-priv fn css_strip_comments(input: str) -> str {
-    if !input.contains("/*") {
-        return input.clone()
+// A set of ASCII bytes, one bit for each: `low` has a byte's high half by its low half, `high` has the bit of each high
+// half. A lookup in both tells 16 bytes at a time whether they are in the set.
+@derive(Copy)
+priv struct CssByteSet {
+    low: [u8; 16]
+    high: [u8; 16]
+}
+
+priv fn css_byte_set(bytes: str) -> CssByteSet {
+    let set = CssByteSet { low: [0u8; 16], high: [1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] }
+    for i in 0..bytes.len() {
+        let b = str_byte(bytes, i)
+        set.low[(b & 15u8).to_u64()] = set.low[(b & 15u8).to_u64()] | (1u8 << (b >> 4u8))
     }
+    set
+}
+
+priv const CSS_QUOTES: CssByteSet = css_byte_set("\"'\\")
+priv const CSS_BRACES: CssByteSet = css_byte_set("\"'\\{}")
+priv const CSS_BRACKETS: CssByteSet = css_byte_set("\"'\\()[]")
+priv const CSS_BRACKETS_AND_BLOCK: CssByteSet = css_byte_set("\"'\\()[]{")
+priv const CSS_BRACKETS_AND_SPACES: CssByteSet = css_byte_set("\"'\\()[] \t\n\r\u{c}")
+
+// Where the next byte is that is in `set` or is `also`, or the end.
+priv fn css_next_in(src: [u8], at: u64, set: CssByteSet, also: u8) -> u64 {
+    let i = at
+    let low = std.simd.u8x16.from_array(set.low)
+    let high = std.simd.u8x16.from_array(set.high)
+    let half = std.simd.u8x16.splat(15u8)
+    let more = std.simd.u8x16.splat(also)
+    let none = std.simd.u8x16.splat(0u8)
+    while i + 16 <= src.len() {
+        let v = std.simd.u8x16.load(src, i)
+        let in_set = std.simd.u8x16.swizzle(low, v & half) & std.simd.u8x16.swizzle(high, v >> 4u8)
+        let hits = (std.simd.boolx16.bitmask(in_set == none) ^ 0xFFFFu32) | std.simd.boolx16.bitmask(v == more)
+        if hits != 0 { return i + std.u32.trailing_zeros(hits).to_u64() }
+        i += 16
+    }
+    while i < src.len() {
+        let b = src[i]
+        if b == also || (set.low[(b & 15u8).to_u64()] & set.high[(b >> 4u8).to_u64()]) != 0 { break }
+        i += 1
+    }
+    i
+}
+
+// The end of the quoted string or the escape that starts at `at`, if one does.
+priv fn css_skip_quoted(src: [u8], at: u64) -> u64 {
+    let quote = src[at]
+    if quote == '\\' { return std.num.min(at + 2, src.len()) }
+    if quote != '"' && quote != '\'' { return at }
+    let i = at + 1
+    while true {
+        i = css_next_in(src, i, CSS_QUOTES, quote)
+        if i >= src.len() { return i }
+        if src[i] == quote { return i + 1 }
+        i = if src[i] == '\\' { std.num.min(i + 2, src.len()) } else { i + 1 }
+    }
+    i
+}
+
+// As `css_next_in`, past strings and escapes.
+priv fn css_next_unquoted(src: [u8], at: u64, set: CssByteSet, also: u8) -> u64 {
+    let i = at
+    while true {
+        i = css_next_in(src, i, set, also)
+        if i >= src.len() { return i }
+        let after = css_skip_quoted(src, i)
+        if after == i { return i }
+        i = after
+    }
+    i
+}
+
+priv fn css_strip_comments(input: str) -> str {
     let src: [u8] = input
     let n = src.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let kept: u64 = 0
-    let i: u64 = 0
-    let in_quote: u8 = 0
+    let i = css_next_unquoted(src, 0, CSS_QUOTES, '/')
     while i < n {
-        let b = src[i]
-        if b == '\\' && i + 1 < n {
-            i += 2
-        } else if in_quote != 0 {
-            if b == in_quote { in_quote = 0 }
-            i += 1
-        } else if b == '"' || b == '\'' {
-            in_quote = b
-            i += 1
-        } else if b == '/' && i + 1 < n && src[i + 1] == '*' {
+        if i + 1 < n && src[i + 1] == '*' {
             out.push_bytes(src[kept..i])
             b_byte(mut out, ' ')
             i += 2
@@ -176,35 +248,35 @@ priv fn css_strip_comments(input: str) -> str {
         } else {
             i += 1
         }
+        i = css_next_unquoted(src, i, CSS_QUOTES, '/')
     }
     out.push_bytes(src[kept..n])
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn css_scan_balanced(s: str, start: u64, sep: u8, stop_ws: bool) -> u64 {
-    let bytes: [u8] = s
-    let n = bytes.len()
-    let i = start
+// Where the first byte is that is in `stops` or is `sep`, outside strings and brackets. `stops` always has those.
+priv fn css_scan_balanced(s: str, start: u64, stops: CssByteSet, sep: u8) -> u64 {
+    let src: [u8] = s
     let paren: i32 = 0
     let bracket: i32 = 0
-    let in_quote: u8 = 0
-    while i < n {
-        let b = bytes[i]
-        // ASCII letters and digits are never separators in these lists.
-        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { i += 1; continue }
-        if in_quote != 0 {
-            if b == '\\' && i + 1 < n { i += 2; continue }
-            if b == in_quote { in_quote = 0 }
-            i += 1
-            continue
+    let i = start
+    while true {
+        i = css_next_unquoted(src, i, stops, sep)
+        if i >= src.len() { return i }
+        match src[i] {
+            '(' => {
+                paren += 1
+                // A URL needs no quotes, and a [ in it is text.
+                if i >= 3 && std.bytes.eq_ignore_ascii_case(src, i - 3, i, "url") {
+                    i = css_next_unquoted(src, i + 1, CSS_QUOTES, ')')
+                    continue
+                }
+            }
+            ')' => if paren > 0 { paren -= 1 }
+            '[' => bracket += 1
+            ']' => if bracket > 0 { bracket -= 1 }
+            _ => if paren == 0 && bracket == 0 { return i }
         }
-        if b == '\\' && i + 1 < n { i += 2; continue }
-        if b == '"' || b == '\'' { in_quote = b }
-        else if b == '(' { paren += 1 }
-        else if b == ')' && paren > 0 { paren -= 1 }
-        else if b == '[' { bracket += 1 }
-        else if b == ']' && bracket > 0 { bracket -= 1 }
-        else if paren == 0 && bracket == 0 && (if stop_ws { css_is_space(b) } else { b == sep }) { break }
         i += 1
     }
     i
@@ -217,7 +289,7 @@ priv fn css_split_top_level(s: str, sep: u8) -> Vec<str> {
     let n = s.len()
     let start: u64 = 0
     while start <= n {
-        let end = css_scan_balanced(s, start, sep, false)
+        let end = css_scan_balanced(s, start, CSS_BRACKETS, sep)
         if end < n {
             res.push(std.text.trim(s[start..end]))
             start = end + 1
@@ -241,7 +313,7 @@ priv fn css_split_ws_tokens(s: str) -> Vec<str> {
     while i < n {
         while i < n && css_is_space(str_byte(s, i)) { i += 1 }
         if i >= n { break }
-        let end = css_scan_balanced(s, i, 0u8, true)
+        let end = css_scan_balanced(s, i, CSS_BRACKETS_AND_SPACES, ' ')
         res.push(css_slice(s, i, end))
         i = end
     }
@@ -3386,81 +3458,57 @@ priv fn css_webkit_alias(prop: str) -> str {
 }
 
 pub fn parse_inline_declarations(style_attr: str) -> Vec<CssDeclaration> {
-    let clean = css_strip_comments(style_attr)
+    if style_attr.contains("/*") { css_read_declarations(css_strip_comments(style_attr)) } else { css_read_declarations(style_attr) }
+}
+
+// The declarations in `body`, which has no comments.
+priv fn css_read_declarations(body: str) -> Vec<CssDeclaration> {
     let decls: Vec<CssDeclaration> = []
-    let parts = css_split_top_level(clean, ';')
-    for part in parts {
-        let trimmed = part.trim()
-        if trimmed.is_empty() {
-            continue
-        }
-        let colon = std.text.find(trimmed, ":") catch {
-            NotFound => continue
-        }
-        let raw_prop = css_slice(trimmed, 0, colon).trim()
-        let prop = if raw_prop.starts_with("--") {
-            raw_prop
-        } else {
-            css_webkit_alias(std.text.ascii_lower_str(raw_prop))
-        }
-        let raw_val = css_slice(trimmed, colon + 1, trimmed.len()).trim()
-        let is_custom = prop.starts_with("--")
-        if prop.is_empty() || (raw_val.is_empty() && !is_custom) {
-            continue
-        }
-        let important = false
-        let val = raw_val
-        let lower_val = std.text.ascii_lower_str(val)
-        if lower_val.ends_with("important") {
-            let before_imp = css_slice(val, 0, val.len() - 9).trim()
-            if before_imp.ends_with("!") {
-                important = true
-                val = css_slice(before_imp, 0, before_imp.len() - 1).trim()
-            }
-        }
-        if !val.is_empty() || is_custom {
-            decls.push(CssDeclaration { property: prop, value: val, important })
-        }
+    let start: u64 = 0
+    while start < body.len() {
+        let end = css_scan_balanced(body, start, CSS_BRACKETS, ';')
+        css_read_declaration(mut decls, body[start..end])
+        start = end + 1
     }
     decls
 }
 
+priv fn css_read_declaration(mut decls: Vec<CssDeclaration>, text: str) {
+    let decl: view str = text.trim_view()
+    let colon = std.text.find(decl, ":") catch {
+        NotFound => return
+    }
+    let name = css_trim_slice(decl, 0, colon)
+    let value = css_trim_slice(decl, colon + 1, decl.len())
+    let is_custom = name.starts_with("--")
+    if name.is_empty() || (value.is_empty() && !is_custom) { return }
+    let important = false
+    let bytes: [u8] = value
+    if bytes.len() >= 9 && std.bytes.eq_ignore_ascii_case(bytes, bytes.len() - 9, bytes.len(), "important") {
+        let before = css_trim_slice(value, 0, value.len() - 9)
+        if before.ends_with("!") {
+            important = true
+            value = css_trim_slice(before, 0, before.len() - 1)
+            if value.is_empty() && !is_custom { return }
+        }
+    }
+    let property = name.to_owned()
+    if !is_custom { property = css_webkit_alias(std.text.ascii_lower_str(property)) }
+    decls.push(CssDeclaration { property, value: value.to_owned(), important })
+}
+
 priv fn css_find_matching_brace(text: str, open_pos: u64) -> u64 {
     let src: [u8] = text
-    let n = src.len()
-    let i = open_pos + 1
-    let depth: i32 = 1
-    let in_quote: u8 = 0
-    while i < n && depth > 0 {
-        let b = src[i]
-        if in_quote != 0 {
-            if b == '\\' && i + 1 < n {
-                i += 2
-                continue
-            }
-            if b == in_quote {
-                in_quote = 0
-            }
-            i += 1
-            continue
-        }
-        if b == '\\' && i + 1 < n {
-            i += 2
-            continue
-        }
-        if b == '"' || b == '\'' {
-            in_quote = b
-        } else if b == '{' {
-            depth += 1
-        } else if b == '}' {
-            depth -= 1
-            if depth == 0 {
-                return i
-            }
-        }
+    let i = open_pos
+    let depth: i32 = 0
+    while true {
+        i = css_next_unquoted(src, i, CSS_BRACES, '{')
+        if i >= src.len() { return i }
+        depth += if src[i] == '{' { 1 } else { -1 }
+        if depth == 0 { return i }
         i += 1
     }
-    n
+    i
 }
 
 priv fn css_find_opt(hay: str, needle: str) -> Option<u64> {
@@ -4829,7 +4877,8 @@ priv fn css_get_or_register_layer(
     if name.is_empty() {
         let id = next_layer
         next_layer += 1
-        let anon = if parent_layer.is_empty() { "__anon_${id}" } else { "${parent_layer}.__anon_${id}" }
+        // A `;` ends a prelude, so no named layer is called this.
+        let anon = if parent_layer.is_empty() { ";${id}" } else { "${parent_layer}.;${id}" }
         layer_order.push(anon.clone())
         return (id, anon)
     }
@@ -5054,64 +5103,76 @@ priv fn css_combine_nested_selector(parent_sel: str, child_sel: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-@inline(never)
-priv fn css_push_rules_for_selectors(
-    parent_selectors: [str],
-    decls: Vec<CssDeclaration>,
-    layer_id: u32,
-    layer_name: str,
-    active_cqs: [(str, str)],
-    rules_limit: u64,
-    mut total_decls: u64,
-    mut rules: Vec<CssRule>,
-    mut next_order: u32,
-) {
+// A style sheet being read, and where in it the reader is.
+priv struct CssSheetReader {
+    sheet: Stylesheet
+    vw_pt: f64
+    vh_pt: f64
+    total_decls: u64 = 0
+    // A style rule can't add rules past this count.
+    rules_limit: u64 = 0
+    layers: Map<str, u32>
+    next_layer: u32 = 1
+    // The cascade layer and the container queries around the current rule
+    layer_id: u32 = 0
+    layer_name: str = ""
+    container_queries: Vec<(str, str)> = []
+}
+
+priv fn CssSheetReader.is_full(r: CssSheetReader) -> bool {
+    r.sheet.rules.len() >= r.rules_limit || r.sheet.rules.len() >= CSS_MAX_SHEET_RULES || r.total_decls >= CSS_MAX_SHEET_DECLS
+}
+
+priv fn CssSheetReader.matches_media(mut r: CssSheetReader, query: str) -> bool {
+    let matches = css_media_matches_print_vp(query, r.vw_pt, r.vh_pt)
+    let q = std.text.ascii_lower_str(query)
+    if q.contains("width") || q.contains("height") || q.contains("-size") || q.contains("orientation") {
+        r.sheet.size_queries.push((q, matches))
+    }
+    matches
+}
+
+// Whether the rules in a conditional at-rule count, as far as known: a container query is noted for later.
+priv fn CssSheetReader.enters(mut r: CssSheetReader, name: str, prelude: str) -> bool {
+    match packed_str_idx(";@media;@supports;@container;", name) {
+        0 => r.matches_media(prelude)
+        1 => css_eval_supports(prelude)
+        2 => {
+            let (container, cond) = css_parse_container_prelude(prelude)
+            let is_valid = !cond.is_empty()
+            if is_valid { r.container_queries.push((container, cond)) }
+            is_valid
+        }
+        _ => false
+    }
+}
+
+// Whether a viewport of this size gives the sheet other rules.
+pub fn Stylesheet.changes_at(sheet: Stylesheet, vw_pt: f64, vh_pt: f64) -> bool {
+    for q in sheet.size_queries {
+        if css_media_matches_print_vp(q.0, vw_pt, vh_pt) != q.1 { return true }
+    }
+    false
+}
+
+priv fn CssSheetReader.push_rules(mut r: CssSheetReader, selectors: [str], move decls: Vec<CssDeclaration>) {
     if decls.is_empty() { return }
-    if rules.len() >= rules_limit || rules.len() >= CSS_MAX_SHEET_RULES || total_decls >= CSS_MAX_SHEET_DECLS {
-        return
-    }
-    let cq_vec: Vec<(str, str)> = []
-    for qi in 0..active_cqs.len() {
-        cq_vec.push((active_cqs[qi].0.clone(), active_cqs[qi].1.clone()))
-    }
-    let decl_cnt = decls.len()
-    for sel in parent_selectors {
-        if rules.len() >= rules_limit || rules.len() >= CSS_MAX_SHEET_RULES || total_decls >= CSS_MAX_SHEET_DECLS {
-            break
+    for i in 0..selectors.len() {
+        if r.is_full() { return }
+        let avail = CSS_MAX_SHEET_DECLS - r.total_decls
+        if decls.len() > avail {
+            if !r.sheet.rules.is_empty() { return }
+            decls.truncate(avail)
         }
-        if !sel.is_empty() {
-            let avail = CSS_MAX_SHEET_DECLS - total_decls
-            if decl_cnt > avail {
-                if !rules.is_empty() {
-                    break
-                }
-                let capped_decls: Vec<CssDeclaration> = []
-                for di in 0..avail {
-                    capped_decls.push(decls[di].clone())
-                }
-                rules.push(CssRule {
-                    selector: sel.clone()
-                    declarations: move capped_decls
-                    order: next_order
-                    layer: layer_id
-                    layer_name: layer_name.clone()
-                    container_queries: cq_vec.clone()
-                })
-                next_order += 1
-                total_decls = CSS_MAX_SHEET_DECLS
-                break
-            }
-            rules.push(CssRule {
-                selector: sel.clone()
-                declarations: decls.clone()
-                order: next_order
-                layer: layer_id
-                layer_name: layer_name.clone()
-                container_queries: cq_vec.clone()
-            })
-            next_order += 1
-            total_decls += decl_cnt
-        }
+        r.total_decls += decls.len()
+        r.sheet.rules.push(CssRule {
+            selector: selectors[i].clone()
+            declarations: if i + 1 == selectors.len() { std.mem.take(mut decls) } else { decls.clone() }
+            order: r.sheet.rules.len().to_u32()
+            layer: r.layer_id
+            layer_name: r.layer_name.clone()
+            container_queries: r.container_queries.clone()
+        })
     }
 }
 
@@ -5179,231 +5240,60 @@ priv fn css_split_at_head(head: str) -> (str, str) {
 }
 
 @inline(never)
-priv fn css_parse_rule_body_with_nesting(
-    parent_selectors: Vec<str>,
-    decl_body: str,
-    layer_id: u32,
-    layer_name: str,
-    mut active_cqs: Vec<(str, str)>,
-    vw_pt: f64,
-    vh_pt: f64,
-    depth: u32,
-    rules_limit: u64,
-    mut total_decls: u64,
-    mut rules: Vec<CssRule>,
-    mut page_rules: Vec<PageRule>,
-    mut font_faces: Vec<FontFaceRule>,
-    mut property_defs: Vec<CssPropertyDef>,
-    mut next_order: u32,
-    mut layer_map: Map<str, u32>,
-    mut layer_order: Vec<str>,
-    mut next_layer: u32,
-) {
-    if depth > 64 || rules.len() >= rules_limit || rules.len() >= CSS_MAX_SHEET_RULES || total_decls >= CSS_MAX_SHEET_DECLS {
-        return
-    }
-    // Fast path: if no '{' in body, it's purely plain declarations
-    if !decl_body.contains("{") {
-        let decls = parse_inline_declarations(decl_body)
-        css_push_rules_for_selectors(parent_selectors.view_of(), decls, layer_id, layer_name, active_cqs.view_of(), rules_limit, mut total_decls, mut rules, mut next_order)
+priv fn CssSheetReader.read_rule_body(mut r: CssSheetReader, selectors: [str], body: str, depth: u32) {
+    if depth > 64 || r.is_full() { return }
+    if !body.contains("{") {
+        r.push_rules(selectors, css_read_declarations(body))
         return
     }
 
     // CSS Nesting Level 1: preserve EXACT source order by flushing plain declarations
     // immediately before each nested selector or nested at-rule (CSSNestedDeclarations semantics)!
-    let has_pseudo_elem_parent = for ps in parent_selectors {
+    let has_pseudo_elem_parent = for ps in selectors {
         if ps.contains("::") { break true }
     } else { false }
-    let wrapped_parent = if parent_selectors.len() > 1 && !has_pseudo_elem_parent {
-        css_wrap_nested_parent(parent_selectors.view_of())
-    } else {
-        ""
-    }
+    let wrapped = if selectors.len() > 1 && !has_pseudo_elem_parent { css_wrap_nested_parent(selectors) } else { "" }
+    let parents: Vec<str> = if wrapped.is_empty() { selectors.to_vec() } else { [wrapped] }
 
-    let plain_buf = std.bytes.Bytes.new()
-    let n = decl_body.len()
+    let plain: Vec<CssDeclaration> = []
+    let src: [u8] = body
+    let n = src.len()
     let i: u64 = 0
     while i < n {
-        while i < n && (css_is_space(str_byte(decl_body, i)) || str_byte(decl_body, i) == ';') {
+        if css_is_space(src[i]) || src[i] == ';' { i += 1; continue }
+        let start = i
+        i = css_scan_balanced(body, i, CSS_BRACKETS_AND_BLOCK, ';')
+        if i >= n || src[i] == ';' {
+            css_read_declaration(mut plain, body[start..i])
             i += 1
-        }
-        if i >= n {
-            break
-        }
-        let seg_start = i
-        let in_q: u8 = 0
-        let hit_brace = false
-        while i < n {
-            let c = str_byte(decl_body, i)
-            if in_q != 0 {
-                if c == '\\' && i + 1 < n {
-                    i += 2
-                    continue
-                }
-                if c == in_q { in_q = 0 }
-                i += 1
-                continue
-            }
-            if c == '\\' && i + 1 < n {
-                i += 2
-                continue
-            }
-            if c == '"' || c == '\'' {
-                in_q = c
-            } else if c == '{' {
-                hit_brace = true
-                break
-            } else if c == ';' {
-                i += 1
-                break
-            }
-            i += 1
-        }
-        if hit_brace {
-            // Flush any preceding plain declarations BEFORE emitting this nested block!
-            if plain_buf.len() > 0 {
-                let plain_decls = parse_inline_declarations(std.text.from_utf8_lossy(plain_buf.view_of()))
-                css_push_rules_for_selectors(parent_selectors.view_of(), plain_decls, layer_id, layer_name, active_cqs.view_of(), rules_limit, mut total_decls, mut rules, mut next_order)
-                plain_buf = std.bytes.Bytes.new()
-            }
-            let head = css_slice(decl_body, seg_start, i).trim()
-            let close = css_find_matching_brace(decl_body, i)
-            let sub_body = css_slice(decl_body, i + 1, close)
-            i = if close < n { close + 1 } else { n }
-            if head.starts_with("@") {
-                let (aname, apre) = css_split_at_head(head)
-                if str_eq(aname, "@media") {
-                    if css_media_matches_print_vp(apre, vw_pt, vh_pt) {
-                        css_parse_rule_body_with_nesting(
-                            parent_selectors,
-                            sub_body,
-                            layer_id,
-                            layer_name,
-                            mut active_cqs,
-                            vw_pt,
-                            vh_pt,
-                            depth + 1,
-                            rules_limit,
-                            mut total_decls,
-                            mut rules,
-                            mut page_rules,
-                            mut font_faces,
-                            mut property_defs,
-                            mut next_order,
-                            mut layer_map,
-                            mut layer_order,
-                            mut next_layer,
-                        )
-                    }
-                } else if str_eq(aname, "@supports") {
-                    if css_eval_supports(apre) {
-                        css_parse_rule_body_with_nesting(
-                            parent_selectors,
-                            sub_body,
-                            layer_id,
-                            layer_name,
-                            mut active_cqs,
-                            vw_pt,
-                            vh_pt,
-                            depth + 1,
-                            rules_limit,
-                            mut total_decls,
-                            mut rules,
-                            mut page_rules,
-                            mut font_faces,
-                            mut property_defs,
-                            mut next_order,
-                            mut layer_map,
-                            mut layer_order,
-                            mut next_layer,
-                        )
-                    }
-                } else if str_eq(aname, "@container") {
-                    let (cname, ccond) = css_parse_container_prelude(apre)
-                    if !ccond.is_empty() {
-                        active_cqs.push((cname, ccond))
-                        css_parse_rule_body_with_nesting(
-                            parent_selectors,
-                            sub_body,
-                            layer_id,
-                            layer_name,
-                            mut active_cqs,
-                            vw_pt,
-                            vh_pt,
-                            depth + 1,
-                            rules_limit,
-                            mut total_decls,
-                            mut rules,
-                            mut page_rules,
-                            mut font_faces,
-                            mut property_defs,
-                            mut next_order,
-                            mut layer_map,
-                            mut layer_order,
-                            mut next_layer,
-                        )
-                        let _ = active_cqs.pop() ?? ("", "")
-                    }
-                }
-            } else if !head.is_empty() {
-                let child_sels = css_split_top_level(head, ',')
-                let combined: Vec<str> = []
-                if !wrapped_parent.is_empty() {
-                    for cs in child_sels {
-                        if combined.len() >= CSS_MAX_NESTED_SEL_COUNT { break }
-                        let st = css_combine_nested_selector(wrapped_parent, cs)
-                        if !st.is_empty() {
-                            combined.push(st)
-                        }
-                    }
-                } else {
-                    for ps in parent_selectors {
-                        if combined.len() >= CSS_MAX_NESTED_SEL_COUNT { break }
-                        for cs in child_sels {
-                            if combined.len() >= CSS_MAX_NESTED_SEL_COUNT { break }
-                            let st = css_combine_nested_selector(ps, cs)
-                            if !st.is_empty() {
-                                combined.push(st)
-                            }
-                        }
-                    }
-                }
-                if !combined.is_empty() && rules.len() < rules_limit && rules.len() < CSS_MAX_SHEET_RULES && total_decls < CSS_MAX_SHEET_DECLS {
-                    css_parse_rule_body_with_nesting(
-                        combined,
-                        sub_body,
-                        layer_id,
-                        layer_name,
-                        mut active_cqs,
-                        vw_pt,
-                        vh_pt,
-                        depth + 1,
-                        rules_limit,
-                        mut total_decls,
-                        mut rules,
-                        mut page_rules,
-                        mut font_faces,
-                        mut property_defs,
-                        mut next_order,
-                        mut layer_map,
-                        mut layer_order,
-                        mut next_layer,
-                    )
-                }
-            }
         } else {
-            b_str(mut plain_buf, css_slice(decl_body, seg_start, i))
-            b_byte(mut plain_buf, ';')
+            r.push_rules(selectors, std.mem.take(mut plain))
+            let head = css_trim_slice(body, start, i)
+            let close = css_find_matching_brace(body, i)
+            let inner = css_trim_slice(body, i + 1, close)
+            i = close + 1
+            if head.starts_with("@") {
+                let (name, prelude) = css_split_at_head(head)
+                let outer = r.container_queries.len()
+                if r.enters(name, prelude) { r.read_rule_body(selectors, inner, depth + 1) }
+                r.container_queries.truncate(outer)
+            } else if !head.is_empty() {
+                let children = css_split_top_level(head, ',')
+                let combined: Vec<str> = []
+                for parent in parents {
+                    if combined.len() >= CSS_MAX_NESTED_SEL_COUNT { break }
+                    for child in children {
+                        if combined.len() >= CSS_MAX_NESTED_SEL_COUNT { break }
+                        let sel = css_combine_nested_selector(parent, child)
+                        if !sel.is_empty() { combined.push(move sel) }
+                    }
+                }
+                if !combined.is_empty() { r.read_rule_body(combined.view_of(), inner, depth + 1) }
+            }
         }
-        if rules.len() >= rules_limit || rules.len() >= CSS_MAX_SHEET_RULES || total_decls >= CSS_MAX_SHEET_DECLS {
-            return
-        }
+        if r.is_full() { return }
     }
-
-    if plain_buf.len() > 0 && rules.len() < rules_limit && rules.len() < CSS_MAX_SHEET_RULES && total_decls < CSS_MAX_SHEET_DECLS {
-        let plain_decls = parse_inline_declarations(std.text.from_utf8_lossy(plain_buf.view_of()))
-        css_push_rules_for_selectors(parent_selectors.view_of(), plain_decls, layer_id, layer_name, active_cqs.view_of(), rules_limit, mut total_decls, mut rules, mut next_order)
-    }
+    r.push_rules(selectors, move plain)
 }
 
 priv fn css_parse_counter_style_rule(prelude: str, body: str) -> Option<CssCounterStyle> {
@@ -5439,210 +5329,84 @@ priv fn css_parse_counter_style_rule(prelude: str, body: str) -> Option<CssCount
     .Some(CssCounterStyle { name: name.clone(), system, symbols, prefix, suffix })
 }
 
-priv fn css_parse_block_into(
-    src: str,
-    layer_id: u32,
-    layer_name: str,
-    mut active_cqs: Vec<(str, str)>,
-    vw_pt: f64,
-    vh_pt: f64,
-    depth: u32,
-    mut total_decls: u64,
-    mut rules: Vec<CssRule>,
-    mut page_rules: Vec<PageRule>,
-    mut font_faces: Vec<FontFaceRule>,
-    mut property_defs: Vec<CssPropertyDef>,
-    mut counter_styles: Vec<CssCounterStyle>,
-    mut next_order: u32,
-    mut layer_map: Map<str, u32>,
-    mut layer_order: Vec<str>,
-    mut next_layer: u32,
-) {
-    if depth > 64 {
-        return
-    }
+priv fn CssSheetReader.read_rules(mut r: CssSheetReader, text: str, depth: u32) {
+    if depth > 64 { return }
+    let src: [u8] = text
     let n = src.len()
     let i: u64 = 0
     while i < n {
-        while i < n && (css_is_space(str_byte(src, i)) || str_byte(src, i) == ';') {
-            i += 1
-        }
-        if i >= n {
-            break
-        }
-        if str_byte(src, i) == '@' {
-            let at_start = i
-            // `:` ends the name too: `@page:first` is the same rule as `@page :first`.
-            while i < n && !css_is_space(str_byte(src, i)) && str_byte(src, i) != '{' && str_byte(src, i) != ';' && str_byte(src, i) != '('
-                && str_byte(src, i) != ':' {
-                i += 1
+        if css_is_space(src[i]) || src[i] == ';' { i += 1; continue }
+        let start = i
+        if src[i] != '@' {
+            i = css_next_unquoted(src, i, CSS_QUOTES, '{')
+            if i >= n { return }
+            let prelude = css_trim_slice(text, start, i)
+            let close = css_find_matching_brace(text, i)
+            let body = css_trim_slice(text, i + 1, close)
+            i = close + 1
+            if r.sheet.rules.len() >= CSS_MAX_SHEET_RULES || r.total_decls >= CSS_MAX_SHEET_DECLS { continue }
+            let selectors: Vec<str> = []
+            for sel in move css_split_top_level(prelude, ',') {
+                if !sel.is_empty() { selectors.push(move sel) }
             }
-            let at_name = std.text.ascii_lower_str(css_slice(src, at_start, i))
-            let prelude_start = i
-            let in_q: u8 = 0
-            while i < n {
-                let c = str_byte(src, i)
-                if in_q != 0 {
-                    if c == '\\' && i + 1 < n {
-                        i += 2
-                        continue
-                    }
-                    if c == in_q { in_q = 0 }
-                    i += 1
-                    continue
-                }
-                if c == '\\' && i + 1 < n {
-                    i += 2
-                    continue
-                }
-                if c == '"' || c == '\'' {
-                    in_q = c
-                } else if c == '{' || c == ';' {
-                    break
-                }
-                i += 1
-            }
-            let prelude = css_slice(src, prelude_start, i).trim()
-            if i >= n {
-                break
-            }
-            if str_byte(src, i) == ';' {
-                // Statement at-rule: e.g. `@layer reset, base, components;`
-                if str_eq(at_name, "@layer") {
-                    let names = css_split_top_level(prelude, ',')
-                    for ln in names {
-                        let lnt = ln.trim()
-                        if !lnt.is_empty() {
-                            let full_ln = if layer_name.is_empty() { lnt } else { "${layer_name}.${lnt}" }
-                            let _ = css_get_or_register_layer(mut layer_map, mut layer_order, mut next_layer, full_ln, layer_name)
-                        }
-                    }
-                }
-                i += 1
-                continue
-            }
-            // Block at-rule
-            let close = css_find_matching_brace(src, i)
-            let body = css_slice(src, i + 1, close)
-            i = if close < n { close + 1 } else { n }
-
-            match packed_str_idx(";@media;@supports;@layer;@page;@font-face;@property;@container;@counter-style;", at_name) {
-                0 => if css_media_matches_print_vp(prelude, vw_pt, vh_pt) {
-                    css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
-                }
-                1 => if css_eval_supports(prelude) {
-                    css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
-                }
-                2 => {
-                    let full_pre = if prelude.is_empty() { "" } else if layer_name.is_empty() { prelude } else { "${layer_name}.${prelude}" }
-                    let (lid, lname) = css_get_or_register_layer(mut layer_map, mut layer_order, mut next_layer, full_pre, layer_name)
-                    css_parse_block_into(body, lid, lname, mut active_cqs, vw_pt, vh_pt, depth + 1, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
-                }
-                3 => {
-                    let root_props = css_collect_root_custom_props(rules)
-                    let pr = css_parse_page_rule_ex(prelude, body, root_props, 12.0, vw_pt, vh_pt)
-                    if pr.valid { page_rules.push(move pr) }
-                }
-                4 => if css_parse_font_face(body) is .Some(ff) { font_faces.push(ff) }
-                5 => if css_parse_property_rule(prelude, body) is .Some(pd) { property_defs.push(pd) }
-                6 => {
-                    let (cname, ccond) = css_parse_container_prelude(prelude)
-                    if !ccond.is_empty() {
-                        active_cqs.push((cname, ccond))
-                        css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
-                        let _ = active_cqs.pop() ?? ("", "")
-                    }
-                }
-                7 => if css_parse_counter_style_rule(prelude, body) is .Some(cs_r) { counter_styles.push(cs_r) }
-                _ => {}
-            }
+            if selectors.is_empty() { continue }
+            r.rules_limit = std.num.min(r.sheet.rules.len() + CSS_MAX_NESTED_RULES_PER_BLOCK, CSS_MAX_SHEET_RULES)
+            r.read_rule_body(selectors.view_of(), body, depth + 1)
             continue
         }
-
-        // Regular style rule: selector_list { declarations / nested rules }
-        let sel_start = i
-        let in_q: u8 = 0
-        while i < n {
-            let c = str_byte(src, i)
-            if in_q != 0 {
-                if c == '\\' && i + 1 < n {
-                    i += 2
-                    continue
-                }
-                if c == in_q { in_q = 0 }
-                i += 1
-                continue
-            }
-            if c == '\\' && i + 1 < n {
-                i += 2
-                continue
-            }
-            if c == '"' || c == '\'' {
-                in_q = c
-            } else if c == '{' {
-                break
-            }
+        // `:` ends the name too: `@page:first` is the same rule as `@page :first`.
+        while i < n && !css_is_space(src[i]) && src[i] != '{' && src[i] != ';' && src[i] != '(' && src[i] != ':' { i += 1 }
+        let name = std.text.ascii_lower_str(css_slice(text, start, i))
+        let prelude_start = i
+        while true {
+            i = css_next_unquoted(src, i, CSS_BRACES, ';')
+            if i >= n { return }
+            if src[i] != '}' { break }
             i += 1
         }
-        if i >= n {
-            break
-        }
-        let sel_list_raw = css_slice(src, sel_start, i).trim()
-        let close = css_find_matching_brace(src, i)
-        let decl_body = css_slice(src, i + 1, close)
-        i = if close < n { close + 1 } else { n }
-
-        if sel_list_raw.is_empty() || rules.len() >= CSS_MAX_SHEET_RULES || total_decls >= CSS_MAX_SHEET_DECLS {
+        let prelude = css_trim_slice(text, prelude_start, i).to_owned()
+        if src[i] == ';' {
+            // Statement at-rule: e.g. `@layer reset, base, components;`
+            if str_eq(name, "@layer") {
+                for layer in css_split_top_level(prelude, ',') {
+                    if !layer.is_empty() { let _ = r.register_layer(layer) }
+                }
+            }
+            i += 1
             continue
         }
-        let raw_sels = css_split_top_level(sel_list_raw, ',')
-        let clean_sels: Vec<str> = []
-        for sel in raw_sels {
-            let st = sel.trim()
-            if !st.is_empty() {
-                clean_sels.push(st)
+        let close = css_find_matching_brace(text, i)
+        let body = css_trim_slice(text, i + 1, close)
+        i = close + 1
+        match packed_str_idx(";@layer;@page;@font-face;@property;@counter-style;", name) {
+            0 => {
+                let (id, full_name) = r.register_layer(prelude)
+                let outer_id = std.mem.replace(mut r.layer_id, id)
+                let outer_name = std.mem.replace(mut r.layer_name, full_name)
+                r.read_rules(body, depth + 1)
+                r.layer_id = outer_id
+                r.layer_name = move outer_name
             }
-        }
-        if !clean_sels.is_empty() {
-            let remaining_sheet = CSS_MAX_SHEET_RULES - rules.len()
-            let block_cap = if remaining_sheet < CSS_MAX_NESTED_RULES_PER_BLOCK { remaining_sheet } else { CSS_MAX_NESTED_RULES_PER_BLOCK }
-            let rules_limit = rules.len() + block_cap
-            css_parse_rule_body_with_nesting(
-                clean_sels,
-                decl_body,
-                layer_id,
-                layer_name,
-                mut active_cqs,
-                vw_pt,
-                vh_pt,
-                depth + 1,
-                rules_limit,
-                mut total_decls,
-                mut rules,
-                mut page_rules,
-                mut font_faces,
-                mut property_defs,
-                mut next_order,
-                mut layer_map,
-                mut layer_order,
-                mut next_layer,
-            )
+            1 => {
+                let page = css_parse_page_rule_ex(prelude, body.to_owned(), [], 12.0, r.vw_pt, r.vh_pt)
+                if page.valid { r.sheet.page_rules.push(move page) }
+            }
+            2 => if css_parse_font_face(body) is .Some(ff) { r.sheet.font_faces.push(ff) }
+            3 => if css_parse_property_rule(prelude, body) is .Some(pd) { r.sheet.property_defs.push(pd) }
+            4 => if css_parse_counter_style_rule(prelude, body) is .Some(cs) { r.sheet.counter_styles.push(cs) }
+            _ => {
+                let outer = r.container_queries.len()
+                if r.enters(name, prelude) { r.read_rules(body, depth + 1) }
+                r.container_queries.truncate(outer)
+            }
         }
     }
 }
 
-priv fn css_reparse_page_rules(rules: [CssRule], mut page_rules: Vec<PageRule>, vw_pt: f64, vh_pt: f64) {
-    if page_rules.is_empty() { return }
-    let root_fs = css_collect_root_font_size(rules, vw_pt, vh_pt)
-    let root_props = css_collect_root_custom_props(rules)
-    if root_fs == 12.0 && root_props.is_empty() { return }
-    for pi in 0..page_rules.len() {
-        if !page_rules[pi].raw_body.is_empty() {
-            page_rules[pi] = css_parse_page_rule_ex(
-                page_rules[pi].raw_prelude, page_rules[pi].raw_body, root_props.view_of(), root_fs, vw_pt, vh_pt
-            )
-        }
-    }
+// The number and the full name of a layer inside the current one.
+priv fn CssSheetReader.register_layer(mut r: CssSheetReader, name: str) -> (u32, str) {
+    let full_name = if name.is_empty() { "" } else if r.layer_name.is_empty() { name.clone() } else { "${r.layer_name}.${name}" }
+    css_get_or_register_layer(mut r.layers, mut r.sheet.layer_order, mut r.next_layer, full_name, r.layer_name)
 }
 
 pub fn reparse_page_rules_for_paper(mut sheet: Stylesheet, paper_w: f64, paper_h: f64) {
@@ -5658,122 +5422,19 @@ pub fn reparse_page_rules_for_paper(mut sheet: Stylesheet, paper_w: f64, paper_h
     }
 }
 
+// Reads style sheets in the order they have in the document.
 @inline(never)
-pub fn parse_stylesheet_with_order_vp(css: str, start_order: u32, vw_pt: f64, vh_pt: f64) -> (Stylesheet, u32) {
-    let clean = css_strip_comments(css)
-    let rules: Vec<CssRule> = []
-    let page_rules: Vec<PageRule> = []
-    let font_faces: Vec<FontFaceRule> = []
-    let property_defs: Vec<CssPropertyDef> = []
-    let counter_styles: Vec<CssCounterStyle> = []
-    let order = start_order
-    let layer_map: Map<str, u32> = Map.new()
-    let layer_order: Vec<str> = []
-    let next_layer: u32 = 1
-    let empty_cqs: Vec<(str, str)> = []
-    let total_decls: u64 = 0u64
-    css_parse_block_into(clean, 0, "", mut empty_cqs, vw_pt, vh_pt, 0, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut order, mut layer_map, mut layer_order, mut next_layer)
-    css_assign_layer_ranks(layer_order.view_of(), mut rules)
-    css_reparse_page_rules(rules.view_of(), mut page_rules, vw_pt, vh_pt)
-    (Stylesheet { rules, page_rules, font_faces, layer_order, property_defs, counter_styles }, order)
-}
-
-pub fn parse_stylesheet_for_viewport(css: str, vw_pt: f64, vh_pt: f64) -> Stylesheet {
-    let (sheet, _) = parse_stylesheet_with_order_vp(css, 0, vw_pt, vh_pt)
-    sheet
-}
-
-pub fn parse_stylesheet_with_order(css: str, start_order: u32) -> (Stylesheet, u32) {
-    parse_stylesheet_with_order_vp(css, start_order, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
-}
-
-pub fn parse_stylesheet(css: str) -> Stylesheet {
-    let (sheet, _) = parse_stylesheet_with_order_vp(css, 0, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
-    sheet
-}
-
-priv fn css_scope_anon_layer_name(name: str, si: u64) -> str {
-    if name.starts_with("__anon_") {
-        return "__s${si}_${name}"
+pub fn parse_stylesheets(texts: [str], vw_pt: f64, vh_pt: f64) -> Stylesheet {
+    let r = CssSheetReader { sheet: Stylesheet { rules: [], page_rules: [], font_faces: [] }, vw_pt, vh_pt, layers: Map.new() }
+    for css in texts {
+        if css.contains("/*") { r.read_rules(css_strip_comments(css), 0) } else { r.read_rules(css, 0) }
     }
-    if name.contains(".__anon_") {
-        let segs = css_split_top_level(name, '.')
-        let out = std.bytes.Bytes.new()
-        for i in 0..segs.len() {
-            if i > 0 { b_byte(mut out, '.') }
-            if segs[i].starts_with("__anon_") {
-                b_str(mut out, "__s${si}_${segs[i]}")
-            } else {
-                b_str(mut out, segs[i])
-            }
-        }
-        return std.text.from_utf8_lossy(out.view_of())
-    }
-    name.clone()
+    css_assign_layer_ranks(r.sheet.layer_order.view_of(), mut r.sheet.rules)
+    reparse_page_rules_for_paper(mut r.sheet, vw_pt, vh_pt)
+    move r.sheet
 }
 
-pub fn merge_stylesheets(sheets: Vec<Stylesheet>) -> Stylesheet {
-    let rules: Vec<CssRule> = []
-    let page_rules: Vec<PageRule> = []
-    let font_faces: Vec<FontFaceRule> = []
-    let property_defs: Vec<CssPropertyDef> = []
-    let counter_styles: Vec<CssCounterStyle> = []
-    let global_layer_map: Map<str, u32> = Map.new()
-    let global_layer_order: Vec<str> = []
-    let next_layer: u32 = 1
-    let order: u32 = 0
-    let merged_decls: u64 = 0u64
-    for si in 0..sheets.len() {
-        let s = sheets[si]
-        for ln in s.layer_order {
-            let key = css_scope_anon_layer_name(ln, si)
-            let _ = css_get_or_register_layer(mut global_layer_map, mut global_layer_order, mut next_layer, key, "")
-        }
-        for r in s.rules {
-            if rules.len() >= CSS_MAX_SHEET_RULES || merged_decls >= CSS_MAX_SHEET_DECLS {
-                break
-            }
-            let r_dlen = r.declarations.len()
-            if r_dlen > CSS_MAX_SHEET_DECLS - merged_decls && !rules.is_empty() {
-                break
-            }
-            merged_decls = if r_dlen >= CSS_MAX_SHEET_DECLS - merged_decls { CSS_MAX_SHEET_DECLS } else { merged_decls + r_dlen }
-            let scoped_name = if !r.layer_name.is_empty() { css_scope_anon_layer_name(r.layer_name, si) } else { "" }
-            let mapped_layer = if r.layer == 0 {
-                0u32
-            } else if !scoped_name.is_empty() {
-                let (lid, _) = css_get_or_register_layer(mut global_layer_map, mut global_layer_order, mut next_layer, scoped_name, "")
-                lid
-            } else {
-                r.layer
-            }
-            rules.push(CssRule {
-                selector: r.selector.clone()
-                declarations: r.declarations.clone()
-                order
-                layer: mapped_layer
-                layer_name: scoped_name
-                container_queries: r.container_queries.clone()
-            })
-            order += 1
-        }
-        for pr in s.page_rules {
-            page_rules.push(pr.clone())
-        }
-        for ff in s.font_faces {
-            font_faces.push(ff.clone())
-        }
-        for pd in s.property_defs {
-            property_defs.push(pd.clone())
-        }
-        for cs_r in s.counter_styles {
-            counter_styles.push(cs_r.clone())
-        }
-    }
-    css_assign_layer_ranks(global_layer_order.view_of(), mut rules)
-    css_reparse_page_rules(rules.view_of(), mut page_rules, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
-    Stylesheet { rules, page_rules, font_faces, layer_order: global_layer_order, property_defs, counter_styles }
-}
+pub fn parse_stylesheet(css: str) -> Stylesheet { parse_stylesheets([css.clone()], PAGE_A4_WIDTH, PAGE_A4_HEIGHT) }
 
 // ============================================================================
 // CSS Selector AST, Specificity & Fast Matcher
@@ -11917,7 +11578,7 @@ priv fn css_sel_scan_requirements(
 
 @inline(never)
 priv fn css_add_sheet_rules(
-    sheet: Stylesheet,
+    move sheet_rules: Vec<CssRule>,
     is_ua: bool,
     mut rules: Vec<CssCompiledRule>,
     mut buckets: Vec<Vec<u32>>,
@@ -11933,7 +11594,7 @@ priv fn css_add_sheet_rules(
     mut has_first_child: bool,
     mut has_container_features: bool,
 ) {
-    for r in sheet.rules {
+    for r in move sheet_rules {
         if !r.container_queries.is_empty() {
             has_container_features = true
             can_fast_cache = false
@@ -11963,13 +11624,13 @@ priv fn css_add_sheet_rules(
                 })
             rules.push(CssCompiledRule {
                 sel: cs
-                declarations: r.declarations.clone()
+                declarations: move r.declarations
                 order: r.order
                 layer: r.layer
                 is_ua
                 sets_content
                 is_bucket_unconditional: uncond
-                container_queries: r.container_queries.clone()
+                container_queries: move r.container_queries
             })
             // Single most-selective bucket guarantees O(1) lookup with zero duplicates
             if !rightmost.ids.is_empty() {
@@ -11985,7 +11646,7 @@ priv fn css_add_sheet_rules(
     }
 }
 
-priv fn css_index_rules(author: Stylesheet) -> CssRuleIndex {
+priv fn css_index_rules(move author: Vec<CssRule>) -> CssRuleIndex {
     let rules: Vec<CssCompiledRule> = []
     let buckets: Vec<Vec<u32>> = []
     let by_id: Map<str, u32> = Map.new()
@@ -11999,8 +11660,8 @@ priv fn css_index_rules(author: Stylesheet) -> CssRuleIndex {
     let fast_elem_cache_ok = true
     let has_first_child = false
     let has_container_features = false
-    css_add_sheet_rules(ua_stylesheet(), true, mut rules, mut buckets, mut by_id, mut by_class, mut by_tag, mut universal, mut need_elem_idx, mut need_elem_cnt, mut need_prev_elem, mut need_type_idx, mut fast_elem_cache_ok, mut has_first_child, mut has_container_features)
-    css_add_sheet_rules(author, false, mut rules, mut buckets, mut by_id, mut by_class, mut by_tag, mut universal, mut need_elem_idx, mut need_elem_cnt, mut need_prev_elem, mut need_type_idx, mut fast_elem_cache_ok, mut has_first_child, mut has_container_features)
+    css_add_sheet_rules(move ua_stylesheet().rules, true, mut rules, mut buckets, mut by_id, mut by_class, mut by_tag, mut universal, mut need_elem_idx, mut need_elem_cnt, mut need_prev_elem, mut need_type_idx, mut fast_elem_cache_ok, mut has_first_child, mut has_container_features)
+    css_add_sheet_rules(move author, false, mut rules, mut buckets, mut by_id, mut by_class, mut by_tag, mut universal, mut need_elem_idx, mut need_elem_cnt, mut need_prev_elem, mut need_type_idx, mut fast_elem_cache_ok, mut has_first_child, mut has_container_features)
     CssRuleIndex { rules, buckets, by_id, by_class, by_tag, universal, need_elem_idx, need_elem_cnt, need_prev_elem, need_type_idx, fast_elem_cache_ok, has_first_child, has_container_features }
 }
 
@@ -14200,7 +13861,6 @@ pub struct CssStyleSession {
     pub more_rows_parent: u32 = 0xFFFF_FFFFu32
     pub more_rows: u32 = 0
     index: CssRuleIndex
-    container_sheet: Option<Stylesheet>
     counter_styles: Vec<CssCounterStyle> = []
     pub pool: StylePool
     pub node_style: Vec<u32>
@@ -14243,22 +13903,21 @@ pub struct CssStyleSession {
     pub ch_faces: FontChFaces
 }
 
-@inline(never)
 pub fn CssStyleSession.new(stylesheet: Stylesheet, viewport_w: f64, viewport_h: f64) -> CssStyleSession {
-    let index = css_index_rules(stylesheet)
+    CssStyleSession.with_rules(stylesheet.rules.clone(), stylesheet, viewport_w, viewport_h)
+}
+
+// As `new`, with the style sheet's rules apart, so that they need no copy.
+@inline(never)
+pub fn CssStyleSession.with_rules(move rules: Vec<CssRule>, stylesheet: Stylesheet, viewport_w: f64, viewport_h: f64) -> CssStyleSession {
+    let index = css_index_rules(move rules)
     let node_props = CssPropStore {}
     for pd in stylesheet.property_defs {
         node_props.insert_def(pd.clone())
     }
-    let container_sheet: Option<Stylesheet> = if index.has_container_features {
-        .Some(stylesheet.clone())
-    } else {
-        .None
-    }
     let counter_styles = stylesheet.counter_styles.clone()
     CssStyleSession {
         index
-        container_sheet
         counter_styles
         pool: StylePool.new()
         node_style: []
@@ -14673,6 +14332,13 @@ pub fn CssStyleSession.rewind(mut s: CssStyleSession, nodes_len: u64) {
 
 priv const CSS_CONTAINER_RESTYLE_MAX_NODES: u32 = 65536u32
 
+// Lets the styles of a first batch answer container queries, while the session goes on.
+pub fn CssStyleSession.share_containers(s: CssStyleSession, mut styled: StyledTree) {
+    if !s.index.has_container_features { return }
+    styled.container_index = .Some(s.index.clone())
+    styled.container_prop_defs = s.node_props.prop_defs.clone()
+}
+
 pub fn CssStyleSession.into_styled_tree(move s: CssStyleSession) -> StyledTree {
     let has_cq = s.index.has_container_features
     let container_index: Option<CssRuleIndex> = if has_cq { .Some(move s.index) } else { .None }
@@ -14688,7 +14354,6 @@ pub fn CssStyleSession.into_styled_tree(move s: CssStyleSession) -> StyledTree {
         first_letter_styles: move s.first_letter_styles
         footnote_call_styles: move s.footnote_call_styles
         footnote_marker_styles: move s.footnote_marker_styles
-        container_sheet: move s.container_sheet
         counter_styles: move s.counter_styles
         ch_faces: move s.ch_faces
         rem_pt: s.rem_pt
@@ -14713,13 +14378,7 @@ pub fn restyle_subtree_for_containers(
     let cidx = container_node_id.to_u64()
     if cidx >= tree.nodes.len() || tree.nodes[cidx].first_child == DOM_NONE { return }
 
-    let index = match std.mem.take(mut styled.container_index) {
-        .Some(ix) => move ix
-        .None => match styled.container_sheet {
-            .Some(sh) => css_index_rules(sh)
-            .None => return
-        }
-    }
+    let .Some(index) = std.mem.take(mut styled.container_index) else { return }
     let dom = match std.mem.take(mut styled.container_dom) {
         .Some(d) => {
             if d.own_bits.len() == tree.nodes.len() {
@@ -14739,11 +14398,7 @@ pub fn restyle_subtree_for_containers(
         .Some(np) => move np
         .None => {
             let np = CssPropStore {}
-            if styled.container_sheet is .Some(sh) {
-                for pd in sh.property_defs {
-                    np.insert_def(pd.clone())
-                }
-            }
+            for pd in styled.container_prop_defs { np.insert_def(pd.clone()) }
             move np
         }
     }
@@ -14905,11 +14560,14 @@ priv fn css_merge_margin_box(mut boxes: Vec<PageMarginBox>, move incoming: PageM
     boxes.push(move incoming)
 }
 
+priv fn css_is_root_selector(sel: str) -> bool {
+    std.text.eq_ignore_ascii_case(sel, ":root") || std.text.eq_ignore_ascii_case(sel, "html")
+}
+
 priv fn css_collect_root_font_size(rules: [CssRule], vw_pt: f64, vh_pt: f64) -> f64 {
     let fs = 12.0
     for r in rules {
-        let sel = css_norm(r.selector)
-        if str_eq(sel, ":root") || str_eq(sel, "html") {
+        if css_is_root_selector(r.selector) {
             for d in r.declarations {
                 if str_eq(d.property, "font-size") {
                     let ctx = CssEvalCtx { em_pt: fs, rem_pt: fs, vw_pt, vh_pt, parent_font_size: 12.0, ch_pt: fs * 0.5 }
@@ -14924,8 +14582,7 @@ priv fn css_collect_root_font_size(rules: [CssRule], vw_pt: f64, vh_pt: f64) -> 
 priv fn css_collect_root_custom_props(rules: [CssRule]) -> Vec<str> {
     let props: Vec<str> = []
     for r in rules {
-        let sel = css_norm(r.selector)
-        if str_eq(sel, ":root") || str_eq(sel, "html") {
+        if css_is_root_selector(r.selector) {
             for d in r.declarations {
                 if d.property.starts_with("--") {
                     css_kv_set(mut props, d.property.clone(), d.value.clone())

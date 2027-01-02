@@ -1069,17 +1069,17 @@ test "css3 malformed css resilience comments inside strings and unclosed blocks"
 }
 
 test "css3 merge stylesheets preserves cascade order page rules and font faces" {
-    let s1 = parse_stylesheet("""
+    let s1 = """
         @page { margin: 10mm; }
         @font-face { font-family: "F1"; src: url("data:font/ttf;base64,AA=="); }
         .x { color: #111111; font-weight: 700; }
-    """)
-    let s2 = parse_stylesheet("""
+    """
+    let s2 = """
         @page :first { margin-top: 5mm; }
         @font-face { font-family: "F2"; src: url("data:font/ttf;base64,BB=="); }
         .x { color: #222222; }
-    """)
-    let merged = merge_stylesheets([s1, s2])
+    """
+    let merged = parse_stylesheets([s1, s2], PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     assert merged.page_rules.len() == 2
     assert merged.font_faces.len() == 2
 
@@ -1452,7 +1452,7 @@ test "css3 media query evaluator width height orientation and range syntax" {
     let dom = parse_html("<div id=\"o\"></div><div id=\"p\"></div><div id=\"wide\"></div><div id=\"narrow\"></div><div id=\"rng\"></div>")
 
     // Portrait A4 (595.28 x 841.89)
-    let st_port = compute_styles(dom, parse_stylesheet_for_viewport(css, PAGE_A4_WIDTH, PAGE_A4_HEIGHT), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let st_port = compute_styles(dom, parse_stylesheets([css.clone()], PAGE_A4_WIDTH, PAGE_A4_HEIGHT), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     assert st_port.style_of(css_find_id(dom, "o")).color == Color.black()
     assert st_port.style_of(css_find_id(dom, "p")).color == Color.rgb(37, 99, 235)
     assert st_port.style_of(css_find_id(dom, "wide")).color == Color.black()
@@ -1460,7 +1460,7 @@ test "css3 media query evaluator width height orientation and range syntax" {
     assert st_port.style_of(css_find_id(dom, "rng")).color == Color.black()
 
     // Landscape A4 (841.89 x 595.28)
-    let st_land = compute_styles(dom, parse_stylesheet_for_viewport(css, PAGE_A4_HEIGHT, PAGE_A4_WIDTH), PAGE_A4_HEIGHT, PAGE_A4_WIDTH)
+    let st_land = compute_styles(dom, parse_stylesheets([css], PAGE_A4_HEIGHT, PAGE_A4_WIDTH), PAGE_A4_HEIGHT, PAGE_A4_WIDTH)
     assert st_land.style_of(css_find_id(dom, "o")).color == Color.rgb(16, 185, 129)
     assert st_land.style_of(css_find_id(dom, "p")).color == Color.black()
     assert st_land.style_of(css_find_id(dom, "wide")).color == Color.rgb(225, 29, 72)
@@ -1533,6 +1533,10 @@ test "css3 nesting with ampersand compound combinator and nested media" {
     assert css_test_approx(card.padding_left.resolve(0.0), 12.0)
     assert title.font_weight == 700 && title.color == Color.rgb(37, 99, 235)
     assert css_test_approx(p.margin_top.resolve(0.0), 8.0)
+
+    // A bracket in an unquoted URL opens nothing.
+    let st = compute_styles(dom, parse_stylesheet("p { --x: url(data:text/plain;charset=utf-8,[); & { color: red } }"), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert st.style_of(css_find_id(dom, "p")).color == Color.rgb(255, 0, 0)
 }
 
 test "css3 counters counter-reset counter-increment counter and counters" {
@@ -2594,8 +2598,8 @@ test "wave1 vars iacvt cycles empty-custom-prop all revert and cross-style layer
             <div id="ly" class="t">L</div>
         </body></html>
     """
-    let s1 = parse_stylesheet("@layer base, theme;")
-    let s2 = parse_stylesheet("""
+    let s1 = "@layer base, theme;"
+    let s2 = """
         body { color: #16a34a; }
         .a { background-color: #dc2626; color: #dc2626; }
         .a { background-color: var(--undefined); color: var(--undefined); }
@@ -2613,8 +2617,8 @@ test "wave1 vars iacvt cycles empty-custom-prop all revert and cross-style layer
         .fl { flex-direction: initial; gap: initial; }
         @layer theme { .t { background: #16a34a; } }
         @layer base { .t { background: #dc2626; } }
-    """)
-    let merged = merge_stylesheets([s1, s2])
+    """
+    let merged = parse_stylesheets([s1, s2], PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     let tree = parse_html(html)
     let st = compute_styles(tree, merged, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     // CSS-06 IACVT
@@ -3179,7 +3183,7 @@ test "r2_css_01_02_03_04_05 selectors nesting mq4 ranges and supports validation
         .a .b { .theme & .c2 { background: #16a34a; } }
         .c3 { @media(min-width: 100px) { background: #16a34a; } }
     """
-    let st3 = compute_styles(t3, parse_stylesheet_for_viewport(css3, 300.0, 200.0), 300.0, 200.0)
+    let st3 = compute_styles(t3, parse_stylesheets([css3], 300.0, 200.0), 300.0, 200.0)
     assert st3.style_of(css_find_id(t3, "c1")).background_color == Color.rgb(0x16, 0xa3, 0x4a)
     assert st3.style_of(css_find_id(t3, "c2")).background_color == Color.rgb(0x16, 0xa3, 0x4a)
     assert st3.style_of(css_find_id(t3, "c3")).background_color == Color.rgb(0x16, 0xa3, 0x4a)
@@ -3197,7 +3201,7 @@ test "r2_css_01_02_03_04_05 selectors nesting mq4 ranges and supports validation
         @supports (color: totally-bogus-value) { #s3 { color: #dc2626; } }
         @supports(display: grid) { #s4 { color: #16a34a; } }
     """
-    let st4 = compute_styles(t4, parse_stylesheet_for_viewport(css4, 300.0, 200.0), 300.0, 200.0)
+    let st4 = compute_styles(t4, parse_stylesheets([css4], 300.0, 200.0), 300.0, 200.0)
     assert st4.style_of(css_find_id(t4, "m1")).color == Color.black()
     assert st4.style_of(css_find_id(t4, "m2")).color == Color.black()
     assert st4.style_of(css_find_id(t4, "m3")).color == Color.rgb(0x16, 0xa3, 0x4a)
@@ -5155,6 +5159,10 @@ test "test_reg190_layer_ranks_deep_name_no_collision" {
     let tree3 = parse_html("<html><body><p id=\"t\">hi</p></body></html>")
     let st3 = compute_styles(tree3, sheet3, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     assert st3.style_of(css_find_id(tree3, "t")).color == Color.rgb(0, 170, 0)
+
+    // 4. Nor may a layer without a name and one that is called like it.
+    let sheet4 = parse_stylesheets(["@layer { p { color: #ff0000; } }", "@layer __anon_1 { p { color: #00aa00; } }"], PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert sheet4.rules[0].layer < sheet4.rules[1].layer
 }
 
 // <font color size face> and <body text> are presentational hints in Chrome (HTML Rendering

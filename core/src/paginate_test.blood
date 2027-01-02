@@ -17,20 +17,9 @@ priv fn pt_run_paginate(html: str, options: RenderOptions) -> PaginationOutput {
     let dom = parse_html(html)
     let init_vw = if options.landscape && options.page_width < options.page_height { options.page_height } else { options.page_width }
     let init_vh = if options.landscape && options.page_width < options.page_height { options.page_width } else { options.page_height }
-    let sheets: Vec<Stylesheet> = []
-    let next_order: u32 = 1000u32
-    for i in 0..dom.styles.len() {
-        let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], next_order, init_vw, init_vh)
-        sheets.push(move sh)
-        next_order = ord
-    }
-    if !options.extra_css.is_empty() {
-        let (sh, ord) = parse_stylesheet_with_order_vp(options.extra_css, next_order, init_vw, init_vh)
-        sheets.push(move sh)
-        next_order = ord
-    }
-    let _ = next_order
-    let sheet = merge_stylesheets(sheets)
+    let texts = dom.styles.clone()
+    texts.push(options.extra_css.clone())
+    let sheet = parse_stylesheets(texts.view_of(), init_vw, init_vh)
     let scale = normalize_print_scale(options.scale)
     let page0 = resolve_page_geometry(sheet, options, 0u32)
     let viewport_w = page0.width / scale
@@ -4949,8 +4938,7 @@ test "RenderOptions margins truncate to integer pt like Chrome printToPDF while 
         ("37px", 37.0 * 0.75,        27.00, 27.75),
         ("1in",  72.0,               72.00, 72.00),
     ]
-    let empty_sheets: Vec<Stylesheet> = []
-    let bare_sheet = merge_stylesheets(empty_sheets)
+    let bare_sheet = parse_stylesheet("")
     for (css_val, raw_pt, exp_opt_pt, exp_css_pt) in cases {
         let o = RenderOptions.default()
         o.margin_top = raw_pt
@@ -4963,7 +4951,7 @@ test "RenderOptions margins truncate to integer pt like Chrome printToPDF while 
         assert pt_approx(opt_spec.margin_right, exp_opt_pt, 0.001)
         assert pt_approx(opt_spec.margin_bottom, exp_opt_pt, 0.001)
 
-        let (sh, _) = parse_stylesheet_with_order_vp("@page { margin: ${css_val}; }", 1000u32, o.page_width, o.page_height)
+        let sh = parse_stylesheet("@page { margin: ${css_val}; }")
         let css_spec = resolve_page_geometry(sh, RenderOptions.default(), 0u32)
         assert pt_approx(css_spec.margin_left, exp_css_pt, 0.001)
         assert pt_approx(css_spec.margin_top, exp_css_pt, 0.001)
@@ -5621,15 +5609,7 @@ priv fn pt_reg180_paginate_with_synth_font(html: str, family: str, options: Rend
     let dom = parse_html(html)
     let init_vw = if options.landscape && options.page_width < options.page_height { options.page_height } else { options.page_width }
     let init_vh = if options.landscape && options.page_width < options.page_height { options.page_width } else { options.page_height }
-    let sheets: Vec<Stylesheet> = []
-    let next_order: u32 = 1000u32
-    for i in 0..dom.styles.len() {
-        let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], next_order, init_vw, init_vh)
-        sheets.push(move sh)
-        next_order = ord
-    }
-    let _ = next_order
-    let sheet = merge_stylesheets(sheets)
+    let sheet = parse_stylesheets(dom.styles.view_of(), init_vw, init_vh)
     let scale = normalize_print_scale(options.scale)
     let page0 = resolve_page_geometry(sheet, options, 0u32)
     let viewport_w = page0.width / scale
