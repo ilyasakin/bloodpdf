@@ -625,6 +625,8 @@ pub fn make_layout_box(
 
 @inline(never)
 priv fn push_box(mut dst: Vec<LayoutBox>, move b: LayoutBox) -> () {
+    // Most boxes get one child (a line of text), and a first push makes room for four.
+    if dst.is_empty() { dst.reserve(1) }
     dst.push(move b)
 }
 
