@@ -2176,7 +2176,7 @@ priv fn font_init_ot_caches(mut ttf: ParsedTrueType) {
         let s_start = subs.len() / 5
         for si in 0..sc {
             let (eff, so) = ot_unwrap_ext(b, gsub_end, 7u16, ltype, lo + font_u16_be(b, lo + 6 + si * 2).to_u64())
-            if (eff != 1 && eff != 2 && eff != 4 && eff != 5 && eff != 6) || so + 6 > gsub_end {
+            if (eff != 1 && eff != 2 && eff != 3 && eff != 4 && eff != 5 && eff != 6) || so + 6 > gsub_end {
                 continue
             }
             let fmt = font_u16_be(b, so)
@@ -4569,6 +4569,21 @@ priv fn font_next_utf8_cp(s: str, pos: u64) -> (u32, u64) {
 // Fast byte-screen: returns true if text contains RTL chars, combining marks,
 // complex scripts (Indic, Sinhala, Thai/Lao, Tibetan, Myanmar, Khmer, Mongolian, USE, SMP complex),
 // or BiDi controls. Plain ASCII, Latin, Greek, Cyrillic, Armenian, Georgian, CJK skip in O(N)!
+@inline(never)
+priv fn cp_is_complex_ltr_use(cp: u32) -> bool {
+    (cp >= 0x1100 && cp <= 0x11FF)       // Hangul Jamo
+        || (cp >= 0x2D30 && cp <= 0x2D7F) // Tifinagh
+        || cp == 0x302Eu32 || cp == 0x302Fu32 // Hangul tone marks
+        || (cp >= 0xA800 && cp <= 0xABFF) // Syloti, Phags-pa, Saurashtra, Kayah Li, Rejang, Jamo Ext-A, Javanese, Myanmar Ext, Cham, Tai Viet, Meetei Mayek
+        || (cp >= 0xD7B0 && cp <= 0xD7FF) // Hangul Jamo Ext-B
+        || (cp >= 0x11000 && cp <= 0x11FFF) // All SMP Indic/USE scripts
+        || (cp >= 0x12F90 && cp <= 0x1345F) // Cypro-Minoan, Egyptian Hieroglyphs
+        || (cp >= 0x16100 && cp <= 0x16F9F) // Gurung Khema, Tangsa, Pahawh Hmong, Kirat Rai, Medefaidrin, Miao
+        || (cp >= 0x18B00 && cp <= 0x18CFF) // Khitan Small Script
+        || (cp >= 0x1BC00 && cp <= 0x1BC9F) // Duployan
+        || (cp >= 0x1E100 && cp <= 0x1E5FF) // Nyiakeng Puachue Hmong, Toto, Wancho, Nag Mundari, Ol Onal
+}
+
 pub fn font_needs_complex_shaping(text: str) -> bool {
     let bytes: [u8] = text
     let has_hi = for b in bytes {
@@ -4588,8 +4603,8 @@ pub fn font_needs_complex_shaping(text: str) -> bool {
         if text_is_rtl_cp(cp) || text_is_combining_mark(cp)
             || (cp >= 0x0900 && cp <= 0x109F)   // Indic (9 scripts), Sinhala, Thai, Lao, Tibetan, Myanmar
             || (cp >= 0x1700 && cp <= 0x1C4F)   // Philippine, Khmer, Mongolian, Limbu, Tai Le, Buginese, Tai Tham, Balinese, Sundanese, Batak, Lepcha
-            || (cp >= 0xA800 && cp <= 0xABFF)   // Syloti Nagri, Phags-pa, Saurashtra, Kayah Li, Rejang, Javanese, Myanmar Ext, Cham, Tai Viet, Meetei Mayek
-            || (cp >= 0x11000 && cp <= 0x11FFF) // Brahmi, Kaithi, Chakma, Sharada, Grantha, Newa, Siddham, Modi, ...
+            || (cp >= 0x10570 && cp <= 0x105FF) // Vithkuqi, Todhri
+            || cp_is_complex_ltr_use(cp)
             || (cp >= 0x202Au32 && cp <= 0x202Eu32) || (cp >= 0x2066u32 && cp <= 0x2069u32)
         {
             return true
@@ -4599,8 +4614,29 @@ pub fn font_needs_complex_shaping(text: str) -> bool {
     false
 }
 
+// Check if a font lacks a precomposed Hangul syllable (AC00..D7A3) present in text
+// so Jamo-only fonts decompose & shape via ljmo/vjmo/tjmo while normal Korean stays fast.
+@inline(never)
+priv fn ttf_needs_hangul_decomp(ttf: ParsedTrueType, text: str) -> bool {
+    let bytes: [u8] = text
+    let has_ea = for b in bytes {
+        if b >= 0xEAu8 && b <= 0xEDu8 { break true }
+    } else { false }
+    if !has_ea { return false }
+    let pos: u64 = 0
+    let n = str_len(text)
+    while pos < n {
+        let (cp, next_pos) = font_next_utf8_cp(text, pos)
+        if cp >= 0xAC00u32 && cp <= 0xD7A3u32 && ttf_cmap_lookup(ttf, cp) == 0u16 {
+            return true
+        }
+        pos = next_pos
+    }
+    false
+}
+
 // Returns true when LTR complex shaping can visually reorder or split clusters (Indic, Khmer,
-// Myanmar, USE, Thai/Lao Sara Am), requiring PDF /ActualText for exact logical copy/search.
+// Myanmar, USE, Hangul Jamo, Thai/Lao Sara Am), requiring PDF /ActualText for exact logical copy/search.
 // RTL scripts (Arabic/Urdu/Hebrew/Syriac) keep actual_text=false (Chrome 1:1 / Poppler UAX #9).
 pub fn font_needs_actual_text(text: str) -> bool {
     let bytes: [u8] = text
@@ -4617,8 +4653,7 @@ pub fn font_needs_actual_text(text: str) -> bool {
             || (cp >= 0x0F00 && cp <= 0x109F)   // Tibetan + Myanmar
             || (cp >= 0x1700 && cp <= 0x17FF)   // Philippine + Khmer
             || (cp >= 0x1900 && cp <= 0x1C4F)   // Limbu, Tai Le, Buginese, Tai Tham, Balinese, Sundanese, Batak, Lepcha
-            || (cp >= 0xA800 && cp <= 0xABFF)   // Syloti Nagri, Saurashtra, Kayah Li, Rejang, Javanese, Myanmar Ext, Cham, Tai Viet, Meetei Mayek
-            || (cp >= 0x11000 && cp <= 0x11FFF) // Brahmi, Kaithi, Chakma, Sharada, Grantha, Newa, Siddham, Modi, ...
+            || cp_is_complex_ltr_use(cp)
         {
             return true
         }
@@ -4878,8 +4913,14 @@ pub fn font_ot_lang_code(lang: str) -> u8 {
     if tn < 2u64 { return 0u8 }
     let b0 = t.byte(0u64)
     let b1 = t.byte(1u64)
-    if b0 == 106u8 && b1 == 97u8 && (tn == 2u64 || t.byte(2u64) == 45u8 || t.byte(2u64) == 95u8) { return 3u8 } // ja -> JAN
-    if b0 == 107u8 && b1 == 111u8 && (tn == 2u64 || t.byte(2u64) == 45u8 || t.byte(2u64) == 95u8) { return 4u8 } // ko -> KOR
+    let sep = tn == 2u64 || t.byte(2u64) == 45u8 || t.byte(2u64) == 95u8
+    if sep {
+        if b0 == 106u8 && b1 == 97u8 { return 3u8 }  // ja -> JAN
+        if b0 == 107u8 && b1 == 111u8 { return 4u8 } // ko -> KOR
+        if b0 == 98u8 && b1 == 103u8 { return 5u8 }  // bg -> BGR
+        if b0 == 115u8 && b1 == 114u8 { return 6u8 } // sr -> SRB
+        if b0 == 109u8 && b1 == 107u8 { return 7u8 } // mk -> MKD
+    }
     if b0 == 122u8 && b1 == 104u8 && tn >= 5u64 && (t.byte(2u64) == 45u8 || t.byte(2u64) == 95u8) {
         let s: view str = t[3u64..tn]
         if s.starts_with("hant") || s.starts_with("tw") || s.starts_with("hk") || s.starts_with("mo") { return 1u8 } // ZHT
@@ -4894,6 +4935,9 @@ pub fn font_ot_lang_tag_from_code(code: u8) -> u32 {
     else if code == 2u8 { 0x5A485320u32 } // 'ZHS '
     else if code == 3u8 { 0x4A414E20u32 } // 'JAN '
     else if code == 4u8 { 0x4B4F5220u32 } // 'KOR '
+    else if code == 5u8 { 0x42475220u32 } // 'BGR '
+    else if code == 6u8 { 0x53524220u32 } // 'SRB '
+    else if code == 7u8 { 0x4D4B4420u32 } // 'MKD '
     else { 0u32 }
 }
 
@@ -4907,7 +4951,12 @@ priv fn ttf_cjk_locl_lookups(ttf: ParsedTrueType, lang_tag: u32) -> Vec<u16> {
     if lang_tag == 0u32 || ttf.gsub_offset == 0u32 { return [] }
     let b = ttf.raw_bytes.view_of()
     let go = ttf.gsub_offset.to_u64()
-    ot_collect_script_feat_lookups(b, go, go + ttf.gsub_length.to_u64(), 0x68616E69u32, [0x6C6F636Cu32], lang_tag)
+    let stag = if lang_tag == 0x42475220u32 || lang_tag == 0x53524220u32 || lang_tag == 0x4D4B4420u32 {
+        0x6379726Cu32 // 'cyrl'
+    } else {
+        0x68616E69u32 // 'hani'
+    }
+    ot_collect_script_feat_lookups(b, go, go + ttf.gsub_length.to_u64(), stag, [0x6C6F636Cu32], lang_tag)
 }
 
 @inline(never)
@@ -5185,6 +5234,18 @@ priv fn ot_gsub_apply_lookup_at(
             for k in (pos + 1)..items.len() { next_it.push(items[k]) }
             items = next_it
             return .Some(pos + gcnt)
+        } else if eff == 3u8 && fmt == 1u8 { // AlternateSubst (pick alternate[0], HarfBuzz default)
+            let .Some(ci) = gpos_raw_coverage_index(b, cov, gsub_end, cur_gid) else { continue }
+            let acnt = font_u16_be(b, so + 4).to_u64()
+            if ci.to_u64() >= acnt || so + 6 + (ci.to_u64() + 1) * 2 > gsub_end { continue }
+            let aso = so + font_u16_be(b, so + 6 + ci.to_u64() * 2).to_u64()
+            if aso + 4 > gsub_end || font_u16_be(b, aso) == 0u16 { continue }
+            let new_gid = font_u16_be(b, aso + 2)
+            items[pos].orig_gid = new_gid
+            if gdef_off != 0 {
+                items[pos].is_mark = ot_ttf_gdef_class(ttf, b, gdef_off, gdef_end, new_gid) == 3u16
+            }
+            return .Some(pos + 1)
         } else if eff == 4u8 && fmt == 1u8 { // LigatureSubst (N -> 1)
             let .Some(ci) = gpos_raw_coverage_index(b, cov, gsub_end, cur_gid) else { continue }
             let set_cnt = font_u16_be(b, so + 4).to_u64()
@@ -5517,6 +5578,7 @@ priv const SHAPER_THAI_LAO: u8 = 4u8
 priv const SHAPER_KHMER: u8 = 5u8
 priv const SHAPER_MYANMAR: u8 = 6u8
 priv const SHAPER_USE: u8 = 7u8
+priv const SHAPER_HANGUL: u8 = 8u8
 
 // Indic 9-script compact config table (Deva, Beng, Guru, Gujr, Orya, Taml, Telu, Knda, Mlym)
 // Reph positions: 0=BEFORE_POST, 1=AFTER_SUB, 2=BEFORE_SUB, 3=AFTER_MAIN, 4=AFTER_POST
@@ -5545,43 +5607,76 @@ priv const INDIC_V1_TAGS: [u32; 9] = [
 priv const INDIC_REPH_POS: [u8; 9] = [0u8, 1u8, 2u8, 0u8, 3u8, 4u8, 4u8, 4u8, 3u8]
 
 // Packed `(lo << 13) | ((hi - lo) << 3) | shaper` + parallel OpenType v1 script tag table.
-priv const OT_SCRIPT_RANGE: [u32; 59] = [
-    0x00B2037Au32, 0x00C007F9u32, 0x00E00279u32, 0x00EA0179u32, 0x00F001FFu32, 0x00F801F9u32,
-    0x010001F8u32, 0x010800F9u32, 0x010C0079u32, 0x010E0479u32, 0x01B003FFu32, 0x01C003FCu32,
-    0x01D003FCu32, 0x01E007FFu32, 0x020004FEu32, 0x02E000FFu32, 0x02E400FFu32, 0x02E800FFu32,
-    0x02EC00FFu32, 0x02F003FDu32, 0x03000579u32, 0x0320027Fu32, 0x032A017Fu32, 0x034000FFu32,
-    0x0344047Fu32, 0x036003FFu32, 0x037001FFu32, 0x037801FFu32, 0x0380027Fu32, 0x1500017Fu32,
+priv const OT_SCRIPT_RANGE: [u32; 140] = [
+    0x006E0478u32, 0x00800978u32, 0x00A602F8u32, 0x00B2037Au32, 0x00C007F9u32, 0x00E00279u32,
+    0x00EA0179u32, 0x00F001FFu32, 0x00F801F9u32, 0x010001F8u32, 0x010800F9u32, 0x010C0079u32,
+    0x010E0479u32, 0x01B003FFu32, 0x01C003FCu32, 0x01D003FCu32, 0x01E007FFu32, 0x020004FEu32,
+    0x021402F8u32, 0x02400CF8u32, 0x027402F8u32, 0x028013F8u32, 0x02D000F8u32, 0x02D402F8u32,
+    0x02E000FFu32, 0x02E400FFu32, 0x02E800FFu32, 0x02EC00FFu32, 0x02F003FDu32, 0x03000579u32,
+    0x03160278u32, 0x0320027Fu32, 0x032A017Fu32, 0x034000FFu32, 0x0344047Fu32, 0x036003FFu32,
+    0x037001FFu32, 0x037801FFu32, 0x0380027Fu32, 0x03920178u32, 0x03E007F8u32, 0x058002F8u32,
+    0x059003F8u32, 0x05A00178u32, 0x05A6027Fu32, 0x05B002F8u32, 0x14A009F8u32, 0x1500017Fu32,
     0x150801F9u32, 0x151002FFu32, 0x1520017Fu32, 0x1526017Fu32, 0x153002FFu32, 0x153C00FEu32,
-    0x154002FFu32, 0x154C00FEu32, 0x155002FFu32, 0x155C08FFu32, 0x1F63A192u32, 0x1F6A1D79u32,
-    0x210800F8u32, 0x212000F8u32, 0x214002FFu32, 0x215801F9u32, 0x216001F8u32, 0x21800278u32,
-    0x21A001F9u32, 0x21E601F9u32, 0x220003FFu32, 0x2210027Fu32, 0x2220027Fu32, 0x223002FFu32,
-    0x226003FFu32, 0x228003FFu32, 0x22B003FFu32, 0x22C002FFu32, 0x3D2002F9u32,
+    0x154002FFu32, 0x154C00FEu32, 0x155002FFu32, 0x155C00FFu32, 0x15600178u32, 0x156E0278u32,
+    0x157801FFu32, 0x1F63A192u32, 0x1F6A1D79u32, 0x200007F8u32, 0x206600F8u32, 0x20800278u32,
+    0x208A0178u32, 0x20900178u32, 0x20960278u32, 0x20AE027Fu32, 0x20B801FFu32, 0x210800F8u32,
+    0x210C00F8u32, 0x21100178u32, 0x211C00F8u32, 0x212000F8u32, 0x214002FFu32, 0x214C00F8u32,
+    0x215000F8u32, 0x215801F9u32, 0x216001F8u32, 0x216800F8u32, 0x216C00F8u32, 0x21700179u32,
+    0x21800278u32, 0x21A001F9u32, 0x21A8027Fu32, 0x21D001FFu32, 0x21E0017Fu32, 0x21E601F9u32,
+    0x21EE01F9u32, 0x21F60179u32, 0x21FC00FFu32, 0x220003FFu32, 0x2210027Fu32, 0x2220027Fu32,
+    0x222A017Fu32, 0x223002FFu32, 0x2240027Fu32, 0x2250017Fu32, 0x2256027Fu32, 0x226003FFu32,
+    0x227003FFu32, 0x228003FFu32, 0x229002FFu32, 0x22B003FFu32, 0x22C002FFu32, 0x22D0027Fu32,
+    0x22E0027Fu32, 0x2300027Fu32, 0x232002FFu32, 0x233402FFu32, 0x2340027Fu32, 0x234A02FFu32,
+    0x237801FFu32, 0x2380037Fu32, 0x238E027Fu32, 0x23A002FFu32, 0x23AC027Fu32, 0x23DC00FFu32,
+    0x23E002FFu32, 0x24001FF8u32, 0x24800A78u32, 0x25F2037Fu32, 0x26001FFFu32, 0x268002FFu32,
+    0x2C2001FFu32, 0x2D4E02FFu32, 0x2D60047Fu32, 0x2DA801FFu32, 0x2DC802FFu32, 0x2DE004FFu32,
+    0x31600FFFu32, 0x378004FFu32, 0x3C20027Fu32, 0x3C52017Fu32, 0x3C5801FFu32, 0x3C9A017Fu32,
+    0x3CBA017Fu32, 0x3D2002F9u32,
 ]
-priv const OT_SCRIPT_V1: [u32; 59] = [
-    0x68656272u32, 0x61726162u32, 0x73797263u32, 0x61726162u32, 0x74686161u32, 0x6E6B6F20u32,
-    0x73616D72u32, 0x6D616E64u32, 0x73797263u32, 0x61726162u32, 0x73696E68u32, 0x74686169u32,
-    0x6C616F20u32, 0x74696274u32, 0x6D796D72u32, 0x74676C67u32, 0x68616E6Fu32, 0x62756864u32,
-    0x74616762u32, 0x6B686D72u32, 0x6D6F6E67u32, 0x6C696D62u32, 0x74616C65u32, 0x62756769u32,
-    0x6C616E61u32, 0x62616C69u32, 0x73756E64u32, 0x6261746Bu32, 0x6C657063u32, 0x73796C6Fu32,
+priv const OT_SCRIPT_V1: [u32; 140] = [
+    0x6772656Bu32, 0x6379726Cu32, 0x61726D6Eu32, 0x68656272u32, 0x61726162u32, 0x73797263u32,
+    0x61726162u32, 0x74686161u32, 0x6E6B6F20u32, 0x73616D72u32, 0x6D616E64u32, 0x73797263u32,
+    0x61726162u32, 0x73696E68u32, 0x74686169u32, 0x6C616F20u32, 0x74696274u32, 0x6D796D72u32,
+    0x67656F72u32, 0x65746869u32, 0x63686572u32, 0x63616E73u32, 0x6F67616Du32, 0x72756E72u32,
+    0x74676C67u32, 0x68616E6Fu32, 0x62756864u32, 0x74616762u32, 0x6B686D72u32, 0x6D6F6E67u32,
+    0x63616E73u32, 0x6C696D62u32, 0x74616C65u32, 0x62756769u32, 0x6C616E61u32, 0x62616C69u32,
+    0x73756E64u32, 0x6261746Bu32, 0x6C657063u32, 0x67656F72u32, 0x6772656Bu32, 0x676C6167u32,
+    0x636F7074u32, 0x67656F72u32, 0x74666E67u32, 0x65746869u32, 0x76616920u32, 0x73796C6Fu32,
     0x70686167u32, 0x73617572u32, 0x6B616C69u32, 0x726A6E67u32, 0x6A617661u32, 0x6D796D72u32,
-    0x6368616Du32, 0x6D796D72u32, 0x74617674u32, 0x6D746569u32, 0x68656272u32, 0x61726162u32,
-    0x61726D69u32, 0x70686E78u32, 0x6B686172u32, 0x6D616E69u32, 0x61767374u32, 0x6F726B68u32,
-    0x726F6867u32, 0x736F6764u32, 0x62726168u32, 0x6B746869u32, 0x63616B6Du32, 0x73687264u32,
-    0x6772616Eu32, 0x6E657761u32, 0x73696464u32, 0x6D6F6469u32, 0x61646C6Du32,
+    0x6368616Du32, 0x6D796D72u32, 0x74617674u32, 0x6D746569u32, 0x65746869u32, 0x63686572u32,
+    0x6D746569u32, 0x68656272u32, 0x61726162u32, 0x6C696E62u32, 0x676F7468u32, 0x64737274u32,
+    0x73686177u32, 0x6F736D61u32, 0x6F736765u32, 0x76697468u32, 0x746F6472u32, 0x61726D69u32,
+    0x70616C6Du32, 0x6E626174u32, 0x68617472u32, 0x70686E78u32, 0x6B686172u32, 0x73617262u32,
+    0x6E617262u32, 0x6D616E69u32, 0x61767374u32, 0x70727469u32, 0x70686C69u32, 0x70686C70u32,
+    0x6F726B68u32, 0x726F6867u32, 0x67617261u32, 0x79657A69u32, 0x736F676Fu32, 0x736F6764u32,
+    0x6F756772u32, 0x63687273u32, 0x656C796Du32, 0x62726168u32, 0x6B746869u32, 0x63616B6Du32,
+    0x6D61686Au32, 0x73687264u32, 0x6B686F6Au32, 0x6D756C74u32, 0x73696E64u32, 0x6772616Eu32,
+    0x74757467u32, 0x6E657761u32, 0x74697268u32, 0x73696464u32, 0x6D6F6469u32, 0x74616B72u32,
+    0x61686F6Du32, 0x646F6772u32, 0x6469616Bu32, 0x6E616E64u32, 0x7A616E62u32, 0x736F796Fu32,
+    0x73756E75u32, 0x62686B73u32, 0x6D617263u32, 0x676F6E6Du32, 0x676F6E67u32, 0x6D616B61u32,
+    0x6B617769u32, 0x78737578u32, 0x78737578u32, 0x63706D6Eu32, 0x65677970u32, 0x65677970u32,
+    0x67756B68u32, 0x746E7361u32, 0x686D6E67u32, 0x6B726169u32, 0x6D656466u32, 0x706C7264u32,
+    0x6B697473u32, 0x6475706Cu32, 0x686D6E70u32, 0x746F746Fu32, 0x7763686Fu32, 0x6E61676Du32,
+    0x6F6E616Fu32, 0x61646C6Du32,
 ]
 
 // Map any Unicode codepoint -> (ot_v2_tag, ot_v1_tag, shaper_kind) per HarfBuzz hb-ot-tag.cc + hb-ot-shaper.hh
 @inline(never)
 priv fn ot_script_info(cp: u32) -> (u32, u32, u8) {
-    if cp < 0x0590u32 {
+    if cp < 0x0370u32 {
         return (0u32, 0x6C61746Eu32, SHAPER_DEFAULT)
     }
     if cp >= 0x0900u32 && cp <= 0x0D7Fu32 {
         let idx = ((cp - 0x0900u32) >> 7).to_u64()
         return (INDIC_V2_TAGS[idx], INDIC_V1_TAGS[idx], SHAPER_INDIC)
     }
+    if (cp >= 0x1100u32 && cp <= 0x11FFu32) || (cp >= 0xAC00u32 && cp <= 0xD7FFu32)
+        || (cp >= 0xA960u32 && cp <= 0xA97Fu32) || cp == 0x302Eu32 || cp == 0x302Fu32
+    {
+        return (0u32, 0x68616E67u32, SHAPER_HANGUL)
+    }
     let lo: u64 = 0u64
-    let hi: u64 = 59u64
+    let hi: u64 = 140u64
     while lo < hi {
         let mid = lo + ((hi - lo) >> 1)
         let e = OT_SCRIPT_RANGE[mid]
@@ -5601,20 +5696,20 @@ priv fn ot_script_info(cp: u32) -> (u32, u32, u8) {
 }
 
 // Sorted packed `(src << 12) | ((p1 - src + 32) << 6) | (p2 - src + 32)` two-part split-matra table.
-priv const OT_SPLIT_MATRA_TABLE: [u32; 42] = [
-    0x0094B4DCu32, 0x0094C49Cu32, 0x009CB713u32, 0x009CC6EBu32, 0x00B487EEu32, 0x00B4B713u32,
-    0x00B4C6EBu32, 0x00BCA714u32, 0x00BCB713u32, 0x00BCC6ABu32, 0x00C487AEu32, 0x00CC07F5u32,
-    0x00CC77EEu32, 0x00CC87AEu32, 0x00CCA718u32, 0x00CCB7EAu32, 0x00D4A714u32, 0x00D4B713u32,
-    0x00D4C6ABu32, 0x00DDA7D0u32, 0x00DDC753u32, 0x00DDD7CDu32, 0x00DDE6E1u32, 0x00F7379Fu32,
-    0x00F7571Fu32, 0x00F8141Fu32, 0x017BE8E0u32, 0x017BF8A0u32, 0x017C0860u32, 0x017C4760u32,
-    0x017C5720u32, 0x01B3B7DAu32, 0x01B3D7D8u32, 0x01B40795u32, 0x01B41794u32, 0x01B437D2u32,
-    0x1112E8D9u32, 0x1112F8D8u32, 0x1134B713u32, 0x1134C6EBu32, 0x115BA795u32, 0x115BB794u32,
+priv const OT_SPLIT_MATRA_TABLE: [u32; 49] = [
+    0x0094B4DCu32, 0x0094C49Cu32, 0x009CB713u32, 0x009CC6EBu32, 0x00B487EEu32, 0x00B4B713u32, 0x00B4C6EBu32, 0x00BCA714u32,
+    0x00BCB713u32, 0x00BCC6ABu32, 0x00C487AEu32, 0x00CC07F5u32, 0x00CC77EEu32, 0x00CC87AEu32, 0x00CCA718u32, 0x00CCB7EAu32,
+    0x00D4A714u32, 0x00D4B713u32, 0x00D4C6ABu32, 0x00DDA7D0u32, 0x00DDC753u32, 0x00DDD7CDu32, 0x00DDE6E1u32, 0x00F7379Fu32,
+    0x00F7571Fu32, 0x00F8141Fu32, 0x017BE8E0u32, 0x017BF8A0u32, 0x017C0860u32, 0x017C4760u32, 0x017C5720u32, 0x01B3B7DAu32,
+    0x01B3D7D8u32, 0x01B40795u32, 0x01B41794u32, 0x01B437D2u32, 0x1112E8D9u32, 0x1112F8D8u32, 0x1134B713u32, 0x1134C6EBu32,
+    0x113C575Du32, 0x113C76D1u32, 0x113C86A1u32, 0x114BB79Fu32, 0x114BC754u32, 0x114BE6DFu32, 0x115BA795u32, 0x115BB794u32,
+    0x11938758u32,
 ]
 
 @inline(never)
 priv fn ot_split_matra(cp: u32) -> (u32, u32) {
     let lo: u64 = 0u64
-    let hi: u64 = 42u64
+    let hi: u64 = 49u64
     while lo < hi {
         let mid = lo + ((hi - lo) >> 1)
         let e = OT_SPLIT_MATRA_TABLE[mid]
@@ -5738,9 +5833,9 @@ priv const OT_FEATS_KHMR_PRES: [u32; 6] = [
 priv const OT_FEATS_USE_MID: [u32; 7] = [
     0x726B7266u32, 0x61627666u32, 0x626C7766u32, 0x68616C66u32, 0x70737466u32, 0x76617475u32, 0x636A6374u32,
 ]
-priv const OT_FEATS_USE_PRES: [u32; 9] = [
+priv const OT_FEATS_USE_PRES: [u32; 10] = [
     0x61627673u32, 0x626C7773u32, 0x68616C6Eu32, 0x70726573u32, 0x70737473u32,
-    0x726C6967u32, 0x6C696761u32, 0x63616C74u32, 0x636C6967u32,
+    0x726C6967u32, 0x72636C74u32, 0x6C696761u32, 0x63616C74u32, 0x636C6967u32,
 ]
 priv const OT_FEATS_JOIN_TAGS: [u32; 7] = [
     0x69736F6Cu32, 0x66696E61u32, 0x66696E32u32, 0x66696E33u32, 0x6D656469u32, 0x6D656432u32, 0x696E6974u32,
@@ -6211,44 +6306,61 @@ priv fn font_shape_myanmar_cluster(
     ot_cluster_finish(ttf, b, gdef_off, gdef_end, cps, c_start, c_end, track_src, true, mut cl, mut out)
 }
 
-priv const USE_VPRE_LIST: [u32; 26] = [
-    0x0DD9u32, 0x0DDBu32, 0x0F3Fu32, 0x1A19u32, 0x1A55u32, 0x1B3Eu32, 0x1B3Fu32, 0x1BA6u32,
-    0x1C34u32, 0x1C35u32, 0xA9BAu32, 0xA9BBu32, 0xAA2Fu32, 0xAA30u32, 0xAA34u32, 0xAAEBu32,
-    0xAAEEu32, 0x110B1u32, 0x1112Cu32, 0x111B4u32, 0x11347u32, 0x11348u32, 0x11436u32,
-    0x115B0u32, 0x115B8u32, 0x115B9u32,
+priv const USE_VPRE_RANGES: [u32; 39] = [
+    0x000DD905u32, 0x000F3F00u32, 0x001A1900u32, 0x001A6E04u32, 0x001B3E03u32, 0x001BA600u32, 0x001C2702u32, 0x001C3401u32,
+    0x00A9BA01u32, 0x00AA2F01u32, 0x00AAEB00u32, 0x00AAEE00u32, 0x0110B100u32, 0x01112C00u32, 0x0111B400u32, 0x0111CE00u32,
+    0x0112E100u32, 0x01134701u32, 0x01134B01u32, 0x0113C200u32, 0x0113C500u32, 0x0113C701u32, 0x01143600u32, 0x0114B100u32,
+    0x0114B900u32, 0x0114BB01u32, 0x0114BE00u32, 0x0115B000u32, 0x0115B803u32, 0x0116AE00u32, 0x01172600u32, 0x01182D00u32,
+    0x01193500u32, 0x01193701u32, 0x0119D200u32, 0x0119E400u32, 0x011CB100u32, 0x011EF500u32, 0x011F3E01u32,
 ]
-priv const USE_HALANT_LIST: [u32; 17] = [
-    0x0DCAu32, 0x1A60u32, 0x1B44u32, 0x1BABu32, 0xA806u32, 0xA8C4u32, 0xA9C0u32, 0xAAF6u32,
-    0x10A3Fu32, 0x11046u32, 0x110B9u32, 0x11133u32, 0x111C0u32, 0x1134Du32, 0x11442u32,
-    0x115BFu32, 0x1163Fu32,
+priv const USE_HALANT_RANGES: [u32; 31] = [
+    0x000DCA00u32, 0x001A6000u32, 0x001B4400u32, 0x001BAB00u32, 0x002D7F00u32, 0x00A80600u32, 0x00A8C400u32, 0x00A9C000u32,
+    0x00AAF600u32, 0x010A3F00u32, 0x01104600u32, 0x0110B900u32, 0x01113300u32, 0x0111C000u32, 0x01123500u32, 0x01134D00u32,
+    0x0113D000u32, 0x01144200u32, 0x0114C200u32, 0x0115BF00u32, 0x01163F00u32, 0x0116B600u32, 0x01183900u32, 0x01193E00u32,
+    0x0119E000u32, 0x011A4700u32, 0x011A9900u32, 0x011C3F00u32, 0x011D4500u32, 0x011D9700u32, 0x011F4200u32,
+]
+priv const USE_REPHA_RANGES: [u32; 6] = [
+    0x0111C201u32, 0x0113D100u32, 0x01193F00u32, 0x01194100u32, 0x011D4600u32, 0x011F0200u32,
+]
+priv const USE_MARK_RANGES: [u32; 136] = [
+    0x000D8102u32, 0x000DCF02u32, 0x000DD807u32, 0x000DF201u32, 0x000F3E01u32, 0x00171500u32, 0x00173400u32, 0x00192303u32,
+    0x00192902u32, 0x00193001u32, 0x00193305u32, 0x0019C801u32, 0x001A1901u32, 0x001A5500u32, 0x001A5700u32, 0x001A6100u32,
+    0x001A6301u32, 0x001A6D05u32, 0x001B0400u32, 0x001B3500u32, 0x001B3B00u32, 0x001B3D04u32, 0x001B4300u32, 0x001B8200u32,
+    0x001BA100u32, 0x001BA601u32, 0x001BAA00u32, 0x001BE700u32, 0x001BEA02u32, 0x001BEE00u32, 0x001BF201u32, 0x001C2407u32,
+    0x001C3401u32, 0x001CD002u32, 0x001CD414u32, 0x001CED00u32, 0x001CF700u32, 0x00207400u32, 0x00208202u32, 0x00A82301u32,
+    0x00A82700u32, 0x00A88001u32, 0x00A8B40Fu32, 0x00A95201u32, 0x00A98300u32, 0x00A9B401u32, 0x00A9BA01u32, 0x00A9BE01u32,
+    0x00AA2F01u32, 0x00AA3301u32, 0x00AA4D00u32, 0x00AAEB00u32, 0x00AAEE01u32, 0x00AAF500u32, 0x00ABE301u32, 0x00ABE601u32,
+    0x00ABE901u32, 0x00ABEC00u32, 0x01100000u32, 0x01100200u32, 0x01108200u32, 0x0110B002u32, 0x0110B701u32, 0x01112C00u32,
+    0x01114501u32, 0x01118200u32, 0x0111B302u32, 0x0111BF00u32, 0x0111CE00u32, 0x01122C02u32, 0x01123201u32, 0x0112E002u32,
+    0x01130201u32, 0x01133E01u32, 0x01134103u32, 0x01134701u32, 0x01134B01u32, 0x01135700u32, 0x01136201u32, 0x0113B802u32,
+    0x0113C200u32, 0x0113C500u32, 0x0113C703u32, 0x0113CC01u32, 0x0113CF00u32, 0x01143502u32, 0x01144001u32, 0x01144500u32,
+    0x0114B002u32, 0x0114B900u32, 0x0114BB03u32, 0x0114C100u32, 0x0115AF02u32, 0x0115B803u32, 0x0115BE00u32, 0x01163002u32,
+    0x01163B01u32, 0x01163E00u32, 0x0116AC00u32, 0x0116AE01u32, 0x01171E00u32, 0x01172001u32, 0x01172600u32, 0x01182C02u32,
+    0x01183800u32, 0x01193005u32, 0x01193701u32, 0x01193D00u32, 0x01194000u32, 0x01194200u32, 0x0119D102u32, 0x0119DC03u32,
+    0x0119E400u32, 0x011A3900u32, 0x011A5701u32, 0x011A9700u32, 0x011B6100u32, 0x011B6500u32, 0x011B6700u32, 0x011C2F00u32,
+    0x011C3E00u32, 0x011CA900u32, 0x011CB100u32, 0x011CB400u32, 0x011D8A04u32, 0x011D9301u32, 0x011D9600u32, 0x011EF501u32,
+    0x011F0300u32, 0x011F3401u32, 0x011F3E01u32, 0x011F4100u32, 0x01612A02u32, 0x016D4002u32, 0x016D6B01u32, 0x016F5136u32,
 ]
 
 priv fn use_is_vpre(cp: u32) -> bool {
-    (cp >= 0x1A6Eu32 && cp <= 0x1A72u32) || (cp >= 0x1C27u32 && cp <= 0x1C29u32) || ot_u32_has(USE_VPRE_LIST, cp)
+    text_cp_in_packed_ranges(USE_VPRE_RANGES, cp)
 }
 
 priv fn use_is_halant(cp: u32) -> bool {
-    ot_u32_has(USE_HALANT_LIST, cp)
+    text_cp_in_packed_ranges(USE_HALANT_RANGES, cp)
+}
+
+priv fn use_is_repha(cp: u32) -> bool {
+    text_cp_in_packed_ranges(USE_REPHA_RANGES, cp)
+}
+
+priv fn use_is_cs(cp: u32) -> bool {
+    (cp >= 0x11A84u32 && cp <= 0x11A89u32) || cp == 0x11A3Au32 || cp == 0x1CF5u32 || cp == 0x1CF6u32
+        || cp == 0x11003u32 || cp == 0x11004u32 || cp == 0x11460u32 || cp == 0x11461u32
 }
 
 priv fn use_is_mark_or_mod(cp: u32) -> bool {
-    text_is_combining_mark(cp) || use_is_vpre(cp) || use_is_halant(cp)
-        || (cp >= 0x0DCFu32 && cp <= 0x0DDFu32) || cp == 0x0DF2u32 || cp == 0x0DF3u32 // Sinhala matras
-        || (cp >= 0x0F71u32 && cp <= 0x0FBCu32) // Tibetan vowels & subjoined consonants
-        || (cp >= 0x1A55u32 && cp <= 0x1A7Fu32) // Tai Tham medials & vowels
-        || (cp >= 0x1B34u32 && cp <= 0x1B44u32) // Balinese matras
-        || (cp >= 0x1BA1u32 && cp <= 0x1BADu32) // Sundanese medials & vowels
-        || (cp >= 0x1BE6u32 && cp <= 0x1BF3u32) // Batak marks
-        || (cp >= 0x1C24u32 && cp <= 0x1C37u32) // Lepcha subjoined & vowels
-        || (cp >= 0xA9B3u32 && cp <= 0xA9C0u32) // Javanese marks
-        || (cp >= 0xAA29u32 && cp <= 0xAA4Du32) // Cham vowels & finals
-        || (cp >= 0x11038u32 && cp <= 0x11046u32) // Brahmi vowels
-        || (cp >= 0x11127u32 && cp <= 0x11134u32) // Chakma vowels
-        || (cp >= 0x111B3u32 && cp <= 0x111C0u32) // Sharada vowels
-        || (cp >= 0x1133Cu32 && cp <= 0x11357u32) // Grantha vowels
-        || (cp >= 0x11435u32 && cp <= 0x11446u32) // Newa vowels
-        || (cp >= 0x115AFu32 && cp <= 0x115C0u32) // Siddham vowels
-        || (cp >= 0x11630u32 && cp <= 0x11640u32) // Modi vowels
+    text_is_combining_mark(cp) || use_is_halant(cp) || text_cp_in_packed_ranges(USE_MARK_RANGES, cp)
 }
 
 @inline(never)
@@ -6264,9 +6376,9 @@ priv fn font_shape_use_cluster(
     c_end: u64,
     script_tag: u32,
     mut out: Vec<ShapedGlyphItem>,
-) {
+) -> bool {
     let (cl, track_src) = ot_cluster_init(ttf, cps, c_start, c_end)
-    if cl.is_empty() { return }
+    if cl.is_empty() { return false }
     let (stag, _) = ot_resolve_script_tag(b, gsub_off, gsub_end, 0u32, script_tag)
     let is_dflt_fb = stag == 0x44464C54u32 && script_tag != 0x44464C54u32
     if is_dflt_fb {
@@ -6279,7 +6391,7 @@ priv fn font_shape_use_cluster(
         if gsub_off != 0 {
             let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, stag, OT_FEATS_PRE4, 0u8, mut cl)
             if cl.len() >= 2 {
-                let lim = if cl.len() < 3 { cl.len() } else { 3u64 }
+                let lim = if use_is_repha(cl[0].to_uni_cp) { 1u64 } else if cl.len() < 3 { cl.len() } else { 3u64 }
                 let g0_before = cl[0].orig_gid
                 let len_before = cl.len()
                 for k in 0..lim { cl[k].feat_mask = 1u8 }
@@ -6304,7 +6416,7 @@ priv fn font_shape_use_cluster(
             let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, stag, OT_FEATS_USE_MID, 0u8, mut cl)
         }
 
-        if cl.len() > 1 && (cl[0].feat_mask == 9u8 || cl[0].to_uni_cp == 0x111C2u32 || cl[0].to_uni_cp == 0x111C3u32) {
+        if cl.len() > 1 && (cl[0].feat_mask == 9u8 || (cl[0].feat_mask != 8u8 && use_is_repha(cl[0].to_uni_cp))) {
             let dest = cl.len() - 1
             for k in 1..cl.len() {
                 if use_is_mark_or_mod(cl[k].to_uni_cp) { dest = k - 1; break }
@@ -6329,16 +6441,164 @@ priv fn font_shape_use_cluster(
         }
     }
 
-    let cw: u64 = 0
-    for cr in 0..cl.len() {
-        if !is_format_ignorable_cp(cl[cr].to_uni_cp) { cl[cw] = cl[cr]; cw += 1 }
-    }
-    cl.truncate(cw)
+    ot_cluster_finish(ttf, b, gdef_off, gdef_end, cps, c_start, c_end, track_src, true, mut cl, mut out)
+    !is_dflt_fb
+}
 
-    if !is_dflt_fb && gsub_off != 0 {
-        let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, stag, OT_FEATS_USE_PRES, 0u8, mut cl)
+// 7th HarfBuzz Shaper: Hangul Jamo & Old Korean (hb-ot-shaper-hangul.cc)
+priv fn hangul_is_l(u: u32) -> bool { (u >= 0x1100u32 && u <= 0x115Fu32) || (u >= 0xA960u32 && u <= 0xA97Cu32) }
+priv fn hangul_is_v(u: u32) -> bool { (u >= 0x1160u32 && u <= 0x11A7u32) || (u >= 0xD7B0u32 && u <= 0xD7C6u32) }
+priv fn hangul_is_t(u: u32) -> bool { (u >= 0x11A8u32 && u <= 0x11FFu32) || (u >= 0xD7CBu32 && u <= 0xD7FBu32) }
+
+@inline(never)
+priv fn font_shape_hangul_run(
+    ttf: ParsedTrueType,
+    b: [u8],
+    gsub_off: u64,
+    gsub_end: u64,
+    gdef_off: u64,
+    gdef_end: u64,
+    cps: [u32],
+    s_start: u64,
+    s_end: u64,
+    mut items: Vec<ShapedGlyphItem>,
+) {
+    let base_len = items.len()
+    let syl_start = base_len
+    let syl_end = base_len
+    let idx = s_start
+    while idx < s_end {
+        let u = cps[idx]
+        if is_format_ignorable_cp(u) { idx += 1; continue }
+        if u == 0x302Eu32 || u == 0x302Fu32 {
+            let tgid = ttf_cmap_lookup(ttf, u)
+            let is_zw = tgid != 0u16 && ttf_glyph_advance_raw(ttf, tgid) == 0u16
+            if syl_start < syl_end && syl_end == items.len() {
+                vpush_shaped(mut items, ot_make_item(tgid, u, is_zw, 0u32, 0u32))
+                if !is_zw {
+                    let tone = items[syl_end]
+                    let q = syl_end
+                    while q > syl_start { items[q] = items[q - 1]; q -= 1 }
+                    items[syl_start] = tone
+                }
+            } else {
+                let dcg = ttf_cmap_lookup(ttf, 0x25CCu32)
+                if dcg != 0u16 {
+                    if !is_zw {
+                        vpush_shaped(mut items, ot_make_item(tgid, u, false, 0u32, 0u32))
+                        vpush_shaped(mut items, ot_make_item(dcg, 0x25CCu32, false, 0u32, 0u32))
+                    } else {
+                        vpush_shaped(mut items, ot_make_item(dcg, 0x25CCu32, false, 0u32, 0u32))
+                        vpush_shaped(mut items, ot_make_item(tgid, u, true, 0u32, 0u32))
+                    }
+                } else {
+                    vpush_shaped(mut items, ot_make_item(tgid, u, is_zw, 0u32, 0u32))
+                }
+            }
+            syl_start = items.len()
+            syl_end = syl_start
+            idx += 1
+            continue
+        }
+        syl_start = items.len()
+        if hangul_is_l(u) && idx + 1 < s_end && hangul_is_v(cps[idx + 1]) {
+            let v = cps[idx + 1]
+            let t = if idx + 2 < s_end && hangul_is_t(cps[idx + 2]) { cps[idx + 2] } else { 0u32 }
+            let adv_n: u64 = if t != 0u32 { 3u64 } else { 2u64 }
+            if u <= 0x1112u32 && v >= 0x1161u32 && v <= 0x1175u32 && (t == 0u32 || (t >= 0x11A8u32 && t <= 0x11C2u32)) {
+                let ti = if t != 0u32 { t - 0x11A7u32 } else { 0u32 }
+                let s = 0xAC00u32 + (u - 0x1100u32) * 588u32 + (v - 0x1161u32) * 28u32 + ti
+                let sgid = ttf_cmap_lookup(ttf, s)
+                if sgid != 0u16 {
+                    vpush_shaped(mut items, ot_make_item(sgid, s, false, 0u32, 0u32))
+                    syl_end = syl_start + 1
+                    idx += adv_n
+                    continue
+                }
+            }
+            let li = ot_make_item(ttf_cmap_lookup(ttf, u), u, false, 0u32, 0u32); li.feat_mask = 1u8
+            let vi = ot_make_item(ttf_cmap_lookup(ttf, v), v, false, 0u32, 0u32); vi.feat_mask = 2u8
+            vpush_shaped(mut items, li)
+            vpush_shaped(mut items, vi)
+            if t != 0u32 {
+                let t_it = ot_make_item(ttf_cmap_lookup(ttf, t), t, false, 0u32, 0u32); t_it.feat_mask = 3u8
+                vpush_shaped(mut items, t_it)
+            }
+            syl_end = items.len()
+            idx += adv_n
+            continue
+        }
+        if u >= 0xAC00u32 && u <= 0xD7A3u32 {
+            let sgid = ttf_cmap_lookup(ttf, u)
+            let has_g = sgid != 0u16
+            let si = u - 0xAC00u32
+            let lidx = si / 588u32
+            let nidx = si % 588u32
+            let vidx = nidx / 28u32
+            let tidx = nidx % 28u32
+            if tidx == 0u32 && idx + 1 < s_end && cps[idx + 1] >= 0x11A8u32 && cps[idx + 1] <= 0x11C2u32 {
+                let ns = u + (cps[idx + 1] - 0x11A7u32)
+                let nsg = ttf_cmap_lookup(ttf, ns)
+                if nsg != 0u16 {
+                    vpush_shaped(mut items, ot_make_item(nsg, ns, false, 0u32, 0u32))
+                    syl_end = syl_start + 1
+                    idx += 2
+                    continue
+                }
+            }
+            if !has_g || (tidx == 0u32 && idx + 1 < s_end && hangul_is_t(cps[idx + 1])) {
+                let dl = 0x1100u32 + lidx
+                let dv = 0x1161u32 + vidx
+                let dt = 0x11A7u32 + tidx
+                let gl = ttf_cmap_lookup(ttf, dl)
+                let gv = ttf_cmap_lookup(ttf, dv)
+                let gt = if tidx != 0u32 { ttf_cmap_lookup(ttf, dt) } else { 0u16 }
+                if gl != 0u16 && gv != 0u16 && (tidx == 0u32 || gt != 0u16) {
+                    let li = ot_make_item(gl, dl, false, 0u32, 0u32); li.feat_mask = 1u8
+                    let vi = ot_make_item(gv, dv, false, 0u32, 0u32); vi.feat_mask = 2u8
+                    vpush_shaped(mut items, li)
+                    vpush_shaped(mut items, vi)
+                    if tidx != 0u32 {
+                        let t_it = ot_make_item(gt, dt, false, 0u32, 0u32); t_it.feat_mask = 3u8
+                        vpush_shaped(mut items, t_it)
+                        syl_end = syl_start + 3
+                        idx += 1
+                    } else if has_g && idx + 1 < s_end && hangul_is_t(cps[idx + 1]) {
+                        let nt = cps[idx + 1]
+                        let t_it = ot_make_item(ttf_cmap_lookup(ttf, nt), nt, false, 0u32, 0u32); t_it.feat_mask = 3u8
+                        vpush_shaped(mut items, t_it)
+                        syl_end = syl_start + 3
+                        idx += 2
+                    } else {
+                        syl_end = syl_start + 2
+                        idx += 1
+                    }
+                    continue
+                }
+            }
+            vpush_shaped(mut items, ot_make_item(sgid, u, false, 0u32, 0u32))
+            if has_g { syl_end = syl_start + 1 }
+            idx += 1
+            continue
+        }
+        vpush_shaped(mut items, ot_make_item(ttf_cmap_lookup(ttf, u), u, text_is_combining_mark(u), 0u32, 0u32))
+        if u == 0x25CCu32 { syl_end = syl_start + 1 }
+        idx += 1
     }
-    ot_cluster_finish(ttf, b, gdef_off, gdef_end, cps, c_start, c_end, track_src, false, mut cl, mut out)
+    if gsub_off != 0 && items.len() > base_len {
+        let (stag, _) = ot_resolve_script_tag(b, gsub_off, gsub_end, 0u32, 0x68616E67u32)
+        let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, stag, OT_FEATS_LOCL_CCMP, 0u8, mut items)
+        let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, stag, [0x6C6A6D6Fu32], 1u8, mut items)
+        let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, stag, [0x766A6D6Fu32], 2u8, mut items)
+        let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, stag, [0x746A6D6Fu32], 3u8, mut items)
+        for k in base_len..items.len() {
+            if items[k].feat_mask == 0u8 { items[k].feat_mask = 4u8 }
+        }
+        let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, stag, [0x63616C74u32], 4u8, mut items)
+        for k in base_len..items.len() { items[k].feat_mask = 0u8 }
+        let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, stag, [0x726C6967u32, 0x6C696761u32, 0x636C6967u32], 0u8, mut items)
+        ot_sync_marks(ttf, b, gdef_off, gdef_end, mut items)
+    }
 }
 
 // Marker to_uni_cp: "this glyph stands for the letters in src_mask" (resolved to an interned
@@ -6667,7 +6927,7 @@ priv fn gpos_apply_lookup_at(
     mut ops_budget: u32,
     mut items: Vec<ShapedGlyphItem>,
 ) -> Option<u64> {
-    if depth > 8u8 || pos >= items.len() || ops_budget == 0u32 || lidx.to_u64() >= total_l { return .None }
+    if depth > 9u8 || pos >= items.len() || ops_budget == 0u32 || lidx.to_u64() >= total_l { return .None }
     let lo = ll_off + font_u16_be(b, ll_off + 2 + lidx.to_u64() * 2).to_u64()
     if lo + 6 > gpos_end { return .None }
     let ltype = font_u16_be(b, lo)
@@ -6848,6 +7108,7 @@ priv fn gpos_apply_pos_lookups(
     v2_tag: u32,
     v1_tag: u32,
     mut items: Vec<ShapedGlyphItem>,
+    apply_pair_adv: bool = false,
 ) {
     let gpos_off = ttf.gpos_offset.to_u64()
     let gpos_end = gpos_off + ttf.gpos_length.to_u64()
@@ -6859,10 +7120,15 @@ priv fn gpos_apply_pos_lookups(
     let total_l = font_u16_be(b, ll_off).to_u64()
     if total_l == 0 || ll_off + 2 + total_l * 2 > gpos_end { return }
     let (stag, _) = ot_resolve_script_tag(b, gpos_off, gpos_end, v2_tag, v1_tag)
+    let do_pair_adv = apply_pair_adv && stag != 0x44464C54u32
     let lookups = ot_collect_script_feat_lookups(b, gpos_off, gpos_end, stag, [0x64697374u32, 0x6B65726Eu32])
+    if do_pair_adv {
+        for k in 0..items.len() { items[k].feat_mask = items[k].feat_mask | 0x40u8 }
+    }
     if lookups.is_empty() { return }
     let scale = 1000.0 / ttf.units_per_em.to_f64()
     let ops_budget = ot_gsub_initial_budget(items.len(), lookups.len())
+    let start_depth: u8 = if do_pair_adv { 1u8 } else { 0u8 }
     for li in 0..lookups.len() {
         if ops_budget == 0u32 { break }
         let lidx = lookups[li]
@@ -6876,14 +7142,14 @@ priv fn gpos_apply_pos_lookups(
         let has_work = for si in 0..sc {
             let (eff, so) = ot_unwrap_ext(b, gpos_end, 9u16, lt, lo + font_u16_be(b, lo + 6 + si * 2).to_u64())
             if eff == 1u16 || eff == 7u16 || eff == 8u16 { break true }
-            if eff == 2u16 && so + 8 <= gpos_end && ((font_u16_be(b, so + 4) & 0x03u16) != 0u16 || font_u16_be(b, so + 6) != 0u16) {
+            if eff == 2u16 && so + 8 <= gpos_end && (do_pair_adv || (font_u16_be(b, so + 4) & 0x03u16) != 0u16 || font_u16_be(b, so + 6) != 0u16) {
                 break true
             }
         } else { false }
         if !has_work { continue }
         let pos: u64 = 0
         while pos < items.len() && ops_budget > 0u32 {
-            if gpos_apply_lookup_at(ttf, b, ll_off, total_l, gpos_end, gdef_off, gdef_end, lidx, pos, 0u8, scale, mut ops_budget, mut items) is .Some(np) {
+            if gpos_apply_lookup_at(ttf, b, ll_off, total_l, gpos_end, gdef_off, gdef_end, lidx, pos, start_depth, scale, mut ops_budget, mut items) is .Some(np) {
                 pos = if np > pos { np } else { pos + 1 }
             } else {
                 pos += 1
@@ -7548,6 +7814,7 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
             }
         } else {
             let has_complex_ltr = false
+            let has_hangul = false
             let has_thai_lao = false
             let thai_lao_tag = thai_tag
             let ltr_join_tag: u32 = 0u32
@@ -7556,12 +7823,14 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
             for k in 0..slen {
                 let cp = cps[span.start + k]
                 let (v2_t, v1_t, shp) = ot_script_info(cp)
-                if shp != SHAPER_DEFAULT && gpos_v1 == 0x44464C54u32 {
+                if v1_t != 0x44464C54u32 && v1_t != 0x6C61746Eu32 && gpos_v1 == 0x44464C54u32 {
                     gpos_v2 = v2_t
                     gpos_v1 = v1_t
                 }
                 if shp == SHAPER_INDIC || shp == SHAPER_KHMER || shp == SHAPER_MYANMAR || shp == SHAPER_USE {
                     has_complex_ltr = true
+                } else if shp == SHAPER_HANGUL {
+                    has_hangul = true
                 } else if shp == SHAPER_THAI_LAO {
                     has_thai_lao = true
                     thai_lao_tag = v1_t
@@ -7573,6 +7842,7 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
             if has_complex_ltr {
                 // Universal syllable segmentation & dispatch for Indic (9 scripts), Khmer, Myanmar, and USE
                 let has_myanmar = false
+                let use_pres_tag: u32 = 0u32
                 let k = span.start
                 while k < span.end {
                     let cp = cps[k]
@@ -7659,9 +7929,12 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
                         }
                     } else if shp == SHAPER_USE {
                         let ce = k + 1
+                        if (use_is_repha(cp) || use_is_cs(cp)) && ce < span.end && ot_script_info(cps[ce]).1 == v1_t && !use_is_mark_or_mod(cps[ce]) {
+                            ce += 1
+                        }
                         while ce < span.end {
                             let u = cps[ce]
-                            if use_is_halant(u) {
+                            if use_is_halant(u) || (u >= 0x13430u32 && u <= 0x1343Bu32) {
                                 let nxt = ce + 1
                                 if nxt < span.end && (cps[nxt] == 0x200Cu32 || cps[nxt] == 0x200Du32) { nxt += 1 }
                                 if nxt < span.end && ot_script_info(cps[nxt]).1 == v1_t && !use_is_mark_or_mod(cps[nxt]) {
@@ -7676,7 +7949,9 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
                                 break
                             }
                         }
-                        font_shape_use_cluster(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, cps.view_of(), k, ce, v1_t, mut items)
+                        if font_shape_use_cluster(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, cps.view_of(), k, ce, v1_t, mut items) {
+                            use_pres_tag = v1_t
+                        }
                         k = ce
                     } else if !is_format_ignorable_cp(cp) {
                         items.push(ShapedGlyphItem {
@@ -7695,6 +7970,10 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
                         k += 1
                     }
                 }
+                if use_pres_tag != 0u32 && gsub_off != 0 {
+                    let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, use_pres_tag, OT_FEATS_USE_PRES, 0u8, mut items)
+                    ot_sync_marks(ttf, b, gdef_off, gdef_end, mut items)
+                }
                 if has_myanmar && gsub_off != 0 {
                     let (mstag, m_old) = ot_resolve_script_tag(b, gsub_off, gsub_end, 0x6D796D32u32, 0x6D796D72u32)
                     if !m_old && mstag == 0x6D796D32u32 {
@@ -7702,6 +7981,8 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
                         ot_sync_marks(ttf, b, gdef_off, gdef_end, mut items)
                     }
                 }
+            } else if has_hangul {
+                font_shape_hangul_run(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, cps.view_of(), span.start, span.end, mut items)
             } else if ltr_join_tag != 0u32 {
                 // LTR ArabicJoining scripts (Mongolian, Phags-pa)
                 let forms = arabic_compute_forms(cps.view_of()[span.start..span.end])
@@ -7875,12 +8156,12 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
                 gpos_apply_cursive(ttf, b, gdef_off, gdef_end, ttf.gpos_curs_refs.view_of(), false, mut items)
             }
             if ttf.gpos_offset != 0u32 {
-                gpos_apply_pos_lookups(ttf, b, gdef_off, gdef_end, gpos_v2, gpos_v1, mut items)
+                gpos_apply_pos_lookups(ttf, b, gdef_off, gdef_end, gpos_v2, gpos_v1, mut items, has_complex_ltr)
             }
             if need_mark_pos {
                 gpos_apply_marks(ttf, b, gdef_off, gdef_end, ttf.gpos_mark_refs.view_of(), ttf.units_per_em, mut items)
             }
-            if has_complex_ltr {
+            if has_complex_ltr || has_hangul {
                 // HarfBuzz HB_OT_SHAPE_ZERO_WIDTH_MARKS_NONE (Indic/Khmer/USE):
                 // Spacing vowel signs (Mc) often have GDEF class 3 (Mark) with positive hmtx/GPOS advance
                 // (e.g. NotoSansTamil/Malayalam/Kannada/Telugu/Oriya/Sinhala/Grantha/TaiTham). Clear is_mark
@@ -7918,7 +8199,7 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
         let locl_ls = ttf_cjk_locl_lookups(ttf, lang_tag)
         if !locl_ls.is_empty() {
             for i in 0..out.len() {
-                if out[i].to_uni_cp >= 0x2E80u32 {
+                if out[i].to_uni_cp >= 0x0400u32 {
                     out[i].orig_gid = ttf_apply_single_subst_lookups(ttf, locl_ls.view_of(), out[i].orig_gid)
                 }
             }
@@ -7993,7 +8274,7 @@ priv fn font_measure_items(ttf: ParsedTrueType, items: [ShapedGlyphItem]) -> (f6
     let has_pg = false
     for i in 0..items.len() {
         if !items[i].is_mark {
-            if has_pg && has_k {
+            if has_pg && has_k && (prev_m & 0x40u8) == 0u8 {
                 let both_rtl = (prev_m & 0x80u8) != 0 && (items[i].feat_mask & 0x80u8) != 0
                     && (is_rtl_script_kern_cp(prev_cp) || is_rtl_script_kern_cp(items[i].to_uni_cp))
                 k1000 += if both_rtl {
@@ -8154,7 +8435,7 @@ pub fn FontRegistry.measure_text_mut(
     if font_id >= 14 && (font_id - 14).to_u64() < reg.ttfs.len() {
         let idx = (font_id - 14).to_u64()
         let allow_calt = ligatures.calt_enabled(letter_spacing)
-        if font_needs_complex_shaping(text) || ttf_text_needs_calt(reg.ttfs[idx].ttf, text, allow_calt) {
+        if font_needs_complex_shaping(text) || ttf_text_needs_calt(reg.ttfs[idx].ttf, text, allow_calt) || ttf_needs_hangul_decomp(reg.ttfs[idx].ttf, text) {
             let allow_liga = ligatures.enabled(letter_spacing)
             let tabular = ttf_numeric_active(reg.ttfs[idx].ttf, numeric)
             if allow_liga && allow_calt && lang_tag == 0u32 && !tabular && !reg.ttfs[idx].ttf.has_space_in_gsub {
@@ -8244,7 +8525,7 @@ pub fn FontRegistry.measure_text(
         let eff_sz = font_blink_effective_size(font_size)
         let tabular = ttf_numeric_active(entry.ttf, numeric)
         let allow_calt = ligatures.calt_enabled(letter_spacing)
-        if font_needs_complex_shaping(text) || ttf_text_needs_calt(entry.ttf, text, allow_calt) {
+        if font_needs_complex_shaping(text) || ttf_text_needs_calt(entry.ttf, text, allow_calt) || ttf_needs_hangul_decomp(entry.ttf, text) {
             let allow_liga = ligatures.enabled(letter_spacing)
             if allow_liga && allow_calt && lang_tag == 0u32 && !tabular && !entry.word_cache_slots.is_empty() {
                 if font_word_cache_lookup(entry, text, 0, str_len(text)) is .Some(si) {
@@ -8324,7 +8605,7 @@ pub fn FontRegistry.measure_text(
                 cur_gid = ttf_numeric_gid(entry.ttf, cp1, g1, numeric)
                 if cur_gid != g1 { cur_ascii = 0u8 }
             }
-            if !is_pa && !locl_ls.is_empty() && cp1 >= 0x2E80u32 {
+            if !is_pa && !locl_ls.is_empty() && cp1 >= 0x0400u32 {
                 cur_gid = ttf_apply_single_subst_lookups(entry.ttf, locl_ls.view_of(), cur_gid)
             }
             if has_prev && has_kern {
@@ -8728,10 +9009,12 @@ pub fn FontRegistry.shape_run_into(
                 }
             }
         }
+        let needs_cmplx = !did_fast_ascii && (needs_calt || font_needs_complex_shaping(text))
+        let needs_hd = !did_fast_ascii && !needs_cmplx && ttf_needs_hangul_decomp(reg.ttfs[idx].ttf, text)
         if did_fast_ascii {
             // Already shaped into TextRunPool with zero extra scans!
-        } else if needs_calt || font_needs_complex_shaping(text) {
-            actual_text = font_needs_actual_text(text)
+        } else if needs_cmplx || needs_hd {
+            actual_text = font_needs_actual_text(text) || needs_hd
             // S1 Pass 1 + Pass 2 (#358, #368):
             // - Pass 1 (pool.gid_chunks): contiguous visual-LTR baseline bases with empty-outline 0-advance
             //   mark GIDs (orig_gid = 0xFFFFu16). Intra-word PairPos kerns & silent MultipleSubst connectors
@@ -8781,7 +9064,7 @@ pub fn FontRegistry.shape_run_into(
                     continue
                 }
 
-                let pk: f64 = if has_prev_vis && has_kern {
+                let pk: f64 = if has_prev_vis && has_kern && (prev_vis_mask & 0x40u8) == 0u8 {
                     let both_rtl = (prev_vis_mask & 0x80u8) != 0 && (items[i].feat_mask & 0x80u8) != 0
                         && (is_rtl_script_kern_cp(prev_vis_cp) || is_rtl_script_kern_cp(items[i].to_uni_cp))
                     if both_rtl {
@@ -9052,7 +9335,7 @@ pub fn FontRegistry.shape_run_into(
                     cur_orig_gid = ttf_numeric_gid(reg.ttfs[idx].ttf, cp, g1, numeric)
                     if cur_orig_gid != g1 { cur_ascii = 0u8 }
                 }
-                if !is_pa && !locl_ls.is_empty() && cp >= 0x2E80u32 {
+                if !is_pa && !locl_ls.is_empty() && cp >= 0x0400u32 {
                     cur_orig_gid = ttf_apply_single_subst_lookups(reg.ttfs[idx].ttf, locl_ls.view_of(), cur_orig_gid)
                 }
                 if cur_orig_gid == 0u16 {

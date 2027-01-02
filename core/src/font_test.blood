@@ -5092,3 +5092,222 @@ test "myanmar blws runs across syllable boundaries so backtrack sees preceding c
     let my = font_shape_complex_ttf(ttf, "မန္တ", false)
     assert my.len() == 3 && my[0].orig_gid == 1u16 && my[1].orig_gid == 6u16 && my[2].orig_gid == 5u16
 }
+
+test "hangul jamo shaper composition, ljmo/vjmo/tjmo, tone reorder and calt isolation" {
+    assert font_needs_complex_shaping("\u{1112}\u{1161}\u{11AB}")
+    assert font_needs_actual_text("\u{1112}\u{1161}\u{11AB}")
+    assert font_needs_actual_text("가\u{302E}")
+    assert font_needs_complex_shaping("\u{A960}\u{1161}\u{11AB}")
+    assert font_needs_complex_shaping("\u{1100}\u{D7B0}\u{D7CB}")
+
+    // GSUB under 'hang': ljmo(L0: 1->11), vjmo(L1: 2->12), tjmo(L2: 3->13), calt(L3: 1->14, 7->15)
+    // GIDs: 1=L(1100), 2=V(1161), 3=T(11AB), 4=precomp(D55C 한), 5=L_hieuh(1112), 6=tone(302E, adv 250),
+    //       7=space(0020), 8=archL(1140), 9=archV(119E), 10=zw_tone(302F, adv 0), 11..15=substituted forms
+    let gsub = std.bytes.Bytes.new()
+    gsub.push_u32_be(0x0001_0000u32); gsub.push_u16_be(10u16); gsub.push_u16_be(36u16); gsub.push_u16_be(86u16)
+    // ScriptList @10 (26B): 'hang' @8 -> dls@4 -> [0,1,2,3]
+    gsub.push_u16_be(1u16); gsub.push_u32_be(0x68616E67u32); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(4u16); gsub.push_u16_be(0u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(0xFFFFu16); gsub.push_u16_be(4u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(2u16); gsub.push_u16_be(3u16)
+    assert gsub.len() == 36
+    // FeatureList @36 (50B): 0:'calt'->[3], 1:'ljmo'->[0], 2:'tjmo'->[2], 3:'vjmo'->[1]
+    gsub.push_u16_be(4u16)
+    gsub.push_u32_be(0x63616C74u32); gsub.push_u16_be(26u16)
+    gsub.push_u32_be(0x6C6A6D6Fu32); gsub.push_u16_be(32u16)
+    gsub.push_u32_be(0x746A6D6Fu32); gsub.push_u16_be(38u16)
+    gsub.push_u32_be(0x766A6D6Fu32); gsub.push_u16_be(44u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(3u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(0u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(2u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(1u16)
+    assert gsub.len() == 86
+    // LookupList @86: 4 SingleSubst lookups (L0: 1->11, 8->11; L1: 2->12, 9->12; L2: 3->13; L3: 1->14, 7->15)
+    let ll = gsub.len()
+    gsub.push_u16_be(4u16); gsub.push_u16_be(10u16); gsub.push_u16_be(36u16); gsub.push_u16_be(62u16); gsub.push_u16_be(82u16)
+    // L0 @10 (26B): Fmt2 [1, 8] -> [11, 11]
+    assert gsub.len() - ll == 10
+    gsub.push_u16_be(1u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(2u16); gsub.push_u16_be(10u16); gsub.push_u16_be(2u16); gsub.push_u16_be(11u16); gsub.push_u16_be(11u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(2u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    // L1 @36 (26B): Fmt2 [2, 9] -> [12, 12]
+    assert gsub.len() - ll == 36
+    gsub.push_u16_be(1u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(2u16); gsub.push_u16_be(10u16); gsub.push_u16_be(2u16); gsub.push_u16_be(12u16); gsub.push_u16_be(12u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(2u16); gsub.push_u16_be(2u16); gsub.push_u16_be(9u16)
+    // L2 @62 (20B): Fmt1 [3] -> +10 = 13
+    assert gsub.len() - ll == 62
+    gsub.push_u16_be(1u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(6u16); gsub.push_u16_be(10u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(1u16); gsub.push_u16_be(3u16)
+    // L3 @82 (26B): Fmt2 [1, 7] -> [14, 15] (calt: must affect space 7->15, MUST NOT affect jamo 1!)
+    assert gsub.len() - ll == 82
+    gsub.push_u16_be(1u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(2u16); gsub.push_u16_be(10u16); gsub.push_u16_be(2u16); gsub.push_u16_be(14u16); gsub.push_u16_be(15u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(2u16); gsub.push_u16_be(1u16); gsub.push_u16_be(7u16)
+
+    let raw = font_test_build_ot_ttf(
+        1000u16, [500u16, 920u16, 0u16, 0u16, 920u16, 920u16, 250u16, 224u16, 920u16, 0u16, 0u16, 920u16, 0u16, 0u16, 920u16, 280u16],
+        [
+            GlyphUnicodeEntry { gid: 7u16, codepoint: 0x0020u32 },
+            GlyphUnicodeEntry { gid: 1u16, codepoint: 0x1100u32 },
+            GlyphUnicodeEntry { gid: 5u16, codepoint: 0x1112u32 },
+            GlyphUnicodeEntry { gid: 8u16, codepoint: 0x1140u32 },
+            GlyphUnicodeEntry { gid: 2u16, codepoint: 0x1161u32 },
+            GlyphUnicodeEntry { gid: 9u16, codepoint: 0x119Eu32 },
+            GlyphUnicodeEntry { gid: 3u16, codepoint: 0x11ABu32 },
+            GlyphUnicodeEntry { gid: 6u16, codepoint: 0x302Eu32 },
+            GlyphUnicodeEntry { gid: 10u16, codepoint: 0x302Fu32 },
+            GlyphUnicodeEntry { gid: 4u16, codepoint: 0xD55Cu32 }, // 한
+        ],
+        [], gsub.into_vec().view_of(), [],
+    )
+    let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => { assert false; return } }
+
+    // 1. Modern NFD L+V+T -> composes to 한 (gid 4), non-zero-width tone 302E moves to syllable start, calt substitutes space 7->15!
+    let nfd = font_shape_complex_ttf(ttf, "\u{1112}\u{1161}\u{11AB}\u{302E} \u{1140}\u{119E}\u{11AB}\u{302F}", false)
+    assert nfd.len() == 7
+    assert nfd[0].orig_gid == 6u16  // tone 302E moved before 한!
+    assert nfd[1].orig_gid == 4u16  // composed 한
+    assert nfd[2].orig_gid == 15u16 // calt substituted space 7 -> 15
+    assert nfd[3].orig_gid == 11u16 // ljmo on archaic 1140
+    assert nfd[4].orig_gid == 12u16 // vjmo on archaic 119E
+    assert nfd[5].orig_gid == 13u16 // tjmo on 11AB
+    assert nfd[6].orig_gid == 10u16 // zero-width tone 302F stays after syllable!
+
+    // 2. Precomposed Hangul missing from font (가 U+AC00) decomposes into L+V -> ljmo(11) + vjmo(12), NOT calt(14)!
+    let decomp = font_shape_complex_ttf(ttf, "가", false)
+    assert decomp.len() == 2 && decomp[0].orig_gid == 11u16 && decomp[1].orig_gid == 12u16
+}
+
+test "all-scripts joining, use, split matras, alternate subst and cyrillic locl" {
+    // 1. Central Asian / Iranian RTL Joining types & LeftJoining (Chorasmian 10FCB, Manichaean 10ACD)
+    assert arabic_join_type(0x10F70u32) == ArabicJoinType.DualJoining  // Old Uyghur Aleph
+    assert arabic_join_type(0x10F74u32) == ArabicJoinType.RightJoining // Old Uyghur Waw
+    assert arabic_join_type(0x10F82u32) == ArabicJoinType.Transparent  // Old Uyghur combining dot
+    assert arabic_join_type(0x10FB0u32) == ArabicJoinType.DualJoining  // Chorasmian Aleph
+    assert arabic_join_type(0x10FB4u32) == ArabicJoinType.RightJoining // Chorasmian Daleth
+    assert arabic_join_type(0x10B80u32) == ArabicJoinType.DualJoining  // Psalter Pahlavi Aleph
+    assert arabic_join_type(0x10B81u32) == ArabicJoinType.RightJoining // Psalter Pahlavi Beth
+    assert arabic_join_type(0x10AC0u32) == ArabicJoinType.DualJoining  // Manichaean Aleph
+    assert arabic_join_type(0x10F30u32) == ArabicJoinType.DualJoining  // Sogdian Aleph
+    // Chorasmian LeftJoining 10FCB joins ONLY to following letter (Init), NOT previous!
+    let ch_f = arabic_compute_forms([0x10FB0u32, 0x10FCBu32, 0x10FB0u32])
+    assert ch_f[0] == ArabicForm.Isol && ch_f[1] == ArabicForm.Init && ch_f[2] == ArabicForm.Fina
+
+    // 2. Newly added USE scripts enter complex shaping & actual_text, combining marks recognized
+    assert font_needs_complex_shaping("ⴱ\u{2D7F}ⵜ") && font_needs_actual_text("ⴱ\u{2D7F}ⵜ") // Tifinagh bi-consonant
+    assert font_needs_complex_shaping("\u{16F00}\u{16F54}\u{16F8F}") && font_needs_actual_text("\u{16F00}\u{16F54}\u{16F8F}") // Miao
+    assert font_needs_complex_shaping("\u{11F12}\u{11F3E}\u{11F2D}\u{11F42}\u{11F2E}") // Kawi
+    assert font_needs_complex_shaping("\u{1191D}\u{11938}") // Dives Akuru
+    assert font_needs_complex_shaping("\u{1148F}\u{114BC}") // Tirhuta
+    assert font_needs_complex_shaping("\u{1E4D0}\u{1E4EC}") // Nag Mundari
+    assert text_is_combining_mark(0x2D7Fu32) && text_is_combining_mark(0x10F82u32) && text_is_combining_mark(0x114C2u32)
+    assert text_is_combining_mark(0x11F42u32) && text_is_combining_mark(0x16F8Fu32) && text_is_combining_mark(0x1E4ECu32)
+
+    // 3. Dedicated Default script tags & Cyrillic locl (BGR / SRB / MKD)
+    assert font_ot_lang_tag("bg") == 0x42475220u32
+    assert font_ot_lang_tag("bg-BG") == 0x42475220u32
+    assert font_ot_lang_tag("sr") == 0x53524220u32
+    assert font_ot_lang_tag("sr-Cyrl") == 0x53524220u32
+    assert font_ot_lang_tag("mk-MK") == 0x4D4B4420u32
+    assert ot_script_info(0x03B1u32).1 == 0x6772656Bu32 // 'grek'
+    assert ot_script_info(0x0431u32).1 == 0x6379726Cu32 // 'cyrl'
+    assert ot_script_info(0x0531u32).1 == 0x61726D6Eu32 // 'armn'
+    assert ot_script_info(0x10D0u32).1 == 0x67656F72u32 // 'geor'
+    assert ot_script_info(0x1200u32).1 == 0x65746869u32 // 'ethi'
+    assert ot_script_info(0x10B60u32).1 == 0x70686C69u32 // 'phli'
+    assert ot_script_info(0x1148Fu32).1 == 0x74697268u32 // 'tirh'
+    assert ot_script_info(0x11F12u32).1 == 0x6B617769u32 // 'kawi'
+
+    // 4. Synthetic GSUB: 'cyrl' BGR/SRB locl + 'mani' fina Type 3 AlternateSubst + 'tirh'/'soyo' USE
+    let gsub = std.bytes.Bytes.new()
+    gsub.push_u32_be(0x0001_0000u32); gsub.push_u16_be(10u16); gsub.push_u16_be(86u16); gsub.push_u16_be(124u16)
+    // ScriptList @10 (76B): 'cyrl'@26 (32B), 'mani'@58 (12B), 'soyo'@70 (6B->dls=0), 'tirh'@70 (share empty!)
+    gsub.push_u16_be(4u16)
+    gsub.push_u32_be(0x6379726Cu32); gsub.push_u16_be(26u16)
+    gsub.push_u32_be(0x6D616E69u32); gsub.push_u16_be(58u16)
+    gsub.push_u32_be(0x736F796Fu32); gsub.push_u16_be(70u16)
+    gsub.push_u32_be(0x74697268u32); gsub.push_u16_be(70u16)
+    // 'cyrl' @10+26=36 (32B): dls=0, lcnt=2, BGR@16, SRB@24
+    assert gsub.len() == 36
+    gsub.push_u16_be(0u16); gsub.push_u16_be(2u16)
+    gsub.push_u32_be(0x42475220u32); gsub.push_u16_be(16u16)
+    gsub.push_u32_be(0x53524220u32); gsub.push_u16_be(24u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(0xFFFFu16); gsub.push_u16_be(1u16); gsub.push_u16_be(0u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(0xFFFFu16); gsub.push_u16_be(1u16); gsub.push_u16_be(1u16)
+    // 'mani' @10+58=68 (12B): dls=4, lcnt=0, dls=[2]
+    assert gsub.len() == 68
+    gsub.push_u16_be(4u16); gsub.push_u16_be(0u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(0xFFFFu16); gsub.push_u16_be(1u16); gsub.push_u16_be(2u16)
+    // 'soyo'/'tirh' @10+70=80 (6B): dls=0, lcnt=0, pad=0
+    assert gsub.len() == 80
+    gsub.push_u16_be(0u16); gsub.push_u16_be(0u16); gsub.push_u16_be(0u16)
+    // FeatureList @86 (36B): 0:'locl'->[0], 1:'locl'->[1], 2:'fina'->[2]
+    assert gsub.len() == 86
+    gsub.push_u16_be(3u16)
+    gsub.push_u32_be(0x6C6F636Cu32); gsub.push_u16_be(20u16)
+    gsub.push_u32_be(0x6C6F636Cu32); gsub.push_u16_be(26u16)
+    gsub.push_u32_be(0x66696E61u32); gsub.push_u16_be(32u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(0u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(1u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(2u16)
+    // LookupList @124: L0 SingleSubst 1->2, L1 SingleSubst 1->3, L2 AlternateSubst(Type 3!) 4->[5, 6]
+    let ll = gsub.len()
+    assert ll == 124
+    gsub.push_u16_be(3u16); gsub.push_u16_be(8u16); gsub.push_u16_be(28u16); gsub.push_u16_be(48u16)
+    // L0 @8 (20B): 1 -> +1 = 2
+    gsub.push_u16_be(1u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(6u16); gsub.push_u16_be(1u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(1u16); gsub.push_u16_be(1u16)
+    // L1 @28 (20B): 1 -> +2 = 3
+    gsub.push_u16_be(1u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(6u16); gsub.push_u16_be(2u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(1u16); gsub.push_u16_be(1u16)
+    // L2 @48 (28B): Type 3 AlternateSubst Fmt1: cov=[4], altSet0=[5, 6] -> picks 5!
+    assert gsub.len() - ll == 48
+    gsub.push_u16_be(3u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(8u16); gsub.push_u16_be(1u16); gsub.push_u16_be(14u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(1u16); gsub.push_u16_be(4u16) // cov @8 (6B)
+    gsub.push_u16_be(2u16); gsub.push_u16_be(5u16); gsub.push_u16_be(6u16) // altSet0 @14 (6B)
+
+    let raw = font_test_build_ot_ttf(
+        1000u16, [500u16, 600u16, 600u16, 600u16, 600u16, 600u16, 600u16, 600u16, 600u16, 300u16, 300u16, 600u16, 600u16],
+        [
+            GlyphUnicodeEntry { gid: 1u16, codepoint: 0x0431u32 },  // Cyrillic б
+            GlyphUnicodeEntry { gid: 4u16, codepoint: 0x10AC0u32 }, // Manichaean Aleph (dual)
+            GlyphUnicodeEntry { gid: 7u16, codepoint: 0x10AC5u32 }, // Manichaean Daleth (right)
+            GlyphUnicodeEntry { gid: 8u16, codepoint: 0x1148Fu32 }, // Tirhuta KA
+            GlyphUnicodeEntry { gid: 10u16, codepoint: 0x114B0u32 }, // Tirhuta AA
+            GlyphUnicodeEntry { gid: 9u16, codepoint: 0x114B9u32 }, // Tirhuta E (VPre)
+            GlyphUnicodeEntry { gid: 11u16, codepoint: 0x11A5Cu32 }, // Soyombo KA
+            GlyphUnicodeEntry { gid: 12u16, codepoint: 0x11A84u32 }, // Soyombo cluster-initial RA (CS)
+        ],
+        [], gsub.into_vec().view_of(), [],
+    )
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf_owned(FontInput { family: "WorldLocl", weight: 400, style: FontStyle.Normal, data: move raw })?
+    } catch { PdfError { .. } => { assert false; return } }
+
+    // Cyrillic locl: Russian default=1, Bulgarian(bg)=2, Serbian(sr)=3!
+    let r_ru = reg.shape_run(fid, "б", 12.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    let r_bg = reg.shape_run(fid, "б", 12.0, Color.black(), 0.0, 0.0, 0.0, 0.0, FontLigatures.Normal, FontNumeric.Normal, font_ot_lang_tag("bg"))
+    let r_sr = reg.shape_run(fid, "б", 12.0, Color.black(), 0.0, 0.0, 0.0, 0.0, FontLigatures.Normal, FontNumeric.Normal, font_ot_lang_tag("sr"))
+    let entry = reg.ttfs[(fid - 14).to_u64()]
+    assert entry.new_to_orig[r_ru.gids[0].to_u64()] == 1u16
+    assert entry.new_to_orig[r_bg.gids[0].to_u64()] == 2u16
+    assert entry.new_to_orig[r_sr.gids[0].to_u64()] == 3u16
+
+    // Manichaean RTL joining + GSUB Type 3 AlternateSubst fina: [10AC0(init), 10AC0(fina->5)] -> visual [5, 4]
+    let mani = font_shape_complex_ttf(entry.ttf, "\u{10AC0}\u{10AC0}", false)
+    assert mani.len() == 2 && mani[0].orig_gid == 5u16 && mani[1].orig_gid == 4u16
+
+    // Tirhuta split matra 114BC -> (114B9 VPre, 114B0) reorders 114B9 before KA (8): [9, 8, 10]
+    let tirh = font_shape_complex_ttf(entry.ttf, "\u{1148F}\u{114BC}", false)
+    assert tirh.len() == 3 && tirh[0].orig_gid == 9u16 && tirh[1].orig_gid == 8u16 && tirh[2].orig_gid == 10u16
+
+    // Soyombo cluster-initial RA (11A84) stays before KA (11A5C): [12, 11]
+    let soyo = font_shape_complex_ttf(entry.ttf, "\u{11A84}\u{11A5C}", false)
+    assert soyo.len() == 2 && soyo[0].orig_gid == 12u16 && soyo[1].orig_gid == 11u16
+}
