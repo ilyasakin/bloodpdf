@@ -173,9 +173,16 @@ priv fn warn_if_unembedded_fonts_used(fonts: FontRegistry, standard: PdfStandard
     }
 }
 
-priv fn engine_heading_level(role: str) -> u8 {
-    let idx = packed_str_idx(";H1;H2;H3;H4;H5;H6;", role)
-    if idx >= 0 { (idx + 1).to_u8() } else { 0u8 }
+priv fn engine_heading_level(role: TagRole) -> u8 {
+    match role {
+        TagRole.H1 => 1u8
+        TagRole.H2 => 2u8
+        TagRole.H3 => 3u8
+        TagRole.H4 => 4u8
+        TagRole.H5 => 5u8
+        TagRole.H6 => 6u8
+        _ => 0u8
+    }
 }
 
 priv fn warn_accessibility_issues(
@@ -204,7 +211,7 @@ priv fn warn_accessibility_issues(
     let skipped_h: bool = false
     for i in 1..tags.nodes.len() {
         let n = tags.nodes[i]
-        if str_eq(n.role, "Figure") && str_empty(n.alt) {
+        if n.role == TagRole.Figure && n.alt().is_empty() {
             missing_alt += 1u64
         }
         let hlvl = engine_heading_level(n.role)

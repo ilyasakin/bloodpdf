@@ -18,16 +18,16 @@ test "tags keep text on either side of an inline link in DOM order" {
     tags_test_append(mut tags, mut dom, 0u64)
     assert tags.lang == "en-GB"
     assert tags.nodes.len() == 9
-    assert tags.nodes[0].role == ""
-    assert tags.nodes[1].role == "Document" && tags.nodes[1].parent == 0
-    assert tags.nodes[2].role == "H2" && tags.nodes[2].parent == 1
-    assert tags.nodes[3].role == "Span" && tags.nodes[3].parent == 2
-    assert tags.nodes[4].role == "P" && tags.nodes[4].parent == 1
-    assert tags.nodes[5].role == "Span" && tags.nodes[5].parent == 4
-    assert tags.nodes[6].role == "Link" && tags.nodes[6].parent == 4
-    assert tags.nodes[6].lang == "fr"
-    assert tags.nodes[7].role == "Span" && tags.nodes[7].parent == 6
-    assert tags.nodes[8].role == "Span" && tags.nodes[8].parent == 4
+    assert tags.nodes[0].role == TagRole.None
+    assert tags.nodes[1].role == TagRole.Document && tags.nodes[1].parent == 0
+    assert tags.nodes[2].role == TagRole.H2 && tags.nodes[2].parent == 1
+    assert tags.nodes[3].role == TagRole.Span && tags.nodes[3].parent == 2
+    assert tags.nodes[4].role == TagRole.P && tags.nodes[4].parent == 1
+    assert tags.nodes[5].role == TagRole.Span && tags.nodes[5].parent == 4
+    assert tags.nodes[6].role == TagRole.Link && tags.nodes[6].parent == 4
+    assert tags.nodes[6].lang() == "fr"
+    assert tags.nodes[7].role == TagRole.Span && tags.nodes[7].parent == 6
+    assert tags.nodes[8].role == TagRole.Span && tags.nodes[8].parent == 4
     let p = dom_find_first_tag(dom, "p") ?? DOM_NONE
     assert dom.nodes[dom.first_child(p).to_u64()].pdf_tag_id == 5
     assert dom.nodes[dom.next_sibling(dom.first_child(p)).to_u64()].pdf_tag_id == 6
@@ -38,52 +38,52 @@ test "tags nest lists and preserve language on an inline wrapper" {
     let tags = TagTree.new()
     tags_test_append(mut tags, mut dom, 0u64)
     assert tags.lang.is_empty()
-    assert tags.nodes[2].role == "L"
-    assert tags.nodes[3].role == "LI" && tags.nodes[3].parent == 2
+    assert tags.nodes[2].role == TagRole.L
+    assert tags.nodes[3].role == TagRole.LI && tags.nodes[3].parent == 2
     let li = dom_find_first_tag(dom, "li") ?? DOM_NONE
     assert dom.nodes[li.to_u64()].pdf_tag_id == 4
-    assert tags.nodes[4].role == "Lbl" && tags.nodes[4].parent == 3
-    assert tags.nodes[5].role == "LBody" && tags.nodes[5].parent == 3
-    assert tags.nodes[6].role == "Span" && tags.nodes[6].parent == 5
-    assert tags.nodes[7].role == "L" && tags.nodes[7].parent == 5
-    assert tags.nodes[8].role == "LI" && tags.nodes[8].parent == 7
-    assert tags.nodes[9].role == "Lbl" && tags.nodes[9].parent == 8
-    assert tags.nodes[10].role == "LBody" && tags.nodes[10].parent == 8
-    assert tags.nodes[11].lang == "de" && tags.nodes[11].parent == 10
-    assert tags.nodes[12].role == "Span" && tags.nodes[12].parent == 11
+    assert tags.nodes[4].role == TagRole.Lbl && tags.nodes[4].parent == 3
+    assert tags.nodes[5].role == TagRole.LBody && tags.nodes[5].parent == 3
+    assert tags.nodes[6].role == TagRole.Span && tags.nodes[6].parent == 5
+    assert tags.nodes[7].role == TagRole.L && tags.nodes[7].parent == 5
+    assert tags.nodes[8].role == TagRole.LI && tags.nodes[8].parent == 7
+    assert tags.nodes[9].role == TagRole.Lbl && tags.nodes[9].parent == 8
+    assert tags.nodes[10].role == TagRole.LBody && tags.nodes[10].parent == 8
+    assert tags.nodes[11].lang() == "de" && tags.nodes[11].parent == 10
+    assert tags.nodes[12].role == TagRole.Span && tags.nodes[12].parent == 11
 }
 
 test "tags preserve header scope and cell spans across table sections" {
     let tags = tags_test_tree("<table><thead><tr><th scope='COL' colspan='2'>Group</th></tr></thead><tbody><tr><th scope='row' rowspan='0'>A</th><td>1</td></tr><tr><td>2</td></tr></tbody><tfoot><tr><th>Total</th><td>3</td></tr></tfoot></table>")
-    assert tags.nodes[2].role == "Table"
-    assert tags.nodes[3].role == "THead" && tags.nodes[3].parent == 2
-    assert tags.nodes[4].role == "TR" && tags.nodes[4].parent == 3
-    assert tags.nodes[5].role == "TH" && tags.nodes[5].parent == 4
-    assert tags.nodes[5].scope == "Column" && tags.nodes[5].col_span == 2
+    assert tags.nodes[2].role == TagRole.Table
+    assert tags.nodes[3].role == TagRole.THead && tags.nodes[3].parent == 2
+    assert tags.nodes[4].role == TagRole.TR && tags.nodes[4].parent == 3
+    assert tags.nodes[5].role == TagRole.TH && tags.nodes[5].parent == 4
+    assert tags.nodes[5].scope == TagScope.Column && tags.nodes[5].col_span == 2
     assert tags.nodes[6].repeat
-    assert tags.nodes[7].role == "TBody" && !tags.nodes[7].repeat
-    assert tags.nodes[9].scope == "Row" && tags.nodes[9].row_span == 2
-    assert tags.nodes[11].role == "TD" && !tags.nodes[12].repeat
-    assert tags.nodes[16].role == "TFoot"
-    assert tags.nodes[18].role == "TH" && tags.nodes[18].scope.is_empty()
+    assert tags.nodes[7].role == TagRole.TBody && !tags.nodes[7].repeat
+    assert tags.nodes[9].scope == TagScope.Row && tags.nodes[9].row_span == 2
+    assert tags.nodes[11].role == TagRole.TD && !tags.nodes[12].repeat
+    assert tags.nodes[16].role == TagRole.TFoot
+    assert tags.nodes[18].role == TagRole.TH && tags.nodes[18].scope == TagScope.None
     assert tags.nodes[19].repeat && tags.nodes[21].repeat
 }
 
 test "tags handle explicit row spans and ignore invalid table attributes" {
     let tags = tags_test_tree("<table><tbody><tr><th rowspan='2' scope='unknown'>A</th><td colspan='-1' rowspan='bad'>1</td></tr><tr><td>2</td></tr></tbody></table>")
-    assert tags.nodes[5].role == "TH" && tags.nodes[5].row_span == 2
-    assert tags.nodes[5].scope.is_empty()
-    assert tags.nodes[7].role == "TD" && tags.nodes[7].col_span == 1
+    assert tags.nodes[5].role == TagRole.TH && tags.nodes[5].row_span == 2
+    assert tags.nodes[5].scope == TagScope.None
+    assert tags.nodes[7].role == TagRole.TD && tags.nodes[7].col_span == 1
     assert tags.nodes[7].row_span == 1
 }
 
 test "tags use supplied figure descriptions and skip decorative images and SVG internals" {
     let tags = tags_test_tree("<img src='a' alt='Red &amp; blue'><img src='b' alt=''><img src='c'><svg><title>Plot</title><text>Axis</text></svg><svg aria-label='Chart'><title>Other</title></svg><svg role='presentation'><path/></svg><svg><path/></svg><svg><title> </title></svg>")
     assert tags.nodes.len() == 6
-    assert tags.nodes[2].role == "Figure" && tags.nodes[2].alt == "Red & blue"
-    assert tags.nodes[3].role == "Figure" && tags.nodes[3].alt.is_empty()
-    assert tags.nodes[4].role == "Figure" && tags.nodes[4].alt == "Plot"
-    assert tags.nodes[5].role == "Figure" && tags.nodes[5].alt == "Chart"
+    assert tags.nodes[2].role == TagRole.Figure && tags.nodes[2].alt() == "Red & blue"
+    assert tags.nodes[3].role == TagRole.Figure && tags.nodes[3].alt().is_empty()
+    assert tags.nodes[4].role == TagRole.Figure && tags.nodes[4].alt() == "Plot"
+    assert tags.nodes[5].role == TagRole.Figure && tags.nodes[5].alt() == "Chart"
 }
 
 test "tags exclude artifact subtrees and allow visible descendants of invisible wrappers" {
@@ -125,11 +125,11 @@ test "tags keep the table parent and append fresh IDs when the parser reuses row
     tags_test_append(mut tags, mut dom, start)
     assert tags.lang == "es" && tags.nodes.len() == 12
     assert tags.nodes[4].parent == 3 && tags.nodes[7].parent == 3
-    assert tags.nodes[10].role == "P" && tags.nodes[10].parent == 1
+    assert tags.nodes[10].role == TagRole.P && tags.nodes[10].parent == 1
 }
 
 test "inline styling preserves the reading order of separately painted decorations" {
     let tags = tags_test_tree("<p>Left<span> and right</span><s>removed</s>, <s>also removed</s>.</p>")
     assert tags.nodes.len() == 8
-    for i in 3..8u64 { assert tags.nodes[i].role == "Span" && tags.nodes[i].parent == 2 }
+    for i in 3..8u64 { assert tags.nodes[i].role == TagRole.Span && tags.nodes[i].parent == 2 }
 }

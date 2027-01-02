@@ -18164,9 +18164,11 @@ priv fn sess_scan_common_tag_bounds(sess: StreamingPaginatorSession, min_id: u32
 }
 
 priv fn tag_role_keep_for_audit(n: TagNode) -> bool {
-    if n.repeat || packed_str_has(";Link;H1;H2;H3;H4;H5;H6;", n.role) { return true }
-    if str_eq(n.role, "Figure") { return n.alt.is_empty() }
-    false
+    match n.role {
+        TagRole.Link | TagRole.H1 | TagRole.H2 | TagRole.H3 | TagRole.H4 | TagRole.H5 | TagRole.H6 => true
+        TagRole.Figure => n.repeat || n.alt().is_empty()
+        _ => n.repeat
+    }
 }
 
 @inline(never)
@@ -18176,7 +18178,7 @@ priv fn sess_init_tag_pin(sess: StreamingPaginatorSession, mut tags: TagTree, do
     for i in 0..lim {
         let tid = dom.nodes[i].pdf_tag_id
         if tid > max_pin { max_pin = tid }
-        if tid > 0u32 && tid.to_u64() < tags.nodes.len() && str_eq(tags.nodes[tid.to_u64()].role, "Lbl") {
+        if tid > 0u32 && tid.to_u64() < tags.nodes.len() && tags.nodes[tid.to_u64()].role == TagRole.Lbl {
             if tid + 1u32 > max_pin { max_pin = tid + 1u32 }
         }
     }

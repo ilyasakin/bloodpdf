@@ -2879,8 +2879,8 @@ test "actual_text emits valid combined MCID+ActualText in tagged PDF and respect
     // 2. Tagged PDF (PDF/UA-1): combined /Span << /MCID 0 /ActualText <FEFF...> >> BDC and /Artifact << /ActualText ... >> BDC
     let tags = TagTree.new()
     tags.nodes.push(TagNode {
-        parent: 1u32, role: "P", alt: "", lang: "", scope: ""
-        row_span: 1u32, col_span: 1u32, repeat: false
+        parent: 1u32, role: TagRole.P, text: .None, scope: TagScope.None
+        row_span: 1u32, col_span: 1u16, repeat: false
     })
     let cpage = CompressedPage {
         width: 300.0
