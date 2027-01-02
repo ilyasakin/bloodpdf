@@ -152,16 +152,8 @@ priv fn decode_data_uri_impl(id: u32, uri: str, allow_passthrough: bool) -> Data
     if !is_data_uri_prefix(trimmed) {
         fail PdfError { message: "URI does not start with data:" }
     }
-    let comma_idx: u64 = 0
-    let found_comma = for i in 5..trimmed.len() {
-        if trimmed.byte(i) == 44 { // ','
-            comma_idx = i
-            break true
-        }
-    } else {
-        false
-    }
-    if !found_comma {
+    let comma_idx = next_byte(trimmed, 5, ',')
+    if comma_idx == trimmed.len() {
         fail PdfError { message: "invalid data URI: missing comma separator" }
     }
 

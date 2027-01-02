@@ -155,51 +155,11 @@ priv fn css_strip_quotes(s: str) -> str {
     t
 }
 
-// A set of ASCII bytes, one bit for each: `low` has a byte's high half by its low half, `high` has the bit of each high
-// half. A lookup in both tells 16 bytes at a time whether they are in the set.
-@derive(Copy)
-priv struct CssByteSet {
-    low: [u8; 16]
-    high: [u8; 16]
-}
-
-priv fn css_byte_set(bytes: str) -> CssByteSet {
-    let set = CssByteSet { low: [0u8; 16], high: [1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] }
-    for i in 0..bytes.len() {
-        let b = str_byte(bytes, i)
-        set.low[(b & 15u8).to_u64()] = set.low[(b & 15u8).to_u64()] | (1u8 << (b >> 4u8))
-    }
-    set
-}
-
-priv const CSS_QUOTES: CssByteSet = css_byte_set("\"'\\")
-priv const CSS_BRACES: CssByteSet = css_byte_set("\"'\\{}")
-priv const CSS_BRACKETS: CssByteSet = css_byte_set("\"'\\()[]")
-priv const CSS_BRACKETS_AND_BLOCK: CssByteSet = css_byte_set("\"'\\()[]{")
-priv const CSS_BRACKETS_AND_SPACES: CssByteSet = css_byte_set("\"'\\()[] \t\n\r\u{c}")
-
-// Where the next byte is that is in `set` or is `also`, or the end.
-priv fn css_next_in(src: [u8], at: u64, set: CssByteSet, also: u8) -> u64 {
-    let i = at
-    let low = std.simd.u8x16.from_array(set.low)
-    let high = std.simd.u8x16.from_array(set.high)
-    let half = std.simd.u8x16.splat(15u8)
-    let more = std.simd.u8x16.splat(also)
-    let none = std.simd.u8x16.splat(0u8)
-    while i + 16 <= src.len() {
-        let v = std.simd.u8x16.load(src, i)
-        let in_set = std.simd.u8x16.swizzle(low, v & half) & std.simd.u8x16.swizzle(high, v >> 4u8)
-        let hits = (std.simd.boolx16.bitmask(in_set == none) ^ 0xFFFFu32) | std.simd.boolx16.bitmask(v == more)
-        if hits != 0 { return i + std.u32.trailing_zeros(hits).to_u64() }
-        i += 16
-    }
-    while i < src.len() {
-        let b = src[i]
-        if b == also || (set.low[(b & 15u8).to_u64()] & set.high[(b >> 4u8).to_u64()]) != 0 { break }
-        i += 1
-    }
-    i
-}
+priv const CSS_QUOTES: ByteSet = byte_set("\"'\\")
+priv const CSS_BRACES: ByteSet = byte_set("\"'\\{}")
+priv const CSS_BRACKETS: ByteSet = byte_set("\"'\\()[]")
+priv const CSS_BRACKETS_AND_BLOCK: ByteSet = byte_set("\"'\\()[]{")
+priv const CSS_BRACKETS_AND_SPACES: ByteSet = byte_set("\"'\\()[] \t\n\r\u{c}")
 
 // The end of the quoted string or the escape that starts at `at`, if one does.
 priv fn css_skip_quoted(src: [u8], at: u64) -> u64 {
@@ -208,7 +168,7 @@ priv fn css_skip_quoted(src: [u8], at: u64) -> u64 {
     if quote != '"' && quote != '\'' { return at }
     let i = at + 1
     while true {
-        i = css_next_in(src, i, CSS_QUOTES, quote)
+        i = next_in(src, i, CSS_QUOTES, quote)
         if i >= src.len() { return i }
         if src[i] == quote { return i + 1 }
         i = if src[i] == '\\' { std.num.min(i + 2, src.len()) } else { i + 1 }
@@ -217,10 +177,10 @@ priv fn css_skip_quoted(src: [u8], at: u64) -> u64 {
 }
 
 // As `css_next_in`, past strings and escapes.
-priv fn css_next_unquoted(src: [u8], at: u64, set: CssByteSet, also: u8) -> u64 {
+priv fn css_next_unquoted(src: [u8], at: u64, set: ByteSet, also: u8) -> u64 {
     let i = at
     while true {
-        i = css_next_in(src, i, set, also)
+        i = next_in(src, i, set, also)
         if i >= src.len() { return i }
         let after = css_skip_quoted(src, i)
         if after == i { return i }
@@ -255,7 +215,7 @@ priv fn css_strip_comments(input: str) -> str {
 }
 
 // Where the first byte is that is in `stops` or is `sep`, outside strings and brackets. `stops` always has those.
-priv fn css_scan_balanced(s: str, start: u64, stops: CssByteSet, sep: u8) -> u64 {
+priv fn css_scan_balanced(s: str, start: u64, stops: ByteSet, sep: u8) -> u64 {
     let src: [u8] = s
     let paren: i32 = 0
     let bracket: i32 = 0
@@ -328,21 +288,19 @@ priv fn css_split_ws_tokens(s: str) -> Vec<str> {
 // documents carry, and within a few units in the last place beyond. std.num.parse_f64 rounds
 // every number correctly, through arbitrary-precision arithmetic that weighs more than 10 KB
 // in the Wasm module.
+//
+// Gives the number that starts at `at`, and where it ends.
 @inline(never)
-priv fn css_parse_f64(s: str) -> Option<f64> {
-    let t = s.trim()
-    let n = t.len()
-    let i: u64 = 0
-    let neg = n > 0u64 && str_byte(t, 0u64) == '-'
-    if neg || (n > 0u64 && str_byte(t, 0u64) == '+') {
-        i = 1u64
-    }
+fn read_f64(src: [u8], at: u64) -> Option<(f64, u64)> {
+    let n = src.len()
+    let neg = at < n && src[at] == '-'
+    let i = if neg || (at < n && src[at] == '+') { at + 1 } else { at }
     let mantissa: u64 = 0
     let exp: i64 = 0
     let any_digit = false
     let after_point = false
     while i < n {
-        let b = str_byte(t, i)
+        let b = src[i]
         if b >= '0' && b <= '9' {
             any_digit = true
             if mantissa < 100000000000000000u64 {
@@ -358,28 +316,21 @@ priv fn css_parse_f64(s: str) -> Option<f64> {
         }
         i += 1u64
     }
-    if !any_digit {
-        return .None
-    }
-    if i < n && (str_byte(t, i) == 'e' || str_byte(t, i) == 'E') {
-        i += 1u64
-        let exp_neg = i < n && str_byte(t, i) == '-'
-        if exp_neg || (i < n && str_byte(t, i) == '+') {
-            i += 1u64
-        }
-        let digits_at = i
+    if !any_digit { return .None }
+    if i < n && (src[i] | 32u8) == 'e' {
+        let exp_neg = i + 1 < n && src[i + 1] == '-'
+        let digits_at = if exp_neg || (i + 1 < n && src[i + 1] == '+') { i + 2 } else { i + 1 }
+        let end = digits_at
         let e: i64 = 0
-        while i < n && str_byte(t, i) >= '0' && str_byte(t, i) <= '9' {
-            if e < 10000i64 { e = e * 10i64 + (str_byte(t, i) - '0').to_i64() }
-            i += 1u64
+        while end < n && src[end] >= '0' && src[end] <= '9' {
+            if e < 10000i64 { e = e * 10i64 + (src[end] - '0').to_i64() }
+            end += 1u64
         }
-        if i == digits_at {
-            return .None
+        // Without digits, the "e" is not part of the number.
+        if end > digits_at {
+            exp += if exp_neg { -e } else { e }
+            i = end
         }
-        exp += if exp_neg { -e } else { e }
-    }
-    if i < n {
-        return .None
     }
     let v = mantissa.to_f64()
     if mantissa > 0u64 && exp != 0i64 {
@@ -389,11 +340,16 @@ priv fn css_parse_f64(s: str) -> Option<f64> {
             scale = scale * 10.0
         }
         v = if exp < 0i64 { v / scale } else { v * scale }
-        if std.f64.is_infinite(v) {
-            return .None
-        }
+        if std.f64.is_infinite(v) { return .None }
     }
-    .Some(if neg { -v } else { v })
+    .Some((if neg { -v } else { v }, i))
+}
+
+@inline(never)
+priv fn css_parse_f64(s: str) -> Option<f64> {
+    let t: view str = s.trim_view()
+    let .Some((v, end)) = read_f64(t, 0) else { return .None }
+    if end == t.len() { .Some(v) } else { .None }
 }
 
 @inline(never)
@@ -2710,22 +2666,12 @@ priv fn css_kv_get(kv: [str], name: str) -> Option<str> {
 
 @inline(never)
 priv fn css_has_var_call(raw: str) -> bool {
-    let n = raw.len()
-    if n < 5 {
-        return false
-    }
-    let i: u64 = 0
-    while i + 4 <= n {
-        let b0 = str_byte(raw, i)
-        if b0 == 'v' || b0 == 'V' {
-            let b1 = str_byte(raw, i + 1)
-            let b2 = str_byte(raw, i + 2)
-            let b3 = str_byte(raw, i + 3)
-            if (b1 == 'a' || b1 == 'A') && (b2 == 'r' || b2 == 'R') && b3 == '(' {
-                return true
-            }
-        }
-        i += 1
+    let src: [u8] = raw
+    if src.len() < 5 { return false }
+    let i = next_byte(src, 3, '(')
+    while i < src.len() {
+        if std.bytes.eq_ignore_ascii_case(src, i - 3, i, "var") { return true }
+        i = next_byte(src, i + 1, '(')
     }
     false
 }

@@ -26,32 +26,6 @@ priv fn html_is_attr_name_end(b: u8) -> bool {
 }
 
 @inline(never)
-pub fn packed_str_idx(tbl: str, needle: str) -> i32 {
-    let klen = needle.len()
-    let tlen = tbl.len()
-    if klen == 0 || klen + 2 > tlen { return -1 }
-    // Borrowed bytes: `str.byte` looks up where the text lives on every call.
-    let t: [u8] = tbl
-    let n: [u8] = needle
-    let b0 = n[0]
-    let i: u64 = 1
-    let idx: i32 = 0
-    while i + klen < tlen {
-        if t[i] == b0 && t[i + klen] == ';' {
-            // A name never holds the separator, so it cannot match across two entries.
-            let eq = for k in 0..klen {
-                if t[i + k] != n[k] || n[k] == ';' { break false }
-            } else { true }
-            if eq { return idx }
-        }
-        while i < tlen && t[i] != ';' { i += 1 }
-        i += 1
-        idx += 1
-    }
-    -1
-}
-
-@inline(never)
 pub fn packed_str_has(tbl: str, needle: str) -> bool {
     packed_str_idx(tbl, needle) >= 0
 }
@@ -176,16 +150,8 @@ priv fn html_hex_val(b: u8) -> Option<u32> {
 }
 
 priv fn decode_html_entities_into(input: str, start: u64, end: u64, in_attr: bool, mut out: std.bytes.Bytes) {
-    let i: u64 = start
-    // Fast path: scan for '&' in [start..end)
-    let amp_pos = end
-    while i < end {
-        if str_byte(input, i) == '&' {
-            amp_pos = i
-            break
-        }
-        i += 1
-    }
+    let src: [u8] = input
+    let amp_pos = start + next_byte(src[start..end], 0, '&')
     if amp_pos == end {
         if end > start {
             let v: view str = input[start..end]
@@ -197,7 +163,7 @@ priv fn decode_html_entities_into(input: str, start: u64, end: u64, in_attr: boo
         let v: view str = input[start..amp_pos]
         b_str(mut out, v)
     }
-    i = amp_pos
+    let i = amp_pos
     while i < end {
         let b = str_byte(input, i)
         if b != '&' {
@@ -1124,25 +1090,19 @@ priv fn HtmlBuilder.handle_end_tag(mut b: HtmlBuilder, raw_tag: str) {
 }
 
 priv fn html_find_closing_raw_tag(input: str, start: u64, tag_lower: str) -> (u64, u64) {
-    let n = input.len()
+    let src: [u8] = input
+    let n = src.len()
     let tlen = tag_lower.len()
-    let i = start
+    let i = next_byte(src, start, '<')
     while i + 2 + tlen <= n {
-        if str_byte(input, i) == '<' && str_byte(input, i + 1) == '/' {
-            let candidate: view str = input[i + 2..i + 2 + tlen]
-            if std.text.eq_ignore_ascii_case(candidate, tag_lower) {
-                let after = i + 2 + tlen
-                if after == n || str_byte(input, after) == '>' || html_is_space(str_byte(input, after)) || str_byte(input, after) == '/' {
-                    let end_gt = after
-                    while end_gt < n && str_byte(input, end_gt) != '>' {
-                        end_gt += 1
-                    }
-                    let next_pos = if end_gt < n { end_gt + 1 } else { n }
-                    return (i, next_pos)
-                }
-            }
+        let after = i + 2 + tlen
+        if src[i + 1] == '/' && std.bytes.eq_ignore_ascii_case(src, i + 2, after, tag_lower)
+            && (after == n || src[after] == '>' || html_is_space(src[after]) || src[after] == '/')
+        {
+            let end_gt = next_byte(src, after, '>')
+            return (i, if end_gt < n { end_gt + 1 } else { n })
         }
-        i += 1
+        i = next_byte(src, i + 1, '<')
     }
     (n, n)
 }
@@ -1271,17 +1231,9 @@ priv fn HtmlBuilder.parse_attributes(mut b: HtmlBuilder, input: str, mut pos: u6
                 if q == '"' || q == '\'' {
                     pos += 1
                     let vs = pos
-                    let has_amp = false
-                    while pos < n {
-                        let c = str_byte(input, pos)
-                        if c == q {
-                            break
-                        }
-                        if c == '&' {
-                            has_amp = true
-                        }
-                        pos += 1
-                    }
+                    let src: [u8] = input
+                    pos = next_byte(src, pos, q)
+                    let has_amp = next_byte(src[vs..pos], 0, '&') < pos - vs
                     b.reserve_text(pos - vs)
                     if !has_amp {
                         if pos > vs {
@@ -1493,6 +1445,8 @@ priv fn html_utf8_safe_len(raw: [u8]) -> u64 {
 }
 
 // Check if token starting at `pos` ('<') is completely contained in `input[pos..n]`
+priv const HTML_TAG_MARKS: ByteSet = byte_set("\"'>")
+
 priv fn html_token_complete_at(input: str, pos: u64) -> bool {
     let n = input.len()
     if pos + 1 >= n {
@@ -1511,14 +1465,10 @@ priv fn html_token_complete_at(input: str, pos: u64) -> bool {
         if pos + 3 >= n || (str_byte(input, pos + 2) == '[' && pos + 9 >= n) {
             return false
         }
-        let q = pos + 2
-        while q < n && str_byte(input, q) != '>' { q += 1 }
-        return q < n
+        return next_byte(input, pos + 2, '>') < n
     }
     if nb == '?' || nb == '/' {
-        let q = pos + 2
-        while q < n && str_byte(input, q) != '>' { q += 1 }
-        return q < n
+        return next_byte(input, pos + 2, '>') < n
     }
     if !html_is_tag_name_start(nb) {
         return true
@@ -1533,20 +1483,12 @@ priv fn html_token_complete_at(input: str, pos: u64) -> bool {
         return false
     }
     let name_end = p
-    let in_q: u8 = 0
-    while p < n {
-        let c = str_byte(input, p)
-        if in_q != 0 {
-            if c == in_q { in_q = 0 }
-        } else if c == '"' || c == '\'' {
-            in_q = c
-        } else if c == '>' {
-            break
-        }
-        p += 1
-    }
-    if p >= n {
-        return false
+    let src: [u8] = input
+    while true {
+        p = next_in(src, p, HTML_TAG_MARKS, '>')
+        if p < n && src[p] == '>' { break }
+        if p < n { p = next_byte(src, p + 1, src[p]) + 1 }
+        if p >= n { return false }
     }
     let tag_end = p + 1
     // Raw-text / RCDATA tags (<style>, <script>, <title>, <textarea>) must wait for their closing tag
@@ -1801,7 +1743,8 @@ priv fn html_is_non_block_meta_tag(raw_tag: view str) -> bool {
 }
 
 priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, is_eof: bool) -> HtmlFeedStep {
-    let n = input.len()
+    let src: [u8] = input
+    let n = src.len()
     let safe_gt_pos: u64 = 0u64
     if !is_eof && n > 0 {
         let g = n
@@ -1822,19 +1765,10 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
 
     let pos = p.cursor
     while pos < n {
-        // Scan text up to next '<' (tracking '&' in the same pass to skip entity scan!)
+        // Scan text up to next '<'
         let text_start = pos
-        let text_has_amp = false
-        while pos < n {
-            let tb = str_byte(input, pos)
-            if tb == '<' {
-                break
-            }
-            if tb == '&' {
-                text_has_amp = true
-            }
-            pos += 1
-        }
+        pos = next_byte(src, pos, '<')
+        let text_has_amp = next_byte(src[text_start..pos], 0, '&') < pos - text_start
         if pos > text_start {
             let emit_end = pos
             if !is_eof && pos == n {
@@ -1928,10 +1862,7 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
 
         // DOCTYPE or bogus declaration
         if next_b == '!' || next_b == '?' {
-            let decl_end = pos + 2
-            while decl_end < n && str_byte(input, decl_end) != '>' {
-                decl_end += 1
-            }
+            let decl_end = next_byte(src, pos + 2, '>')
             pos = if decl_end < n { decl_end + 1 } else { n }
             continue
         }
@@ -1973,7 +1904,7 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
             let name_start = q
             while q < n && html_is_tag_name_char(str_byte(input, q)) { q += 1 }
             let raw_tag_end = q
-            while q < n && str_byte(input, q) != '>' { q += 1 }
+            q = next_byte(src, q, '>')
             pos = if q < n { q + 1 } else { n }
             if raw_tag_end > name_start {
                 let raw_tag: view str = input[name_start..raw_tag_end]
