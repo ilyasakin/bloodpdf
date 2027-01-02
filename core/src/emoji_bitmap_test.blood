@@ -97,6 +97,7 @@ test "text after an emoji starts where its picture's own advance ends" {
         assert ttf_raw_advance_width(ttf, ttf_cmap_lookup(ttf, cp)) == 2555
         assert ttf_glyph_advance_raw(ttf, ttf_cmap_lookup(ttf, cp)) == 2555
     }
+    assert std.f64.abs(reg.measure_text(id, "1", 2048.0, 0.0) - 2555.0) < 0.1
 }
 
 test "a space in the emoji font needs no picture, but another character without one is reported" {

@@ -2251,12 +2251,12 @@ test "non-ASCII pair cache distinguishes colliding glyph keys across subset rese
         })?
     } catch { PdfError { .. } => { assert false; return } }
     // Zero ASCII hints select the glyph-pair path, even for the synthetic A/V pair.
-    assert font_kern_slot(1, 2) == font_kern_slot(1, 258)
-    assert font_pair_kern_1000_mut(mut reg.ttfs[0], 0, 0, 1, 2) == -80.0
+    assert font_kern_slot(1, 2) == font_kern_slot(1, 514)
+    assert font_pair_kern_1000(reg.ttfs[0], 0u32, 0x1_0002u32) == -80.0
     reg.reset_render_state()
-    assert font_pair_kern_1000_ro(reg.ttfs[0], 0u32, 0x1_0002u32) == -80.0
-    assert font_pair_kern_1000_mut(mut reg.ttfs[0], 0, 0, 1, 258) == 0.0
-    assert font_pair_kern_1000_ro(reg.ttfs[0], 0u32, 0x1_0002u32) == -80.0
+    assert font_pair_kern_1000(reg.ttfs[0], 0u32, 0x1_0002u32) == -80.0
+    assert font_pair_kern_1000(reg.ttfs[0], 0u32, 0x1_0202u32) == 0.0
+    assert font_pair_kern_1000(reg.ttfs[0], 0u32, 0x1_0002u32) == -80.0
 }
 
 priv fn font_test_ttf_to_woff1(ttf: [u8]) -> (Vec<u8>, u64) {
