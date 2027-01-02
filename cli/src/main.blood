@@ -804,19 +804,19 @@ priv fn parse_length_pt(raw: str) -> Result<f64, str> {
     }
     let scale: f64 = 1.0
     let num_str = s.clone()
-    if s.len() > 2 && s[s.len() - 2..s.len()] == "mm" {
+    if s.len() > 2 && s.ends_with("mm") {
         scale = 72.0 / 25.4
         num_str = s[0..s.len() - 2].trim().clone()
-    } else if s.len() > 2 && s[s.len() - 2..s.len()] == "cm" {
+    } else if s.len() > 2 && s.ends_with("cm") {
         scale = 72.0 / 2.54
         num_str = s[0..s.len() - 2].trim().clone()
-    } else if s.len() > 2 && s[s.len() - 2..s.len()] == "in" {
+    } else if s.len() > 2 && s.ends_with("in") {
         scale = 72.0
         num_str = s[0..s.len() - 2].trim().clone()
-    } else if s.len() > 2 && s[s.len() - 2..s.len()] == "pt" {
+    } else if s.len() > 2 && s.ends_with("pt") {
         scale = 1.0
         num_str = s[0..s.len() - 2].trim().clone()
-    } else if s.len() > 2 && s[s.len() - 2..s.len()] == "px" {
+    } else if s.len() > 2 && s.ends_with("px") {
         scale = 0.75
         num_str = s[0..s.len() - 2].trim().clone()
     }
@@ -1055,4 +1055,27 @@ priv fn parse_attachment_spec(raw: str) -> Result<AttachmentSpec, str> {
         mime_type
         relationship
     })
+}
+
+test "parse_length_pt rejects trailing multibyte UTF-8 characters without trapping" {
+    match parse_length_pt("1é") {
+        .Err(_) => {}
+        .Ok(_) => assert(false)
+    }
+    match parse_length_pt("10€") {
+        .Err(_) => {}
+        .Ok(_) => assert(false)
+    }
+    match parse_length_pt("12mm") {
+        .Ok(v) => assert(v > 33.0 && v < 35.0)
+        .Err(_) => assert(false)
+    }
+    match parse_length_pt("1in") {
+        .Ok(v) => assert(v == 72.0)
+        .Err(_) => assert(false)
+    }
+    match parse_length_pt("mm") {
+        .Err(_) => {}
+        .Ok(_) => assert(false)
+    }
 }
