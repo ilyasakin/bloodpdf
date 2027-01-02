@@ -3603,7 +3603,8 @@ priv fn build_type3_font_dict_and_cmap(
 
     // Build /ToUnicode CMap for single-byte Type3 codes 1..=N
     let cmap = std.bytes.Bytes.new()
-    b_str(mut cmap, "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<01> <FF>\nendcodespacerange\n")
+    b_str(mut cmap, TOUNICODE_CMAP_HEAD)
+    b_str(mut cmap, "<01> <FF>\nendcodespacerange\n")
     let uni_cnt = 0u64
     for i in 0..glyphs.len() {
         if glyphs[i].unicode != 0u32 || !glyphs[i].unicode_seq.is_empty() { uni_cnt += 1u64 }

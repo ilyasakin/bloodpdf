@@ -133,6 +133,7 @@ priv fn tag_heading_level_blink(tag: str, dom: DomTree, id: u32) -> u8 {
 }
 
 // Build an id -> node_id map lazily only when aria-labelledby is encountered.
+@inline(never)
 priv fn tag_resolve_labelledby(dom: DomTree, id: u32, mut id_map: Map<str, u32>, mut id_map_ready: bool) -> str {
     let .Some(raw) = dom.node_get_attr(id, "aria-labelledby") else { return "" }
     let trimmed = raw.trim()
@@ -387,6 +388,7 @@ priv fn tag_same_paint_layer(a: ComputedStyle, b: ComputedStyle) -> bool {
         && a.text_overline == b.text_overline && inline_has_chrome(a) == inline_has_chrome(b)
 }
 
+@inline(never)
 pub fn TagTree.append_dom(
     mut tree: TagTree, mut dom: DomTree, start: u64, pool: StylePool, node_style: [u32],
 ) -> () {
@@ -422,7 +424,7 @@ pub fn TagTree.append_dom(
         if styled && pool.styles[sid].position == Position.Fixed {
             let role = dom.node_get_attr(i.to_u32(), "role") ?? ""
             if dom.node_tag_is(i.to_u32(), "header") || dom.node_tag_is(i.to_u32(), "footer")
-                || str_eq(role, "banner") || str_eq(role, "contentinfo") {
+                || packed_str_has(";banner;contentinfo;", role) {
                 continue
             }
         }
@@ -464,7 +466,9 @@ pub fn TagTree.append_dom(
             if std.text.eq_ignore_ascii_case(value.trim(), "true") { continue }
         }
         let lang = (dom.node_get_attr(id, "lang") ?? dom.node_get_attr(id, "xml:lang") ?? "").trim()
-        if str_eq(tag, "html") {
+        // 0:html 1:a 2:table 3:img 4:svg 5:body 6:thead 7:tfoot 8:tbody 9:tr 10:th 11:td 12:caption
+        let tag_k = packed_str_idx(";html;a;table;img;svg;body;thead;tfoot;tbody;tr;th;td;caption;", tag)
+        if tag_k == 0 {
             tree.lang = move lang
             dom.nodes[i].pdf_tag_id = parent
             continue
@@ -476,18 +480,16 @@ pub fn TagTree.append_dom(
         // Blink / WAI-ARIA 1.2 Presentation Role Conflict Resolution:
         // presentation/none is ignored on focusable elements (<a href>) or when a
         // global ARIA naming attribute (aria-label / aria-labelledby) is present.
-        let has_pres_conflict = !str_empty(aria_name) || (str_eq(tag, "a") && dom.node_has_attr(id, "href"))
+        let has_pres_conflict = !str_empty(aria_name) || (tag_k == 1 && dom.node_has_attr(id, "href"))
         let decorative = is_pres_token && !has_pres_conflict
-        if decorative && str_eq(tag, "table") {
+        if decorative && tag_k == 2 {
             pres_table[i] = true
         }
         let in_pres_table = pres_table[n.parent.to_u64()]
-        if in_pres_table && str_empty(explicit_role) {
-            if packed_str_has(";thead;tbody;tfoot;tr;", tag) {
-                pres_table[i] = true
-            }
+        if in_pres_table && str_empty(explicit_role) && tag_k >= 6 && tag_k <= 9 {
+            pres_table[i] = true
         }
-        if (hidden || decorative) && (str_eq(tag, "img") || str_eq(tag, "svg")) { continue }
+        if (hidden || decorative) && (tag_k == 3 || tag_k == 4) { continue }
         // Transparent wrappers still pass through visible children. CSS
         // visibility, unlike display:none, can be reset by a descendant.
         let role = if hidden || decorative {
@@ -496,7 +498,7 @@ pub fn TagTree.append_dom(
             explicit_role
         } else if styled && pool.styles[sid].is_footnote {
             "Note"
-        } else if in_pres_table && (packed_str_has(";thead;tbody;tfoot;tr;th;td;caption;", tag)) {
+        } else if in_pres_table && tag_k >= 6 {
             ""
         } else {
             tag_role(tag, dom, id)
@@ -506,14 +508,15 @@ pub fn TagTree.append_dom(
                 dom.nodes[i].pdf_tag_id = parent
                 continue
             }
-            role = if str_eq(tag, "body") { "Div" } else { "Span" }
+            role = if tag_k == 5 { "Div" } else { "Span" }
         }
-        let node = TagNode.new(parent, move role, repeat || str_eq(tag, "thead") || str_eq(tag, "tfoot"))
+        let node = TagNode.new(parent, move role, repeat || tag_k == 6 || tag_k == 7)
         node.lang = move lang
         if !str_empty(aria_scope) {
             node.scope = aria_scope
         }
-        if str_eq(node.role, "Figure") {
+        let role_k = packed_str_idx(";Figure;TH;TD;Formula;LI;", node.role)
+        if role_k == 0 {
             let .Some(alt) = tag_figure_alt_with_aria(dom, id, n.is_svg, aria_name) else { continue }
             if n.is_svg && str_empty(alt.trim()) {
                 // Keep actual text in an unnamed diagram in reading order.
@@ -523,17 +526,17 @@ pub fn TagTree.append_dom(
             } else {
                 node.alt = move alt
             }
-        } else if str_eq(node.role, "TH") || str_eq(node.role, "TD") {
+        } else if role_k == 1 || role_k == 2 {
             tag_cell_attrs(mut node, dom, id)
             let group = tree.nodes[p_phys].parent
-            if str_eq(node.role, "TH") && str_empty(node.scope) && tree.is_resident(group) && str_eq(tree.nodes[tree.phys_idx(group)].role, "THead") {
+            if role_k == 1 && str_empty(node.scope) && tree.is_resident(group) && str_eq(tree.nodes[tree.phys_idx(group)].role, "THead") {
                 node.scope = "Column"
             }
             if node.row_span == 0u32 { open_spans = true }
             if !str_empty(aria_name) {
                 node.alt = move aria_name
             }
-        } else if str_eq(node.role, "Formula") {
+        } else if role_k == 3 {
             // ISO 14289-1 §7.7 / MathML: aria-labelledby > aria-label > MathML alttext > expression text
             if !str_empty(aria_name) {
                 node.alt = move aria_name
@@ -547,7 +550,7 @@ pub fn TagTree.append_dom(
             node.alt = move aria_name
         }
         let tag_id = tree.logical_len()
-        let list_item = str_eq(node.role, "LI")
+        let list_item = role_k == 4
         dom.nodes[i].pdf_tag_id = tag_id
         tree.nodes.push(move node)
         if list_item {

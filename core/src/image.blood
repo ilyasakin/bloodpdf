@@ -399,6 +399,7 @@ priv struct PngMeta {
     trns: Vec<u8>
 }
 
+@inline(never)
 priv fn png_write_pixel(
     meta: PngMeta,
     row: [u8],
@@ -640,6 +641,7 @@ priv fn decode_png_owned(id: u32, move bytes: Vec<u8>, allow_passthrough: bool) 
     png_decode_idat(id, move ch, move bytes, allow_passthrough)?
 }
 
+@inline(never)
 priv fn png_read_chunks(bytes: [u8]) -> PngChunks fails { PdfError } {
     if bytes.len() < 33 {
         fail PdfError { message: "PNG data too short" }
@@ -773,6 +775,7 @@ priv fn png_read_chunks(bytes: [u8]) -> PngChunks fails { PdfError } {
     }
 }
 
+@inline(never)
 priv fn png_decode_idat(id: u32, move ch: PngChunks, move idat_vec: Vec<u8>, allow_passthrough: bool) -> DecodedImage fails { PdfError } {
     let width = ch.width
     let height = ch.height
@@ -1044,6 +1047,7 @@ pub fn decode_jpeg(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
 }
 
 // `copy_data` false: the result's `data` is left empty for the caller to fill with `bytes` it owns.
+@inline(never)
 priv fn decode_jpeg_impl(id: u32, bytes: [u8], copy_data: bool) -> DecodedImage fails { PdfError } {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         fail PdfError { message: "invalid JPEG SOI marker" }
@@ -1149,6 +1153,7 @@ priv fn img_u32_le(b: [u8], off: u64) -> u32 {
     b[off].to_u32() | (b[off + 1].to_u32() << 8) | (b[off + 2].to_u32() << 16) | (b[off + 3].to_u32() << 24)
 }
 
+@inline(never)
 pub fn decode_bmp(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
     if bytes.len() < 54 || bytes[0] != 66 || bytes[1] != 77 {
         fail PdfError { message: "invalid BMP header" }
@@ -1215,6 +1220,7 @@ pub fn decode_bmp(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
 priv const GIF_P_STARTS: [u8; 4] = [0, 4, 2, 1]
 priv const GIF_P_STEPS: [u8; 4] = [8, 8, 4, 2]
 
+@inline(never)
 pub fn decode_gif(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
     if bytes.len() < 14 || bytes[0] != 71 || bytes[1] != 73 || bytes[2] != 70 || bytes[3] != 56 {
         fail PdfError { message: "invalid GIF header" }
@@ -1924,6 +1930,7 @@ priv const JPEG_ZIGZAG: [u8; 64] = [
 
 /// Pure-Blood baseline SOF0/SOF1 8-bit JPEG decoder returning (width, height, rgb_bytes).
 /// Returns `.None` for progressive/CMYK/non-8-bit JPEGs or oversized dimensions.
+@inline(never)
 pub fn decode_baseline_jpeg_rgb(raw: [u8]) -> Option<(u32, u32, Vec<u8>)> {
     let n = raw.len()
     if n < 16u64 || raw[0] != 0xFFu8 || raw[1] != 0xD8u8 {

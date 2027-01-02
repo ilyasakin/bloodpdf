@@ -2166,11 +2166,13 @@ priv fn css_calc_parse_term(mut p: CssCalcParser) -> Option<CssCalcVal> {
 }
 
 priv fn css_anchor_offset(ctx: AnchorContext, name: str, side: str) -> Option<(f64, u32, f64)> {
-    let horizontal = str_eq(ctx.property, "left") || str_eq(ctx.property, "right")
-    let end = str_eq(ctx.property, "right") || str_eq(ctx.property, "bottom")
-    let ratio = if str_eq(side, "center") { 0.5 }
-        else if str_eq(side, "start") || side == (if horizontal { "left" } else { "top" }) { 0.0 }
-        else if str_eq(side, "end") || side == (if horizontal { "right" } else { "bottom" }) { 1.0 }
+    let pk = packed_str_idx(";left;right;top;bottom;", ctx.property)
+    let horizontal = pk == 0 || pk == 1
+    let end = pk == 1 || pk == 3
+    let sk = packed_str_idx(";center;start;end;left;right;top;bottom;", side)
+    let ratio = if sk == 0 { 0.5 }
+        else if sk == 1 || (horizontal && sk == 3) || (!horizontal && sk == 5) { 0.0 }
+        else if sk == 2 || (horizontal && sk == 4) || (!horizontal && sk == 6) { 1.0 }
         else if side.ends_with("%") {
             let .Some(v) = css_parse_f64(css_slice(side, 0, side.len() - 1)) else { return .None }
             v / 100.0
@@ -4195,12 +4197,14 @@ priv fn css_margin_position(raw: str, ctx: CssEvalCtx) -> BackgroundPosition {
 priv fn css_margin_backgrounds(mut layers: Vec<MarginBackground>, mut color: Color, prop: str, val: str, ctx: CssEvalCtx, current: Color) {
     let parts = css_split_top_level(val, ',')
     if parts.is_empty() { return }
-    if str_eq(prop, "background") || str_eq(prop, "background-image") {
-        if str_eq(prop, "background") { color = Color.transparent() }
+    // 0:background 1:background-image 2:background-position 3:background-size 4:background-repeat
+    let pk = packed_str_idx(";background;background-image;background-position;background-size;background-repeat;", prop)
+    if pk == 0 || pk == 1 {
+        if pk == 0 { color = Color.transparent() }
         let previous = std.mem.take(mut layers)
         for i in 0..parts.len() {
             let layer = MarginBackground { image: BackgroundImage.none() }
-            if str_eq(prop, "background-image") && !previous.is_empty() {
+            if pk == 1 && !previous.is_empty() {
                 let old = previous[i % previous.len()].image
                 layer.image.position = old.position
                 layer.image.size = old.size
@@ -4232,9 +4236,9 @@ priv fn css_margin_backgrounds(mut layers: Vec<MarginBackground>, mut color: Col
     } else {
         for i in 0..layers.len() {
             let part = parts[i % parts.len()]
-            if str_eq(prop, "background-position") { layers[i].image.position = css_margin_position(part, ctx) }
-            else if str_eq(prop, "background-size") { layers[i].image.size = css_parse_background_size(part, ctx) }
-            else if str_eq(prop, "background-repeat") { layers[i].image.repeat = css_margin_repeat(css_norm(part)) }
+            if pk == 2 { layers[i].image.position = css_margin_position(part, ctx) }
+            else if pk == 3 { layers[i].image.size = css_parse_background_size(part, ctx) }
+            else if pk == 4 { layers[i].image.repeat = css_margin_repeat(css_norm(part)) }
         }
     }
 }
@@ -4877,46 +4881,43 @@ priv fn css_parse_font_face(body: str) -> Option<FontFaceRule> {
     let src_data_uri: str = ""
     let src_url: str = ""
     for d in decls {
-        if str_eq(d.property, "font-family") {
-            family = css_strip_quotes(d.value)
-        } else if str_eq(d.property, "font-weight") {
-            let toks = css_split_ws_tokens(d.value)
-            if toks.len() == 1u64 {
-                if str_eq(css_norm(toks[0]), "auto") {
-                    weight = 400u16
-                    weight_max = 400u16
-                } else if css_parse_font_face_weight_tok(toks[0]) is .Some(w) {
-                    weight = w
-                    weight_max = w
-                }
-            } else if toks.len() == 2u64 {
-                if css_parse_font_face_weight_tok(toks[0]) is .Some(w1) {
-                    if css_parse_font_face_weight_tok(toks[1]) is .Some(w2) {
-                        if w1 <= w2 {
-                            weight = w1
-                            weight_max = w2
+        match packed_str_idx(";font-family;font-weight;font-style;font-stretch;src;", d.property) {
+            0 => family = css_strip_quotes(d.value)
+            1 => {
+                let toks = css_split_ws_tokens(d.value)
+                if toks.len() == 1u64 {
+                    if str_eq(css_norm(toks[0]), "auto") {
+                        weight = 400u16
+                        weight_max = 400u16
+                    } else if css_parse_font_face_weight_tok(toks[0]) is .Some(w) {
+                        weight = w
+                        weight_max = w
+                    }
+                } else if toks.len() == 2u64 {
+                    if css_parse_font_face_weight_tok(toks[0]) is .Some(w1) {
+                        if css_parse_font_face_weight_tok(toks[1]) is .Some(w2) {
+                            if w1 <= w2 {
+                                weight = w1
+                                weight_max = w2
+                            }
                         }
                     }
                 }
             }
-        } else if str_eq(d.property, "font-style") {
-            if css_parse_font_style(d.value) is .Some(fs) {
-                style = fs
-            }
-        } else if str_eq(d.property, "font-stretch") {
-            if css_parse_font_stretch(d.value) is .Some(st) {
-                stretch = st
-            }
-        } else if str_eq(d.property, "src") {
-            let uri = css_extract_url(d.value, true)
-            if !uri.is_empty() {
-                src_data_uri = uri
-            } else {
-                let any_u = css_extract_url(d.value, false)
-                if !any_u.is_empty() {
-                    src_url = any_u
+            2 => if css_parse_font_style(d.value) is .Some(fs) { style = fs }
+            3 => if css_parse_font_stretch(d.value) is .Some(st) { stretch = st }
+            4 => {
+                let uri = css_extract_url(d.value, true)
+                if !uri.is_empty() {
+                    src_data_uri = uri
+                } else {
+                    let any_u = css_extract_url(d.value, false)
+                    if !any_u.is_empty() {
+                        src_url = any_u
+                    }
                 }
             }
+            _ => {}
         }
     }
     if family.is_empty() {
@@ -5260,16 +5261,21 @@ priv fn css_parse_property_rule(prelude: str, body: str) -> Option<CssPropertyDe
     let initial_value = ""
     let has_initial = false
     for d in decls {
-        if str_eq(d.property, "syntax") {
-            syntax = css_strip_quotes(d.value.trim()).trim()
-            if !syntax.is_empty() { has_syntax = true }
-        } else if str_eq(d.property, "inherits") {
-            let vl = css_norm(d.value)
-            if str_eq(vl, "true") { inherits = true; has_inherits = true }
-            else if str_eq(vl, "false") { inherits = false; has_inherits = true }
-        } else if str_eq(d.property, "initial-value") {
-            initial_value = d.value.trim()
-            has_initial = true
+        match packed_str_idx(";syntax;inherits;initial-value;", d.property) {
+            0 => {
+                syntax = css_strip_quotes(d.value.trim()).trim()
+                if !syntax.is_empty() { has_syntax = true }
+            }
+            1 => match packed_str_idx(";true;false;", css_norm(d.value)) {
+                0 => { inherits = true; has_inherits = true }
+                1 => { inherits = false; has_inherits = true }
+                _ => {}
+            }
+            2 => {
+                initial_value = d.value.trim()
+                has_initial = true
+            }
+            _ => {}
         }
     }
     if !has_syntax || !has_inherits { return .None }
@@ -6746,14 +6752,17 @@ priv fn css_build_dom_index_selective_offset(
     for ti in 0..pn {
         let s = pv[ti]
         tag_bits.push(css_name_bit(s, false))
-        if str_eq(s, "id") { id_name_id = ti.to_u32() }
-        else if str_eq(s, "class") { class_name_id = ti.to_u32() }
-        else if str_eq(s, "style") { style_name_id = ti.to_u32() }
-        else if str_eq(s, "html") { html_tag_id = ti.to_u16() }
-        else if str_eq(s, "bdi") { bdi_tag_id = ti.to_u16() }
-        else if str_eq(s, "td") { td_tag_id = ti.to_u16() }
-        else if str_eq(s, "th") { th_tag_id = ti.to_u16() }
-        else if str_eq(s, "tr") { tr_tag_id = ti.to_u16() }
+        match packed_str_idx(";id;class;style;html;bdi;td;th;tr;", s) {
+            0 => id_name_id = ti.to_u32()
+            1 => class_name_id = ti.to_u32()
+            2 => style_name_id = ti.to_u32()
+            3 => html_tag_id = ti.to_u16()
+            4 => bdi_tag_id = ti.to_u16()
+            5 => td_tag_id = ti.to_u16()
+            6 => th_tag_id = ti.to_u16()
+            7 => tr_tag_id = ti.to_u16()
+            _ => {}
+        }
         if packed_str_has(";valign;cellpadding;border;rules;", s) {
             has_table_pres_attr = true
         }
@@ -7518,10 +7527,9 @@ pub fn matches_selector(tree: DomTree, node_id: u32, selector: str) -> bool {
 // ============================================================================
 
 pub fn ua_stylesheet() -> Stylesheet {
-    let css = "head,title,style,script,meta,link,template,area,base,basefont,datalist,noembed,noframes,noscript,param,rp,[hidden],input[type=\"hidden\"],dialog:not([open]){display:none}details:not([open])>:not(summary){display:none}html,body,div,section,article,header,footer,nav,main,aside,figure,figcaption,form,fieldset,legend,address,details,summary,hgroup,dialog,search{display:block}center{display:block;text-align:-webkit-center}body{margin:8px}bdi{unicode-bidi:isolate}bdo{unicode-bidi:bidi-override}h1{display:block;font-size:2em;font-weight:bold;margin:.67em 0;break-after:avoid}h2{display:block;font-size:1.5em;font-weight:bold;margin:.83em 0;break-after:avoid}h3{display:block;font-size:1.17em;font-weight:bold;margin:1em 0;break-after:avoid}h4{display:block;font-size:1em;font-weight:bold;margin:1.33em 0;break-after:avoid}h5{display:block;font-size:.83em;font-weight:bold;margin:1.67em 0;break-after:avoid}h6{display:block;font-size:.67em;font-weight:bold;margin:2.33em 0;break-after:avoid}p{display:block;margin:1em 0}figure{display:block;margin:1em 40px}fieldset{display:block;margin:0 2px;padding:.35em .75em .625em;border:2px groove #efefef}legend{display:block;padding-inline:2px}summary{display:block}blockquote{display:block;margin:1em 40px}hr{display:block;color:#808080;border-style:inset;border-width:1px;margin:.5em auto;overflow:hidden}ul,ol,menu,dir{display:block;margin:1em 0;padding-inline-start:40px}ul,menu,dir{list-style-type:disc}dir dir,dir dl,dir menu,dir ol,dir ul,dl dir,dl dl,dl menu,dl ol,dl ul,menu dir,menu dl,menu menu,menu ol,menu ul,ol dir,ol dl,ol menu,ol ol,ol ul,ul dir,ul dl,ul menu,ul ol,ul ul{margin-top:0;margin-bottom:0}dir dir,dir menu,dir ul,menu dir,menu menu,menu ul,ol dir,ol menu,ol ul,ul dir,ul menu,ul ul{list-style-type:circle}dir dir dir,dir dir menu,dir dir ul,dir menu dir,dir menu menu,dir menu ul,dir ol dir,dir ol menu,dir ol ul,dir ul dir,dir ul menu,dir ul ul,menu dir dir,menu dir menu,menu dir ul,menu menu dir,menu menu menu,menu menu ul,menu ol dir,menu ol menu,menu ol ul,menu ul dir,menu ul menu,menu ul ul,ol dir dir,ol dir menu,ol dir ul,ol menu dir,ol menu menu,ol menu ul,ol ol dir,ol ol menu,ol ol ul,ol ul dir,ol ul menu,ol ul ul,ul dir dir,ul dir menu,ul dir ul,ul menu dir,ul menu menu,ul menu ul,ul ol dir,ul ol menu,ul ol ul,ul ul dir,ul ul menu,ul ul ul{list-style-type:square}ol{list-style-type:decimal}ol[type=\"a\" s]{list-style-type:lower-alpha}ol[type=\"A\" s]{list-style-type:upper-alpha}ol[type=\"i\" s]{list-style-type:lower-roman}ol[type=\"I\" s]{list-style-type:upper-roman}ol[type=\"1\" s]{list-style-type:decimal}li{display:list-item}dl{display:block;margin:1em 0}dt,dd{display:block}dd{margin-inline-start:40px}pre,xmp,listing,plaintext{display:block;font-family:monospace;white-space:pre;margin:1em 0}code,kbd,samp,tt{font-family:monospace}strong,b{font-weight:bolder}nobr{white-space:nowrap}big{font-size:larger}em,i,cite,var,dfn,address{font-style:italic}mark{background-color:#ffff00;color:#000}abbr[title]{text-decoration:underline dotted}q::before{content:open-quote}q::after{content:close-quote}u,ins{text-decoration:underline}s,strike,del{text-decoration:line-through}small{font-size:smaller}sub{font-size:smaller;vertical-align:sub}sup{font-size:smaller;vertical-align:super}a[href]{color:#00e;text-decoration:underline}input,textarea,select,button{display:inline-block;font-family:sans-serif;font-size:10pt;font-weight:400;font-style:normal;line-height:normal;letter-spacing:normal;word-spacing:normal;text-transform:none;text-indent:0;color:#000}input{padding:1px 2px;border:2px inset #767676;background-color:#fff}input:disabled{color:#545454;border-color:rgba(118,118,118,0.3)}input[type=\"checkbox\"]{width:13px;height:13px;margin:3px 3px 3px 4px;padding:0;border:none;background-color:transparent}input[type=\"radio\"]{width:13px;height:13px;margin:3px 3px 0 5px;padding:0;border:none;border-radius:50%;background-color:transparent}input[type=\"range\"]{padding:0;border:none;background-color:transparent}input[type=\"color\"]{box-sizing:border-box;width:50px;height:27px;padding:1px 2px;border:1px solid #000;background-color:#efefef}button{box-sizing:border-box;text-align:center;padding:2px 7px;border:1px solid #767676;background-color:#efefef;border-radius:2.5px}input[type=\"button\"],input[type=\"submit\"],input[type=\"reset\"]{box-sizing:border-box;text-align:center;padding:1px 6px;border:2px outset #000;background-color:#efefef}button:disabled,input[type=\"button\"]:disabled,input[type=\"submit\"]:disabled,input[type=\"reset\"]:disabled{color:rgba(16,16,16,0.3);background-color:rgba(198,198,198,0.3);border-color:rgba(118,118,118,0.3)}textarea{font-family:monospace;padding:2px;border:1px solid #767676;background-color:#fff;border-radius:2px;overflow:auto}select{box-sizing:border-box;font-size:10pt;padding:0;border:1px solid #767676;background-color:#fff;border-radius:2px;height:22px}select[multiple],select[size]{height:auto}progress{display:inline-block;width:10em;height:1em;vertical-align:-0.2em}meter{display:inline-block;width:5em;height:1em;vertical-align:-0.2em}table{display:table;box-sizing:border-box;border-collapse:separate;border-spacing:2px;text-indent:initial}thead{display:table-header-group;vertical-align:middle;break-inside:avoid}tbody{display:table-row-group;vertical-align:middle}tfoot{display:table-footer-group;vertical-align:middle;break-inside:avoid}tr{display:table-row;vertical-align:inherit}th,td{display:table-cell;vertical-align:inherit;padding:1px}th{font-weight:bold;text-align:-internal-center}colgroup{display:table-column-group}col{display:table-column}caption{display:table-caption;text-align:center}img,svg{display:inline-block}svg:not(:root){overflow:hidden}"
-    // The display attribute must not override the UA [hidden] rule.
-    let math_display = "math:where([display=block]){display:block;margin-left:auto;margin-right:auto}"
-    parse_stylesheet("$css $math_display")
+    parse_stylesheet(
+        "head,title,style,script,meta,link,template,area,base,basefont,datalist,noembed,noframes,noscript,param,rp,[hidden],input[type=hidden],dialog:not([open]),details:not([open])>:not(summary){display:none}html,body,div,section,article,header,footer,nav,main,aside,figure,figcaption,form,fieldset,legend,address,details,summary,hgroup,dialog,search,center,h1,h2,h3,h4,h5,h6,p,blockquote,hr,ul,ol,menu,dir,dl,dt,dd,pre,xmp,listing,plaintext{display:block}center{text-align:-webkit-center}body{margin:8px}bdi{unicode-bidi:isolate}bdo{unicode-bidi:bidi-override}h1,h2,h3,h4,h5,h6{font-weight:bold;break-after:avoid}h1{font-size:2em;margin:.67em 0}h2{font-size:1.5em;margin:.83em 0}h3{font-size:1.17em;margin:1em 0}h4{font-size:1em;margin:1.33em 0}h5{font-size:.83em;margin:1.67em 0}h6{font-size:.67em;margin:2.33em 0}p,ul,ol,menu,dir,dl,pre,xmp,listing,plaintext{margin:1em 0}figure,blockquote{margin:1em 40px}fieldset{margin:0 2px;padding:.35em .75em .625em;border:2px groove #efefef}legend{padding-inline:2px}hr{color:#808080;border-style:inset;border-width:1px;margin:.5em auto;overflow:hidden}ul,ol,menu,dir{padding-inline-start:40px}ul,menu,dir{list-style-type:disc}:is(dir,dl,menu,ol,ul) :is(dir,dl,menu,ol,ul){margin-top:0;margin-bottom:0}:is(dir,menu,ol,ul) :is(dir,menu,ul){list-style-type:circle}:is(dir,menu,ol,ul) :is(dir,menu,ol,ul) :is(dir,menu,ul){list-style-type:square}ol{list-style-type:decimal}ol[type=\"a\" s]{list-style-type:lower-alpha}ol[type=\"A\" s]{list-style-type:upper-alpha}ol[type=\"i\" s]{list-style-type:lower-roman}ol[type=\"I\" s]{list-style-type:upper-roman}ol[type=\"1\" s]{list-style-type:decimal}li{display:list-item}dd{margin-inline-start:40px}pre,xmp,listing,plaintext{white-space:pre}pre,xmp,listing,plaintext,code,kbd,samp,tt{font-family:monospace}strong,b{font-weight:bolder}nobr{white-space:nowrap}big{font-size:larger}em,i,cite,var,dfn,address{font-style:italic}mark{background-color:#ff0;color:#000}abbr[title]{text-decoration:underline dotted}q::before{content:open-quote}q::after{content:close-quote}u,ins{text-decoration:underline}s,strike,del{text-decoration:line-through}small,sub,sup{font-size:smaller}sub{vertical-align:sub}sup{vertical-align:super}a[href]{color:#00e;text-decoration:underline}input,textarea,select,button{display:inline-block;font-family:sans-serif;font-size:10pt;font-weight:400;font-style:normal;line-height:normal;letter-spacing:normal;word-spacing:normal;text-transform:none;text-indent:0;color:#000}input{padding:1px 2px;border:2px inset #767676;background-color:#fff}input:disabled{color:#545454;border-color:rgba(118,118,118,.3)}input:is([type=checkbox],[type=radio],[type=range]){padding:0;border:none;background-color:transparent}input:is([type=checkbox],[type=radio]){width:13px;height:13px}input[type=checkbox]{margin:3px 3px 3px 4px}input[type=radio]{margin:3px 3px 0 5px;border-radius:50%}input:is([type=color],[type=button],[type=submit],[type=reset]),button,select,table{box-sizing:border-box}input:is([type=color],[type=button],[type=submit],[type=reset]),button{background-color:#efefef}button,input:is([type=button],[type=submit],[type=reset]),caption{text-align:center}input[type=color]{width:50px;height:27px;padding:1px 2px;border:1px solid #000}button{padding:2px 7px;border:1px solid #767676;border-radius:2.5px}input:is([type=button],[type=submit],[type=reset]){padding:1px 6px;border:2px outset #000}button:disabled,input:is([type=button],[type=submit],[type=reset]):disabled{color:rgba(16,16,16,.3);background-color:rgba(198,198,198,.3);border-color:rgba(118,118,118,.3)}textarea,select{border:1px solid #767676;background-color:#fff;border-radius:2px}textarea{font-family:monospace;padding:2px;overflow:auto}select{font-size:10pt;padding:0;height:22px}select:is([multiple],[size]){height:auto}progress,meter{display:inline-block;height:1em;vertical-align:-.2em}progress{width:10em}meter{width:5em}table{display:table;border-collapse:separate;border-spacing:2px;text-indent:initial}thead,tbody,tfoot{vertical-align:middle}thead,tfoot{break-inside:avoid}thead{display:table-header-group}tbody{display:table-row-group}tfoot{display:table-footer-group}tr{display:table-row}tr,th,td{vertical-align:inherit}th,td{display:table-cell;padding:1px}th{font-weight:bold;text-align:-internal-center}colgroup{display:table-column-group}col{display:table-column}caption{display:table-caption}img,svg{display:inline-block}svg:not(:root){overflow:hidden}math:where([display=block]){display:block;margin-left:auto;margin-right:auto}"
+    )
 }
 
 // ============================================================================
@@ -8239,31 +8247,19 @@ priv fn css_apply_font_shorthand(mut style: ComputedStyle, raw: str, ctx: CssEva
     while i < toks.len() {
         let tok = toks[i].clone()
         let tl = std.text.ascii_lower_str(tok)
-        if str_eq(tl, "italic") {
-            f_style = FontStyle.Italic
-            i += 1
-            continue
-        }
-        if str_eq(tl, "oblique") {
-            f_style = FontStyle.Oblique
-            i += 1
-            continue
-        }
-        if str_eq(tl, "normal") {
-            i += 1
-            continue
-        }
-        if str_eq(tl, "small-caps") {
-            f_variant = FontVariant.SmallCaps
-            i += 1
-            continue
+        match packed_str_idx(";italic;oblique;normal;small-caps;", tl) {
+            0 => { f_style = FontStyle.Italic; i += 1; continue }
+            1 => { f_style = FontStyle.Oblique; i += 1; continue }
+            2 => { i += 1; continue }
+            3 => { f_variant = FontVariant.SmallCaps; i += 1; continue }
+            _ => {}
         }
         if packed_str_has(";bold;bolder;lighter;100;200;300;400;500;600;700;800;900;", tl) {
             f_weight = css_parse_font_weight(tl, parent_weight)
             i += 1
             continue
         }
-        if !str_eq(tl, "normal") && packed_str_has(CSS_FONT_STRETCH_KWS, tl) {
+        if packed_str_has(CSS_FONT_STRETCH_KWS, tl) {
             i += 1
             continue
         }
@@ -9840,12 +9836,15 @@ priv fn css_resolve_logical_prop(prop: str, is_rtl: bool) -> str {
     if !prop.contains("inline") && !prop.contains("block") {
         return prop.clone()
     }
-    if str_eq(prop, "inline-size") { return "width" }
-    if str_eq(prop, "block-size") { return "height" }
-    if str_eq(prop, "min-inline-size") { return "min-width" }
-    if str_eq(prop, "max-inline-size") { return "max-width" }
-    if str_eq(prop, "min-block-size") { return "min-height" }
-    if str_eq(prop, "max-block-size") { return "max-height" }
+    match packed_str_idx(";inline-size;block-size;min-inline-size;max-inline-size;min-block-size;max-block-size;", prop) {
+        0 => return "width"
+        1 => return "height"
+        2 => return "min-width"
+        3 => return "max-width"
+        4 => return "min-height"
+        5 => return "max-height"
+        _ => {}
+    }
     let (pfx, rest): (str, str) = if prop.starts_with("margin-") { ("margin-", css_slice(prop, 7, prop.len())) }
         else if prop.starts_with("padding-") { ("padding-", css_slice(prop, 8, prop.len())) }
         else if prop.starts_with("border-") { ("border-", css_slice(prop, 7, prop.len())) }
@@ -10408,30 +10407,26 @@ priv fn css_apply_text_decoration(mut style: ComputedStyle, val: str, ctx: CssEv
     if toks.is_empty() { return false }
     for tok in toks {
         let tl = std.text.ascii_lower_str(tok)
-        if str_eq(tl, "none") {
-            ul = false; lt = false; ol = false
-        } else if str_eq(tl, "underline") {
-            ul = true
-        } else if str_eq(tl, "line-through") {
-            lt = true
-        } else if str_eq(tl, "overline") {
-            ol = true
-        } else if css_parse_text_decoration_style(tl) is .Some(s_val) {
-            ds = s_val
-        } else if str_eq(tl, "auto") {
-            dt = 0.0; dt_ff = false; dt_pct = 0.0
-        } else if str_eq(tl, "from-font") {
-            dt = 0.0; dt_ff = true; dt_pct = 0.0
-        } else if css_parse_color_with_current(tok, style.color) is .Some(c_val) {
-            dc = .Some(c_val)
-        } else if css_len(tok, ctx) is .Some(lv) {
-            if lv.kind == LengthKind.Percent {
-                dt = 0.0; dt_ff = false; dt_pct = lv.pct
-            } else if lv.kind == LengthKind.Pt {
-                dt = lv.value; dt_ff = false; dt_pct = 0.0
-            } else { return false }
-        } else {
-            return false
+        match packed_str_idx(";none;underline;line-through;overline;auto;from-font;", tl) {
+            0 => { ul = false; lt = false; ol = false }
+            1 => ul = true
+            2 => lt = true
+            3 => ol = true
+            4 => { dt = 0.0; dt_ff = false; dt_pct = 0.0 }
+            5 => { dt = 0.0; dt_ff = true; dt_pct = 0.0 }
+            _ => if css_parse_text_decoration_style(tl) is .Some(s_val) {
+                ds = s_val
+            } else if css_parse_color_with_current(tok, style.color) is .Some(c_val) {
+                dc = .Some(c_val)
+            } else if css_len(tok, ctx) is .Some(lv) {
+                if lv.kind == LengthKind.Percent {
+                    dt = 0.0; dt_ff = false; dt_pct = lv.pct
+                } else if lv.kind == LengthKind.Pt {
+                    dt = lv.value; dt_ff = false; dt_pct = 0.0
+                } else { return false }
+            } else {
+                return false
+            }
         }
     }
     style.text_underline = ul
@@ -10668,11 +10663,14 @@ priv fn css_apply_font_features(mut style: ComputedStyle, val: str, v_lower: str
         }
     }
     for f in feats {
-        if str_eq(f.0, "tnum") { style.numeric = if f.1 != 0 { FontNumeric.Tabular } else { FontNumeric.Normal } }
-        else if str_eq(f.0, "frac") && f.1 != 0 { style.numeric = FontNumeric.Frac }
-        else if str_eq(f.0, "liga") { style.ligatures = style.ligatures.with_liga(f.1 != 0) }
-        else if str_eq(f.0, "calt") { style.ligatures = style.ligatures.with_calt(f.1 != 0) }
-        else if str_eq(f.0, "smcp") { style.font_variant = if f.1 != 0 { FontVariant.SmallCaps } else { FontVariant.Normal } }
+        match packed_str_idx(";tnum;frac;liga;calt;smcp;", f.0) {
+            0 => style.numeric = if f.1 != 0 { FontNumeric.Tabular } else { FontNumeric.Normal }
+            1 => if f.1 != 0 { style.numeric = FontNumeric.Frac }
+            2 => style.ligatures = style.ligatures.with_liga(f.1 != 0)
+            3 => style.ligatures = style.ligatures.with_calt(f.1 != 0)
+            4 => style.font_variant = if f.1 != 0 { FontVariant.SmallCaps } else { FontVariant.Normal }
+            _ => {}
+        }
     }
     style.font_features = move feats
     true
@@ -10701,10 +10699,14 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
 }
 
 priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle, prop: str, val: str, v_lower: str, is_rtl: bool, ctx: CssEvalCtx) -> bool {
-    if str_eq(prop, "all") {
+    // 0:none 1:auto 2:normal 3:inherit 4:initial 5:unset
+    let vkw = packed_str_idx(";none;auto;normal;inherit;initial;unset;", v_lower)
+    // 0:all 1:box-decoration-break 2:-webkit-box-decoration-break 3:text-underline-offset 4:text-wrap 5:text-wrap-mode 6:anchor-name 7:background-clip 8:-webkit-background-clip
+    let sp = packed_str_idx(";all;box-decoration-break;-webkit-box-decoration-break;text-underline-offset;text-wrap;text-wrap-mode;anchor-name;background-clip;-webkit-background-clip;", prop)
+    if sp == 0 {
         return css_apply_all_prop(mut style, parent, v_lower)
     }
-    if str_eq(prop, "box-decoration-break") || str_eq(prop, "-webkit-box-decoration-break") {
+    if sp == 1 || sp == 2 {
         match packed_str_idx(";clone;slice;initial;unset;inherit;", v_lower) {
             0 => { style.clone_decoration = true; return true }
             1 | 2 | 3 => { style.clone_decoration = false; return true }
@@ -10712,12 +10714,12 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
             _ => return false
         }
     }
-    if str_eq(prop, "text-underline-offset") {
-        if str_eq(v_lower, "auto") || str_eq(v_lower, "initial") {
+    if sp == 3 {
+        if vkw == 1 || vkw == 4 {
             style.text_underline_offset = Length.auto()
             return true
         }
-        if str_eq(v_lower, "inherit") || str_eq(v_lower, "unset") {
+        if vkw == 3 || vkw == 5 {
             style.text_underline_offset = parent.text_underline_offset
             return true
         }
@@ -10729,8 +10731,8 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
         }
         return false
     }
-    if str_eq(prop, "text-wrap") || str_eq(prop, "text-wrap-mode") {
-        let want_wrap: Option<bool> = if str_eq(prop, "text-wrap") && str_eq(v_lower, "auto") {
+    if sp == 4 || sp == 5 {
+        let want_wrap: Option<bool> = if sp == 4 && vkw == 1 {
             .Some(true)
         } else {
             match packed_str_idx(";wrap;balance;pretty;stable;initial;nowrap;inherit;unset;", v_lower) {
@@ -10775,9 +10777,9 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
         css_track_deferred_pos_exprs(mut style.position_exprs, parent.position_exprs.view_of(), parent.font_size, pid, prop, val, v_lower, is_rtl, ctx)
     }
     // CSS-wide cascade keywords: inherit / initial / unset (CSS Cascading 3 §7.3)
-    if packed_str_has(";inherit;initial;unset;", v_lower) {
-        let is_inh = str_eq(v_lower, "inherit") || (str_eq(v_lower, "unset") && css_prop_is_inherited(prop))
-        if is_inh || pid != 85 || str_eq(v_lower, "unset") {
+    if vkw >= 3 {
+        let is_inh = vkw == 3 || (vkw == 5 && css_prop_is_inherited(prop))
+        if is_inh || pid != 85 || vkw == 5 {
             if css_copy_single_prop(mut style, parent, is_inh, prop) { return true }
         }
     }
@@ -10786,15 +10788,15 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
     {
         return true
     }
-    if str_eq(prop, "anchor-name") {
+    if sp == 6 {
         if val.starts_with("--") && !val.contains(",") { style.anchor_name = val.clone(); return true }
-        else if str_eq(v_lower, "none") { style.anchor_name = ""; return true }
+        else if vkw == 0 { style.anchor_name = ""; return true }
         else { style.unsupported_function = "anchor-name"; return false }
     }
     if has_fn && v_lower.contains("anchor(") && (pid < 9 || pid > 12) {
         style.unsupported_function = "anchor()"
     }
-    if str_eq(prop, "background-clip") || str_eq(prop, "-webkit-background-clip") {
+    if sp == 7 || sp == 8 {
         return css_apply_bg_box_list(mut style, v_lower, val, true, ctx)
     }
     if has_fn && pid != 150 && v_lower.contains("color-mix(") {
@@ -10890,7 +10892,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
             true
         }
         7 => {
-            if str_eq(v_lower, "auto") { style.z_index = Z_INDEX_AUTO; true }
+            if vkw == 1 { style.z_index = Z_INDEX_AUTO; true }
             else if css_parse_i32(v_lower) is .Some(z) { style.z_index = z; true }
             else { false }
         }
@@ -10965,7 +10967,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
         35 | 39 => { css_apply_background(mut style, val, ctx, pid == 39); true }
         36 | 37 | 38 => { css_apply_background_longhand(mut style, pid, val, ctx); true }
         40 => {
-            if str_eq(v_lower, "none") {
+            if vkw == 0 {
                 style.box_shadows = []
                 true
             } else {
@@ -10974,7 +10976,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
             }
         }
         41 => {
-            if str_eq(v_lower, "none") {
+            if vkw == 0 {
                 style.transforms = []
                 true
             } else {
@@ -11011,7 +11013,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
         }
         49 => css_apply_line_height(mut style, val, ctx.em_pt, ctx)
         50 | 51 => {
-            let v = if str_eq(v_lower, "normal") { 0.0 }
+            let v = if vkw == 2 { 0.0 }
                 else if css_pt(val, ctx) is .Some(pv) { pv }
                 else { return false }
             if pid == 50 { style.letter_spacing = v } else { style.word_spacing = v }
@@ -11107,7 +11109,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
         }
         58 => css_apply_text_decoration(mut style, val, ctx)
         59 => {
-            if str_eq(v_lower, "none") {
+            if vkw == 0 {
                 style.text_underline = false; style.text_line_through = false; style.text_overline = false
                 true
             } else {
@@ -11129,7 +11131,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
         60 => { if css_parse_color_with_current(val, style.color) is .Some(dc) { style.text_decoration_color = .Some(dc); true } else { false } }
         61 => { if css_parse_text_decoration_style(v_lower) is .Some(ds) { style.text_decoration_style = ds; true } else { false } }
         62 => {
-            if str_eq(v_lower, "auto") {
+            if vkw == 1 {
                 style.text_decoration_thickness = 0.0
                 style.text_decoration_thickness_from_font = false
                 style.text_decoration_thickness_pct = 0.0
@@ -11447,7 +11449,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
         }
         117 => { if css_pt(val, ctx) is .Some(v) { style.outline_offset = v; true } else { false } }
         118 => {
-            if str_eq(v_lower, "auto") { style.aspect_ratio = 0.0; true }
+            if vkw == 1 { style.aspect_ratio = 0.0; true }
             else {
                 // Support CSS Sizing 4 dual syntax: `auto <ratio>` / `<ratio> auto`
                 let r_str = v_lower.trim()
@@ -11487,7 +11489,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
             _ => false
         }
         123 => {
-            if str_eq(v_lower, "auto") { style.column_count = 0; true }
+            if vkw == 1 { style.column_count = 0; true }
             else if css_parse_i32(v_lower) is .Some(cc) { if cc >= 1 { style.column_count = cc.to_u32(); true } else { false } }
             else { false }
         }
@@ -11499,7 +11501,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
             }
             true
         }
-        130 => { style.page_name = if str_eq(v_lower, "auto") { "" } else { val.trim() }; true }
+        130 => { style.page_name = if vkw == 1 { "" } else { val.trim() }; true }
         131 => { style.string_set = css_parse_string_set(val); true }
         132 | 133 | 162 => {
             let ops = css_parse_counter_ops(val, if pid == 133 { 1 } else { 0 })
@@ -11591,11 +11593,11 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
             _ => false
         }
         163 => {
-            if str_eq(v_lower, "none") {
+            if vkw == 0 {
                 style.quotes_none = true
                 style.quotes = []
                 true
-            } else if str_eq(v_lower, "auto") {
+            } else if vkw == 1 {
                 style.quotes_none = false
                 style.quotes = []
                 true
@@ -11626,7 +11628,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
             _ => false
         }
         165 => {
-            if str_eq(v_lower, "none") {
+            if vkw == 0 {
                 style.container_name = ""
                 true
             } else {
@@ -11669,7 +11671,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
             true
         }
         168 | 169 => {
-            if str_eq(v_lower, "none") {
+            if vkw == 0 {
                 style.line_clamp = 0u32
                 style.line_clamp_standard = false
                 true
@@ -11687,7 +11689,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
             _ => false
         }
         171 => {
-            if str_eq(v_lower, "none") {
+            if vkw == 0 {
                 style.list_style_image_url = ""
                 true
             } else {
@@ -11696,7 +11698,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
             }
         }
         172 => {
-            if str_eq(v_lower, "auto") {
+            if vkw == 1 {
                 style.accent_color = .None
                 true
             } else if css_parse_color_with_current(val, style.color) is .Some(ac) {
@@ -11766,7 +11768,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
             } else { false }
         }
         180 => {
-            if str_eq(v_lower, "auto") {
+            if vkw == 1 {
                 style.will_change_sc = false
                 style.will_change_fixed_cb = false
                 true
@@ -11830,7 +11832,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
             }
         }
         184 => {
-            if str_eq(v_lower, "none") {
+            if vkw == 0 {
                 style.bookmark_level = 0i8
                 true
             } else if css_parse_i32(v_lower) is .Some(lv) {
@@ -11849,7 +11851,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
             if has_c {
                 style.bookmark_label = move toks
                 true
-            } else if str_eq(v_lower, "none") || str_eq(v_lower, "normal") {
+            } else if vkw == 0 || vkw == 2 {
                 style.bookmark_label = []
                 true
             } else {
@@ -11864,14 +11866,14 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
             }
         }
         187 => {
-            style.numeric = if str_eq(v_lower, "normal") { FontNumeric.Normal }
+            style.numeric = if vkw == 2 { FontNumeric.Normal }
                 else if str_eq(v_lower, "tabular-nums") { FontNumeric.Tabular }
                 else { FontNumeric.Unsupported }
             true
         }
         188 | 189 => css_apply_border_image(mut style, val, v_lower, ctx)
         190 => {
-            if str_eq(v_lower, "none") {
+            if vkw == 0 {
                 style.text_shadows = []
                 true
             } else {
@@ -11894,10 +11896,10 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
             }
         }
         191 => {
-            if str_eq(v_lower, "none") {
+            if vkw == 0 {
                 style.text_decoration_skip_ink_none = true
                 true
-            } else if str_eq(v_lower, "auto") || str_eq(v_lower, "all") {
+            } else if vkw == 1 || str_eq(v_lower, "all") {
                 style.text_decoration_skip_ink_none = false
                 true
             } else { false }
@@ -12737,12 +12739,14 @@ priv fn css_own_font_weight(style: ComputedStyle, parent: ComputedStyle, matched
         } else if str_eq(m.property, "font-weight") {
             if css_resolve_var_chain_opt(m.value, tree, node_id, mut node_props) is .Some(rv) {
                 let v = css_norm(rv)
-                if str_eq(v, "normal") { w = 400u16 }
-                else if str_eq(v, "bold") { w = 700u16 }
-                else if str_eq(v, "bolder") { w = if parent.font_weight < 400u16 { 400u16 } else if parent.font_weight < 600u16 { 700u16 } else { 900u16 } }
-                else if str_eq(v, "lighter") { w = if parent.font_weight < 600u16 { 100u16 } else if parent.font_weight < 800u16 { 400u16 } else { 700u16 } }
-                else if css_parse_f64(v) is .Some(n) {
-                    if n >= 1.0 && n <= 1000.0 { w = n.to_u16() }
+                match packed_str_idx(";normal;bold;bolder;lighter;", v) {
+                    0 => w = 400u16
+                    1 => w = 700u16
+                    2 => w = if parent.font_weight < 400u16 { 400u16 } else if parent.font_weight < 600u16 { 700u16 } else { 900u16 }
+                    3 => w = if parent.font_weight < 600u16 { 100u16 } else if parent.font_weight < 800u16 { 400u16 } else { 700u16 }
+                    _ => if css_parse_f64(v) is .Some(n) {
+                        if n >= 1.0 && n <= 1000.0 { w = n.to_u16() }
+                    }
                 }
             }
         }
@@ -13053,9 +13057,10 @@ priv fn css_apply_matched_list(
     }
     for i in 0..matched.len() {
         let p = matched[i].property
-        if str_eq(p, "line-height") {
+        let pk = packed_str_idx(";line-height;font;all;", p)
+        if pk == 0 {
             css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, mut node_props, ctx_lh)
-        } else if str_eq(p, "font") {
+        } else if pk == 1 {
             let saved_fs = style.font_size
             let saved_ff = style.font_family.clone()
             let saved_fw = style.font_weight
@@ -13067,30 +13072,35 @@ priv fn css_apply_matched_list(
             style.font_weight = saved_fw
             style.font_style = saved_fst
             style.font_variant = saved_fv
-        } else if str_eq(p, "all") {
+        } else if pk == 2 {
             let rv_opt = css_resolve_var_chain_opt(matched[i].value, tree, node_id, mut node_props)
             let vl = match rv_opt {
                 .Some(rv) => css_norm(rv)
                 .None => "unset"
             }
-            if str_eq(vl, "initial") {
-                style.line_height = 1.3
-                style.line_height_is_mult = true
-                style.line_height_is_normal = true
-            } else if str_eq(vl, "inherit") || str_eq(vl, "unset") {
-                style.line_height = parent.line_height
-                style.line_height_is_mult = parent.line_height_is_mult
-                style.line_height_is_normal = parent.line_height_is_normal
-            } else if str_eq(vl, "revert") {
-                if ua_opt is .Some(ua) {
-                    style.line_height = ua.line_height
-                    style.line_height_is_mult = ua.line_height_is_mult
-                    style.line_height_is_normal = ua.line_height_is_normal
-                } else {
+            match packed_str_idx(";initial;inherit;unset;revert;", vl) {
+                0 => {
+                    style.line_height = 1.3
+                    style.line_height_is_mult = true
+                    style.line_height_is_normal = true
+                }
+                1 | 2 => {
                     style.line_height = parent.line_height
                     style.line_height_is_mult = parent.line_height_is_mult
                     style.line_height_is_normal = parent.line_height_is_normal
                 }
+                3 => {
+                    if ua_opt is .Some(ua) {
+                        style.line_height = ua.line_height
+                        style.line_height_is_mult = ua.line_height_is_mult
+                        style.line_height_is_normal = ua.line_height_is_normal
+                    } else {
+                        style.line_height = parent.line_height
+                        style.line_height_is_mult = parent.line_height_is_mult
+                        style.line_height_is_normal = parent.line_height_is_normal
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -13521,6 +13531,10 @@ priv fn css_collect_presentational_decls(
         return
     }
     let tag: view str = tree.tag_pool[node.tag_id.to_u64()]
+    // 0:table 1:hr 2:font 3:body 4:td 5:th 6:img 7:ol 8:li 9:ul 10:caption 11:input
+    // 12:bdi 13:bdo 14:output 15:tr 16:thead 17:tbody 18:tfoot 19:col 20:colgroup
+    // 21:object 22:embed 23:iframe
+    let tag_k = packed_str_idx(";table;hr;font;body;td;th;img;ol;li;ul;caption;input;bdi;bdo;output;tr;thead;tbody;tfoot;col;colgroup;object;embed;iframe;", tag)
     let di: u32 = 0
     let has_own_valign = false
     let has_explicit_dir = false
@@ -13529,8 +13543,8 @@ priv fn css_collect_presentational_decls(
     let hr_color = ""
     let hr_align = ""
     // Elements whose align attribute floats them or sets vertical-align (HTML Rendering §15.4.3)
-    let is_img_like = packed_str_has(";img;object;embed;iframe;", tag)
-        || (str_eq(tag, "input") && str_eq(std.text.ascii_lower_str((tree.node_get_attr(node_id, "type") ?? "").trim()), "image"))
+    let is_img_like = tag_k == 6 || tag_k >= 21
+        || (tag_k == 11 && str_eq(std.text.ascii_lower_str((tree.node_get_attr(node_id, "type") ?? "").trim()), "image"))
     if node.data_len > 0 {
         let start = node.data_start.to_u64()
         let end = start + node.data_len.to_u64()
@@ -13543,19 +13557,19 @@ priv fn css_collect_presentational_decls(
                 let aval = tree.attr_value(ai)
                 match pid {
                     0 => { let lv = aval.trim(); if !lv.is_empty() { base.lang = lv } }
-                    1 => {
-                        let dl = css_norm(aval)
-                        if str_eq(dl, "rtl") { base.direction = Direction.Rtl; base.dir_auto = false; has_explicit_dir = true }
-                        else if str_eq(dl, "ltr") { base.direction = Direction.Ltr; base.dir_auto = false; has_explicit_dir = true }
-                        else if str_eq(dl, "auto") { base.dir_auto = true; has_explicit_dir = true }
+                    1 => match packed_str_idx(";rtl;ltr;auto;", css_norm(aval)) {
+                        0 => { base.direction = Direction.Rtl; base.dir_auto = false; has_explicit_dir = true }
+                        1 => { base.direction = Direction.Ltr; base.dir_auto = false; has_explicit_dir = true }
+                        2 => { base.dir_auto = true; has_explicit_dir = true }
+                        _ => {}
                     }
-                    2 => if str_eq(tag, "ol") || str_eq(tag, "li") {
+                    2 => if tag_k == 7 || tag_k == 8 {
                         let lst = match packed_str_idx(";a;A;i;I;1;disc;circle;square;none;", aval.trim()) {
                             0 => "lower-alpha", 1 => "upper-alpha", 2 => "lower-roman", 3 => "upper-roman"
                             4 => "decimal", 5 => "disc", 6 => "circle", 7 => "square", 8 => "none", _ => ""
                         }
                         if !lst.is_empty() { css_push_pres(mut matched, "list-style-type", lst, mut di) }
-                    } else if str_eq(tag, "ul") {
+                    } else if tag_k == 9 {
                         let lst = css_norm(aval)
                         if packed_str_has(";disc;circle;square;none;", lst) {
                             css_push_pres(mut matched, "list-style-type", lst, mut di)
@@ -13563,16 +13577,18 @@ priv fn css_collect_presentational_decls(
                     }
                     3 => {
                         let al = css_norm(aval)
-                        if str_eq(tag, "table") {
-                            if str_eq(al, "center") {
+                        // 0:center 1:left 2:right 3:top 4:bottom 5:justify
+                        let alk = packed_str_idx(";center;left;right;top;bottom;justify;", al)
+                        if tag_k == 0 {
+                            if alk == 0 {
                                 css_push_pres(mut matched, "margin-left", "auto", mut di)
                                 css_push_pres(mut matched, "margin-right", "auto", mut di)
-                            } else if str_eq(al, "left") || str_eq(al, "right") {
+                            } else if alk == 1 || alk == 2 {
                                 css_push_pres(mut matched, "float", al, mut di)
                             }
-                        } else if str_eq(tag, "hr") {
+                        } else if tag_k == 1 {
                             hr_align = al
-                        } else if str_eq(tag, "caption") && (str_eq(al, "top") || str_eq(al, "bottom")) {
+                        } else if tag_k == 10 && (alk == 3 || alk == 4) {
                             css_push_pres(mut matched, "caption-side", al, mut di)
                         } else if is_img_like {
                             let (fl, va) = match packed_str_idx(";left;right;top;middle;center;absmiddle;abscenter;bottom;baseline;texttop;absbottom;", al) {
@@ -13592,63 +13608,64 @@ priv fn css_collect_presentational_decls(
                             } else if !va.is_empty() {
                                 css_push_pres(mut matched, "vertical-align", va, mut di)
                             }
-                        } else if str_eq(al, "center") {
+                        } else if alk == 0 {
                             css_push_pres(mut matched, "text-align", "-webkit-center", mut di)
-                        } else if packed_str_has(";left;right;justify;", al) {
+                        } else if alk == 1 || alk == 2 || alk == 5 {
                             css_push_pres(mut matched, "text-align", al, mut di)
                         }
                     }
-                    4 => if packed_str_has(";td;th;tr;thead;tbody;tfoot;", tag) {
+                    4 => if tag_k == 4 || tag_k == 5 || (tag_k >= 15 && tag_k <= 18) {
                         let vl = css_norm(aval)
                         if packed_str_has(";top;middle;bottom;baseline;", vl) {
                             css_push_pres(mut matched, "vertical-align", vl, mut di)
                             has_own_valign = true
                         }
                     }
-                    5 => if packed_str_has(";body;table;td;th;tr;thead;tbody;tfoot;col;colgroup;", tag) {
+                    5 => if tag_k == 0 || (tag_k >= 3 && tag_k <= 5) || (tag_k >= 15 && tag_k <= 20) {
                         let bv = aval.trim()
                         if !bv.is_empty() { css_push_pres(mut matched, "background-color", bv, mut di) }
                     }
-                    6 => if str_eq(tag, "table") {
+                    6 => if tag_k == 0 {
                         let raw = aval.trim()
                         if css_parse_f64(raw) is .Some(px) {
                             if px >= 0.0 { css_push_pres(mut matched, "border-spacing", "${raw}px", mut di) }
                         }
                     }
                     7 | 8 => {
-                        let ok = if pid == 7 { packed_str_has(";table;td;th;col;img;hr;", tag) } else { packed_str_has(";table;td;th;tr;img;", tag) }
+                        let ok = if pid == 7 { tag_k == 0 || tag_k == 1 || (tag_k >= 4 && tag_k <= 6) || tag_k == 19 }
+                            else { tag_k == 0 || (tag_k >= 4 && tag_k <= 6) || tag_k == 15 }
                         if ok {
                             let dv = css_html_dimension(aval)
                             if !dv.is_empty() { css_push_pres(mut matched, if pid == 7 { "width" } else { "height" }, dv, mut di) }
                         }
                     }
-                    9 => if str_eq(tag, "table") || str_eq(tag, "img") {
-                        let bw = css_parse_html_border_px(aval, if str_eq(tag, "table") { 1.0 } else { 0.0 })
+                    9 => if tag_k == 0 || tag_k == 6 {
+                        let bw = css_parse_html_border_px(aval, if tag_k == 0 { 1.0 } else { 0.0 })
                         if bw > 0.0 {
                             // A table with a bordercolor attribute gets a solid border (Chrome's
                             // HTMLTableElement), coloured by that attribute (23); otherwise outset.
-                            let outset = str_eq(tag, "table") && !css_html_table_has_bordercolor(tree, node_id)
+                            let outset = tag_k == 0 && !css_html_table_has_bordercolor(tree, node_id)
                             css_push_pres(mut matched, "border-width", "${std.text.show(bw)}px", mut di)
                             css_push_pres(mut matched, "border-style", if outset { "outset" } else { "solid" }, mut di)
                         }
                     }
-                    10 => if str_eq(tag, "hr") {
+                    10 => if tag_k == 1 {
                         if css_parse_f64(aval.trim()) is .Some(sz) {
                             if sz > 0.0 { hr_size = .Some(sz) }
                         }
-                    } else if str_eq(tag, "font") {
+                    } else if tag_k == 2 {
                         let kw = css_html_font_size_kw(aval)
                         if !kw.is_empty() { css_push_pres(mut matched, "font-size", kw, mut di) }
                     }
-                    11 => if str_eq(tag, "hr") { hr_noshade = true }
-                    12 => if str_eq(tag, "font") {
+                    11 => if tag_k == 1 { hr_noshade = true }
+                    12 => if tag_k == 2 {
                         let cv = css_html_legacy_color(aval)
                         if !cv.is_empty() { css_push_pres(mut matched, "color", cv, mut di) }
-                    } else if str_eq(tag, "hr") {
+                    } else if tag_k == 1 {
                         let cv = aval.trim()
                         if !cv.is_empty() { hr_color = cv }
                     }
-                    13 => if str_eq(tag, "table") {
+                    13 => if tag_k == 0 {
                         let rl = css_norm(aval)
                         if packed_str_has(";all;rows;cols;groups;none;", rl) {
                             css_push_pres(mut matched, "border-collapse", "collapse", mut di)
@@ -13660,7 +13677,7 @@ priv fn css_collect_presentational_decls(
                             }
                         }
                     }
-                    14 | 15 | 16 | 17 => if str_eq(tag, "body") {
+                    14 | 15 | 16 | 17 => if tag_k == 3 {
                         let dv = css_html_dimension(aval)
                         if !dv.is_empty() {
                             if pid == 14 || pid == 16 {
@@ -13684,18 +13701,18 @@ priv fn css_collect_presentational_decls(
                             }
                         }
                     }
-                    20 => if str_eq(tag, "td") || str_eq(tag, "th") {
+                    20 => if tag_k == 4 || tag_k == 5 {
                         css_push_pres(mut matched, "white-space", "nowrap", mut di)
                     }
-                    21 => if str_eq(tag, "font") {
+                    21 => if tag_k == 2 {
                         let fv = css_html_font_face(aval)
                         if !fv.is_empty() { css_push_pres(mut matched, "font-family", fv, mut di) }
                     }
-                    22 => if str_eq(tag, "body") {
+                    22 => if tag_k == 3 {
                         let cv = css_html_legacy_color(aval)
                         if !cv.is_empty() { css_push_pres(mut matched, "color", cv, mut di) }
                     }
-                    23 => if str_eq(tag, "table") {
+                    23 => if tag_k == 0 {
                         // A legacy colour value, also with border="0" or no border attribute (for
                         // a border set in CSS), as in Chrome.
                         let cv = css_html_legacy_color(aval)
@@ -13708,7 +13725,7 @@ priv fn css_collect_presentational_decls(
         }
     }
 
-    if str_eq(tag, "hr") {
+    if tag_k == 1 {
         if !hr_color.is_empty() || hr_noshade {
             let hc: str = if !hr_color.is_empty() { hr_color.clone() } else { "#808080" }
             css_push_pres(mut matched, "border-style", "solid", mut di)
@@ -13723,20 +13740,21 @@ priv fn css_collect_presentational_decls(
                 css_push_pres(mut matched, "height", "${std.text.show(inner_h)}px", mut di)
             }
         }
-        if packed_str_has(";left;right;center;", hr_align) {
-            css_push_pres(mut matched, "margin-left", if str_eq(hr_align, "left") { "0px" } else { "auto" }, mut di)
-            css_push_pres(mut matched, "margin-right", if str_eq(hr_align, "right") { "0px" } else { "auto" }, mut di)
+        let hrak = packed_str_idx(";left;right;center;", hr_align)
+        if hrak >= 0 {
+            css_push_pres(mut matched, "margin-left", if hrak == 0 { "0px" } else { "auto" }, mut di)
+            css_push_pres(mut matched, "margin-right", if hrak == 1 { "0px" } else { "auto" }, mut di)
         }
     }
 
-    if str_eq(tag, "bdi") && !has_explicit_dir {
+    if tag_k == 12 && !has_explicit_dir {
         base.dir_auto = true
     }
-    if has_explicit_dir && !str_eq(tag, "bdi") && !str_eq(tag, "bdo") && !str_eq(tag, "output") {
+    if has_explicit_dir && !(tag_k >= 12 && tag_k <= 14) {
         css_push_pres(mut matched, "unicode-bidi", "isolate", mut di)
     }
 
-    if str_eq(tag, "td") || str_eq(tag, "th") {
+    if tag_k == 4 || tag_k == 5 {
         let cur = node.parent
         let found_valign = has_own_valign
         let found_cellpadding = false
@@ -13786,24 +13804,26 @@ priv fn css_collect_presentational_decls(
                     }
                 }
                 if tree.node_get_attr(cur, "rules") is .Some(rv) {
-                    let rl = css_norm(rv)
-                    if str_eq(rl, "all") {
-                        css_push_pres(mut matched, "border-width", "1px", mut di)
-                        css_push_pres(mut matched, "border-style", "solid", mut di)
-                    } else if str_eq(rl, "cols") {
-                        css_push_pres(mut matched, "border-left-width", "1px", mut di)
-                        css_push_pres(mut matched, "border-right-width", "1px", mut di)
-                        css_push_pres(mut matched, "border-left-style", "solid", mut di)
-                        css_push_pres(mut matched, "border-right-style", "solid", mut di)
-                    } else if str_eq(rl, "none") {
-                        css_push_pres(mut matched, "border-style", "none", mut di)
+                    match packed_str_idx(";all;cols;none;", css_norm(rv)) {
+                        0 => {
+                            css_push_pres(mut matched, "border-width", "1px", mut di)
+                            css_push_pres(mut matched, "border-style", "solid", mut di)
+                        }
+                        1 => {
+                            css_push_pres(mut matched, "border-left-width", "1px", mut di)
+                            css_push_pres(mut matched, "border-right-width", "1px", mut di)
+                            css_push_pres(mut matched, "border-left-style", "solid", mut di)
+                            css_push_pres(mut matched, "border-right-style", "solid", mut di)
+                        }
+                        2 => css_push_pres(mut matched, "border-style", "none", mut di)
+                        _ => {}
                     }
                 }
                 break
             }
             cur = pnode.parent
         }
-    } else if packed_str_has(";tr;tbody;thead;tfoot;", tag) {
+    } else if tag_k >= 15 && tag_k <= 18 {
         let cur = node.parent
         let steps: u32 = 0
         while cur != DOM_NONE && steps < 3 {
@@ -13816,8 +13836,8 @@ priv fn css_collect_presentational_decls(
             if str_eq(ptag, "table") {
                 if tree.node_get_attr(cur, "rules") is .Some(rv) {
                     let rl = css_norm(rv)
-                    if (str_eq(tag, "tr") && str_eq(rl, "rows"))
-                        || ((packed_str_has(";tbody;thead;tfoot;", tag)) && str_eq(rl, "groups"))
+                    if (tag_k == 15 && str_eq(rl, "rows"))
+                        || (tag_k >= 16 && str_eq(rl, "groups"))
                     {
                         css_push_pres(mut matched, "border-top-width", "1px", mut di)
                         css_push_pres(mut matched, "border-bottom-width", "1px", mut di)

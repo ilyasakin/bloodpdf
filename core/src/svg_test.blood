@@ -1062,7 +1062,7 @@ test "inline SVG use inherits instance fonts and honors explicit styles inside d
     let styled = compute_styles(dom, sheet, 200.0, 100.0)
     let reg = FontRegistry.new()
     let target = Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }
-    let cmds = render_svg_with_resources(dom, dom.first_child(0u32), target, mut reg, Color.black(), styled, Map.new())
+    let cmds = render_svg_with_resources(dom, dom.first_child(0u32), target, mut reg, Color.black(), styled, [])
     let runs: Vec<TextRun> = []
     for cmd in cmds {
         if cmd is DrawCommand.DrawText { run } { runs.push(run.clone()) }
@@ -1090,8 +1090,7 @@ test "an SVG image without a viewBox is scaled from its own size" {
 test "SVG image opacity group contains the viewBox transform" {
     let dom = parse_html("<svg viewBox='1000 1000 100 100'><image x='1000' y='1000' width='100' height='100' opacity='.5'/></svg>")
     let root = dom.first_child(0u32)
-    let images = Map.new<u32, RasterImageRef>()
-    images.insert(dom.first_child(root), RasterImageRef { id: 1u32, width: 100.0, height: 100.0 })
+    let images: Vec<(u32, RasterImageRef)> = [(dom.first_child(root), RasterImageRef { id: 1u32, width: 100.0, height: 100.0 })]
     let reg = FontRegistry.new()
     let styled = compute_styles(dom, parse_stylesheet(""), 100.0, 100.0)
     let cmds = render_svg_with_resources(dom, root, Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 },
@@ -1141,7 +1140,7 @@ test "SVG-01 css stylesheet cascade var and important on inline svg" {
         if dom.nodes[i].kind == NodeKind.Element && svg_lower_ascii(dom.node_tag(nid)) == "svg" { break nid }
     } else { 0u32 }
     let reg = FontRegistry.new()
-    let cmds = render_svg_with_resources(dom, svg_id, Rect { x: 0.0, y: 0.0, w: 340.0, h: 120.0 }, mut reg, Color.black(), styled, Map.new())
+    let cmds = render_svg_with_resources(dom, svg_id, Rect { x: 0.0, y: 0.0, w: 340.0, h: 120.0 }, mut reg, Color.black(), styled, [])
     // 4 visible paths (.hide is skipped!)
     assert cmds.len() == 4
     match cmds[0] {
@@ -1189,7 +1188,7 @@ test "SVG-02 use href resolves document-wide across hidden svg icon sprite" {
         if dom.nodes[i].kind == NodeKind.Element && (svg_get_attr_ci(dom, nid, "id") ?? "") == "target" { break nid }
     } else { 0u32 }
     let reg = FontRegistry.new()
-    let cmds = render_svg_with_resources(dom, target_svg, Rect { x: 0.0, y: 0.0, w: 75.0, h: 75.0 }, mut reg, Color.black(), styled, Map.new())
+    let cmds = render_svg_with_resources(dom, target_svg, Rect { x: 0.0, y: 0.0, w: 75.0, h: 75.0 }, mut reg, Color.black(), styled, [])
     let found_star = false
     for cmd in cmds {
         if cmd is DrawCommand.DrawPath { path } {
@@ -2423,7 +2422,7 @@ test "inline svg inherits fill and stroke set on its HTML ancestors" {
         if dom.nodes[i].kind == NodeKind.Element && svg_lower_ascii(dom.node_tag(nid)) == "svg" { break nid }
     } else { 0u32 }
     let reg = FontRegistry.new()
-    let cmds = render_svg_with_resources(dom, svg_id, Rect { x: 0.0, y: 0.0, w: 60.0, h: 60.0 }, mut reg, Color.black(), styled, Map.new())
+    let cmds = render_svg_with_resources(dom, svg_id, Rect { x: 0.0, y: 0.0, w: 60.0, h: 60.0 }, mut reg, Color.black(), styled, [])
     assert cmds.len() == 2
     match cmds[0] {
         DrawCommand.DrawPath { path } => {
@@ -2451,7 +2450,7 @@ priv fn svg_test_nth_svg_fill(html: str, css: str, n: u64) -> Option<Color> {
         }
         if seen == n {
             let reg = FontRegistry.new()
-            let cmds = render_svg_with_resources(dom, nid, Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, mut reg, Color.black(), styled, Map.new())
+            let cmds = render_svg_with_resources(dom, nid, Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, mut reg, Color.black(), styled, [])
             for c in cmds {
                 if c is DrawCommand.DrawPath { path } { return path.fill_color }
             }

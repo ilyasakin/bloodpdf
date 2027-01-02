@@ -5267,7 +5267,7 @@ test "svg inherited fill and stroke ignore invalid raw values" {
     assert st.style_of(css_find_id(tree, "c5")).svg_inherited == "fill:#ffa500;stroke:#000080;"
     assert st.style_of(css_find_id(tree, "c6")).svg_inherited == "fill:currentColor;stroke:none;"
     let reg = FontRegistry.new()
-    let cmds = render_svg_with_resources(tree, css_find_id(tree, "s1"), Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, mut reg, Color.black(), st, Map.new())
+    let cmds = render_svg_with_resources(tree, css_find_id(tree, "s1"), Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, mut reg, Color.black(), st, [])
     let found = false
     for c in cmds {
         if c is DrawCommand.DrawPath { path } {
@@ -5316,7 +5316,7 @@ test "svg inherited properties respect all initial unset revert" {
     assert st.style_of(css_find_id(tree, "a7")).svg_inherited == "fill:#ffa500;"
     assert st.style_of(css_find_id(tree, "a8")).svg_inherited == "fill:#ffa500;stroke:#000080;"
     let reg = FontRegistry.new()
-    let cmds = render_svg_with_resources(tree, css_find_id(tree, "sa1"), Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, mut reg, Color.black(), st, Map.new())
+    let cmds = render_svg_with_resources(tree, css_find_id(tree, "sa1"), Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, mut reg, Color.black(), st, [])
     let found = false
     for c in cmds {
         if c is DrawCommand.DrawPath { path } {

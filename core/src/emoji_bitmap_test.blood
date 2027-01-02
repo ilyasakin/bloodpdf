@@ -353,7 +353,7 @@ test "CBDT does not override COLR primary font or U+FE0E text presentation" {
     let opts_colr = RenderOptions.default()
     opts_colr.compress = false
     add_font_option(mut opts_colr, "Color", 400, FontStyle.Normal, colr_data)
-    add_font_option(mut opts_colr, "Emoji", 400, FontStyle.Normal, emoji_data.clone())
+    add_font_option(mut opts_colr, "Emoji", 400, FontStyle.Normal, emoji_data)
     let res_colr = render_html_to_pdf("<p style='font-family:Color'>😀</p>", opts_colr)
     let pdf_colr = res_colr.pdf_bytes.view_of()
     assert engine_test_bytes_contains_ascii(pdf_colr, "1 0 0 rg")
@@ -363,8 +363,8 @@ test "CBDT does not override COLR primary font or U+FE0E text presentation" {
     // 2. U+FE0E text presentation must suppress CBDT bitmap color emoji when text font has glyph.
     let opts_fe0e = RenderOptions.default()
     opts_fe0e.compress = false
-    add_font_option(mut opts_fe0e, "Text", 400, FontStyle.Normal, text_data.clone())
-    add_font_option(mut opts_fe0e, "Emoji", 400, FontStyle.Normal, emoji_data.clone())
+    add_font_option(mut opts_fe0e, "Text", 400, FontStyle.Normal, text_data)
+    add_font_option(mut opts_fe0e, "Emoji", 400, FontStyle.Normal, emoji_data)
     let res_fe0e = render_html_to_pdf("<p style='font-family:Text'>😀&#xFE0E;</p>", opts_fe0e)
     let pdf_fe0e = res_fe0e.pdf_bytes.view_of()
     assert engine_test_count_ascii(pdf_fe0e, " Do\n") == 0

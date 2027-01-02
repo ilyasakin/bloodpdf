@@ -3358,6 +3358,8 @@ priv fn font_push_hex4(mut out: std.bytes.Bytes, v: u16) {
     font_push_hex_u32(mut out, v.to_u32())
 }
 
+const TOUNICODE_CMAP_HEAD: str = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n"
+
 pub fn build_to_unicode_cmap(entries: [GlyphUnicodeEntry]) -> str {
     build_to_unicode_cmap_with_seqs(entries, [])
 }
@@ -3384,7 +3386,8 @@ priv fn build_to_unicode_cmap_with_seqs(entries: [GlyphUnicodeEntry], seqs: [str
     }
 
     let out = std.bytes.Bytes.with_capacity(512 + sorted.len() * 20)
-    b_str(mut out, "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo <<\n  /Registry (Adobe)\n  /Ordering (UCS)\n  /Supplement 0\n>> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+    b_str(mut out, TOUNICODE_CMAP_HEAD)
+    b_str(mut out, "<0000> <FFFF>\nendcodespacerange\n")
 
     // Emit in chunks of at most 100 entries (Adobe TN #5411 / ISO 32000-1 limit)
     let n = sorted.len()
