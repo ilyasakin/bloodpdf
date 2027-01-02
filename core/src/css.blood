@@ -13123,6 +13123,133 @@ priv fn css_html_pixel_count(raw: str) -> Option<f64> {
     .None
 }
 
+priv fn css_hex_digit_val(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { (c - 48u8).to_u32() }
+    else if c >= 'a' && c <= 'f' { (c - 87u8).to_u32() }
+    else if c >= 'A' && c <= 'F' { (c - 55u8).to_u32() }
+    else { 0u32 }
+}
+
+// HTML "rules for parsing a legacy colour value" (<font color>, <body text>): the CSS colour names
+// (not transparent) and #rgb are read as such; anything else, bare hex digits ("ff0000") or other
+// text ("chucknorris" is #c00000), goes through the legacy hex rules, as in Chrome. Functional
+// notations (rgb(), hsl(), color-mix() ...) and system colours are not evaluated. Returns a CSS
+// colour, or "" when the value gives no colour.
+priv fn css_html_legacy_color(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "" }
+    let lower = std.text.ascii_lower_str(t)
+    if str_eq(lower, "transparent") { return "" }
+    let all_alpha = for i in 0..lower.len() {
+        if !std.text.is_ascii_alpha(lower.byte(i)) { break false }
+    } else { true }
+    if all_alpha && packed_str_idx(CSS_COLOR_NAMES, lower) >= 0 { return lower }
+    if t.len() == 4 && t.byte(0) == '#' {
+        if css_hex_digit(t.byte(1)) is .Some(_) && css_hex_digit(t.byte(2)) is .Some(_) && css_hex_digit(t.byte(3)) is .Some(_) {
+            return t.clone()
+        }
+    }
+    // Chrome's legacy rules: after a leading '#', the first 128 UTF-16 code units (a code point
+    // outside the BMP is two, each read as "0"), anything but a hex digit read as '0'.
+    let digits: Vec<u8> = []
+    let first = true
+    for ch in t.chars() {
+        let cp: u32 = ch
+        if first {
+            first = false
+            if cp == 35u32 { continue }
+        }
+        if digits.len() >= 128 { break }
+        if cp > 0xFFFFu32 {
+            digits.push('0')
+            if digits.len() < 128 { digits.push('0') }
+            continue
+        }
+        let is_hex = cp < 128u32 && css_hex_digit(cp.to_u8()) is .Some(_)
+        digits.push(if is_hex { cp.to_u8() } else { '0' })
+    }
+    // One to three digits: one hex digit (0-15) per component ("fff" is #0f0f0f).
+    if digits.len() <= 3 {
+        if digits.len() < 3 { digits.resize_u8(3, '0') }
+        return "rgb(${css_hex_digit_val(digits[0])}, ${css_hex_digit_val(digits[1])}, ${css_hex_digit_val(digits[2])})"
+    }
+    let need = (digits.len() + 2) / 3 * 3
+    if need > digits.len() { digits.resize_u8(need, '0') }
+    let clen = digits.len() / 3
+    let off: u64 = 0
+    let len = clen
+    if len > 8 { off = len - 8; len = 8 }
+    while len > 2 && digits[off] == '0' && digits[clen + off] == '0' && digits[2 * clen + off] == '0' {
+        off += 1
+        len -= 1
+    }
+    let comps: Vec<u32> = []
+    for k in 0u64..3u64 {
+        let base = k * clen + off
+        comps.push(css_hex_digit_val(digits[base]) * 16 + css_hex_digit_val(digits[base + 1]))
+    }
+    "rgb(${comps[0]}, ${comps[1]}, ${comps[2]})"
+}
+
+// <font face>: Chrome reads it as a font-family value and ignores it when it isn't one. So a
+// function (var(), env() ...), a CSS-wide keyword (inherit, revert ...) or `default` as a
+// family name, or a value that could end the declaration gives "", and is never handed to the
+// cascade, where var() would be substituted and revert applied.
+priv fn css_html_font_face(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "" }
+    let q: u8 = 0u8
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if q != 0u8 {
+            if c == q { q = 0u8 } else if c == '\\' { return "" }
+            continue
+        }
+        if c == '"' || c == '\'' {
+            q = c
+        } else if c == '(' || c == ')' || c == ';' || c == '{' || c == '}' || c == '!' || c == '\\' {
+            return ""
+        }
+    }
+    if q != 0u8 { return "" }
+    for part in css_split_top_level(t, ',') {
+        if part.is_empty() { return "" }
+        let lp = std.text.ascii_lower_str(part)
+        if packed_str_has(";inherit;initial;unset;revert;revert-layer;default;", lp) { return "" }
+    }
+    t.clone()
+}
+
+// <font size>: 1-7, or +n / -n from 3 (HTML "rules for parsing a legacy font size"), as the
+// keywords x-small .. xxx-large.
+priv fn css_html_font_size_kw(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "" }
+    let mode: i32 = 0
+    let i: u64 = 0
+    if t.byte(0) == '+' { mode = 1; i = 1 } else if t.byte(0) == '-' { mode = -1; i = 1 }
+    let v: i32 = 0
+    let any = false
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' {
+        if v < 1000 { v = v * 10 + (t.byte(i) - 48u8).to_i32() }
+        any = true
+        i += 1
+    }
+    if !any { return "" }
+    if mode == 1 { v = 3 + v } else if mode == -1 { v = 3 - v }
+    if v > 7 { v = 7 }
+    if v < 1 { v = 1 }
+    match v {
+        1 => "x-small"
+        2 => "small"
+        3 => "medium"
+        4 => "large"
+        5 => "x-large"
+        6 => "xx-large"
+        _ => "xxx-large"
+    }
+}
+
 @inline(never)
 priv fn css_push_pres_decl(mut matched: Vec<CssMatchedDecl>, prop: str, val: str, idx: u32) {
     matched.push(CssMatchedDecl {
@@ -13156,7 +13283,7 @@ priv fn css_parse_html_border_px(raw: str, empty_val: f64) -> f64 {
 
 priv const CSS_SVG_TEXT_ATTRS: str = ";font-size;letter-spacing;word-spacing;font-family;font-weight;font-style;font-variant-ligatures;font-variant-numeric;"
 priv const CSS_SVG_CASCADE_PROPS: str = ";display;visibility;color;opacity;overflow;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;stroke-miterlimit;fill-rule;clip-rule;clip-path;stroke-dasharray;stroke-dashoffset;fill-opacity;stroke-opacity;text-anchor;dominant-baseline;alignment-baseline;vector-effect;paint-order;stop-color;stop-opacity;transform;transform-origin;marker;marker-start;marker-mid;marker-end;mask;mask-type;filter;"
-priv const CSS_PRES_ATTRS: str = ";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;border;size;noshade;color;rules;marginwidth;marginheight;leftmargin;topmargin;hspace;vspace;nowrap;face;"
+priv const CSS_PRES_ATTRS: str = ";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;border;size;noshade;color;rules;marginwidth;marginheight;leftmargin;topmargin;hspace;vspace;nowrap;face;text;"
 
 priv fn css_node_may_have_presentational(tree: DomTree, dom: CssDomIndex, node_id: u32) -> bool {
     let idx = node_id.to_u64()
@@ -13383,27 +13510,16 @@ priv fn css_collect_presentational_decls(
                             if sz > 0.0 { hr_size = .Some(sz) }
                         }
                     } else if str_eq(tag, "font") {
-                        let raw = aval.trim()
-                        if !raw.is_empty() {
-                            let rel = raw.starts_with("+") || raw.starts_with("-")
-                            if css_parse_i32(raw) is .Some(nv) {
-                                let idx64 = if rel { 3i64 + nv.to_i64() } else { nv.to_i64() }
-                                let clamped = if idx64 < 1i64 { 1 } else if idx64 > 7i64 { 7 } else { idx64.to_i32() }
-                                let kw = match clamped {
-                                    1 => "x-small", 2 => "small", 3 => "medium", 4 => "large"
-                                    5 => "x-large", 6 => "xx-large", _ => "xxx-large"
-                                }
-                                css_push_pres(mut matched, "font-size", kw, mut di)
-                            }
-                        }
+                        let kw = css_html_font_size_kw(aval)
+                        if !kw.is_empty() { css_push_pres(mut matched, "font-size", kw, mut di) }
                     }
                     11 => if str_eq(tag, "hr") { hr_noshade = true }
-                    12 => if str_eq(tag, "hr") || str_eq(tag, "font") {
+                    12 => if str_eq(tag, "font") {
+                        let cv = css_html_legacy_color(aval)
+                        if !cv.is_empty() { css_push_pres(mut matched, "color", cv, mut di) }
+                    } else if str_eq(tag, "hr") {
                         let cv = aval.trim()
-                        if !cv.is_empty() {
-                            if str_eq(tag, "hr") { hr_color = cv }
-                            else { css_push_pres(mut matched, "color", cv, mut di) }
-                        }
+                        if !cv.is_empty() { hr_color = cv }
                     }
                     13 => if str_eq(tag, "table") {
                         let rl = css_norm(aval)
@@ -13445,8 +13561,12 @@ priv fn css_collect_presentational_decls(
                         css_push_pres(mut matched, "white-space", "nowrap", mut di)
                     }
                     21 => if str_eq(tag, "font") {
-                        let fv = aval.trim()
+                        let fv = css_html_font_face(aval)
                         if !fv.is_empty() { css_push_pres(mut matched, "font-family", fv, mut di) }
+                    }
+                    22 => if str_eq(tag, "body") {
+                        let cv = css_html_legacy_color(aval)
+                        if !cv.is_empty() { css_push_pres(mut matched, "color", cv, mut di) }
                     }
                     _ => {}
                 }

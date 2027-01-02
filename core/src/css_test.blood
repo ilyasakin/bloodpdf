@@ -5084,3 +5084,87 @@ test "test_reg190_layer_ranks_deep_name_no_collision" {
     let st3 = compute_styles(tree3, sheet3, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     assert st3.style_of(css_find_id(tree3, "t")).color == Color.rgb(0, 170, 0)
 }
+
+// <font color size face> and <body text> are presentational hints in Chrome (HTML Rendering
+// §15.3.1/§15.3.3); they used to be ignored. Legacy colour values accept bare hex digits and
+// junk, and <font size> maps 1-7 and +n/-n to x-small .. xxx-large.
+test "font color size face and body text attributes map to CSS like Chrome" {
+    let html = """
+    <html><body text="003300"><p id="p">t</p>
+    <font id="f1" color="red" size="5" face="Georgia, serif">a</font>
+    <font id="f2" color="ff8000" size="+3">b</font>
+    <font id="f3" color="chucknorris" size="1">c</font>
+    <font id="f4" size="-1"><span id="s4">d</span></font>
+    <font id="f5" size="9" color="">e</font>
+    <font id="f6" size="x">f</font>
+    <font id="f7" face="Courier">g</font>
+    <font id="f8" size="2px">h</font>
+    </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert st.style_of(css_find_id(tree, "p")).color == Color.rgb(0, 0x33, 0)
+    let f1 = st.style_of(css_find_id(tree, "f1"))
+    assert f1.color == Color.rgb(255, 0, 0)
+    assert css_test_approx(f1.font_size, 18.0)
+    assert f1.font_family.len() >= 1 && f1.font_family[0] == "Georgia"
+    let f2 = st.style_of(css_find_id(tree, "f2"))
+    assert f2.color == Color.rgb(255, 0x80, 0)
+    assert css_test_approx(f2.font_size, 24.0)
+    let f3 = st.style_of(css_find_id(tree, "f3"))
+    assert f3.color == Color.rgb(0xC0, 0, 0)
+    assert css_test_approx(f3.font_size, 7.5)
+    assert css_test_approx(st.style_of(css_find_id(tree, "s4")).font_size, 9.75)
+    let f5 = st.style_of(css_find_id(tree, "f5"))
+    assert css_test_approx(f5.font_size, 36.0)
+    assert f5.color == Color.rgb(0, 0x33, 0)
+    assert css_test_approx(st.style_of(css_find_id(tree, "f6")).font_size, 12.0)
+    // face on its own, and a size with trailing text (digits up to the first non-digit)
+    let f7 = st.style_of(css_find_id(tree, "f7")).font_family
+    assert f7.len() >= 1 && f7[0] == "Courier"
+    assert css_test_approx(st.style_of(css_find_id(tree, "f8")).font_size, 9.75)
+}
+
+// Legacy colour attributes take only colour names and #rgb as CSS: functional notations and
+// system colours go through the legacy hex rules like any other text, per code point (Chrome
+// reads UTF-16), and one to three digits give one hex digit per channel. <font face> is ignored
+// when it is not a font-family list: var() and CSS-wide keywords never reach the cascade.
+test "legacy colour and face attributes evaluate no CSS functions or keywords" {
+    let html = """
+    <html><body style="--x: Courier; font-family: Helvetica">
+    <font id="c1" color="rgb(0,0,255)">a</font>
+    <font id="c2" color="hsl(120, 100%, 50%)">a</font>
+    <font id="c3" color="Canvas">a</font>
+    <font id="c4" color="currentcolor">a</font>
+    <font id="c5" color="\u{e9}1a2b3c">a</font>
+    <font id="c6" color="\u{1F600}aabbcc">a</font>
+    <font id="c7" color="fff">a</font>
+    <font id="c8" color="#fff">a</font>
+    <font id="c9" color="NAVY">a</font>
+    <font id="c10" color="transparent">a</font>
+    <font id="f1" face="var(--x)">a</font>
+    <font id="f2" face="revert">a</font>
+    <font id="f3" face="Georgia, inherit">a</font>
+    <font id="f4" face="env(x), serif">a</font>
+    <font id="f5" face="'Foo (Bold)', serif">a</font>
+    <font id="f6" face="'inherit'">a</font>
+    </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let want = [
+        ("c1", Color.rgb(0, 0, 37)), ("c2", Color.rgb(0, 1, 80)), ("c3", Color.rgb(202, 0, 160)),
+        ("c4", Color.rgb(192, 224, 0)), ("c5", Color.rgb(1, 43, 192)), ("c6", Color.rgb(0, 171, 204)),
+        ("c7", Color.rgb(15, 15, 15)), ("c8", Color.rgb(255, 255, 255)), ("c9", Color.rgb(0, 0, 128)),
+        ("c10", Color.rgb(0, 0, 0)),
+    ]
+    for (id, c) in want {
+        assert st.style_of(css_find_id(tree, id)).color == c
+    }
+    for id in ["f1", "f2", "f3", "f4"] {
+        let ff = st.style_of(css_find_id(tree, id)).font_family
+        assert ff.len() == 1 && ff[0] == "Helvetica"
+    }
+    assert st.style_of(css_find_id(tree, "f5")).font_family[0] == "Foo (Bold)"
+    assert st.style_of(css_find_id(tree, "f6")).font_family[0] == "inherit"
+}
