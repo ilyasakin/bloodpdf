@@ -289,17 +289,16 @@ priv fn render_dom_impl(
     let has_ptc = styled_has_page_target_counters(styled)
     let p3_dom_opt: Option<DomTree> = .None
     let p3_styled_opt: Option<StyledTree> = .None
-    let p3_fonts_opt: Option<FontRegistry> = .None
     let p3_sheet_opt: Option<Stylesheet> = .None
+    let own_faces = fonts.ttfs.len() // those of the templates come after them
     if has_ptc {
         let p1_dom = dom.clone()
         let p1_styled = styled.clone()
-        let p1_fonts = fonts.clone()
         let p1_warnings: Vec<str> = []
         let p1_layout = layout_document_with_pages_and_cache(
             move p1_dom,
             move p1_styled,
-            mut p1_fonts,
+            mut fonts,
             mut ext_images,
             content_w,
             content_h,
@@ -309,7 +308,7 @@ priv fn render_dom_impl(
             options,
         )
         let p1_templates = PageTemplates.prepare(
-            options, meta.title, measure_first_page(sheet, options), mut p1_fonts, mut ext_images, mut p1_warnings,
+            options, meta.title, measure_first_page(sheet, options), mut fonts, mut ext_images, mut p1_warnings,
         )
         let p1_paged = paginate_document_compressed(
             move p1_layout.root,
@@ -321,7 +320,7 @@ priv fn render_dom_impl(
             sheet,
             options,
             meta.title,
-            mut p1_fonts,
+            mut fonts,
             p1_layout.images.view_of(),
             mut p1_templates,
             move p1_layout.relayout_ctx,
@@ -332,7 +331,7 @@ priv fn render_dom_impl(
         target_pages = move p1_paged.anchor_pages
         p3_dom_opt = .Some(dom.clone())
         p3_styled_opt = .Some(styled.clone())
-        p3_fonts_opt = .Some(fonts.clone())
+        fonts.forget_text(own_faces)
         p3_sheet_opt = .Some(sheet.clone())
     }
     let pre_pass2_warnings_len = warnings.len()
@@ -377,8 +376,8 @@ priv fn render_dom_impl(
     )
     // Fixed-point Pass 3 convergence if TOC pagination shifted any anchor's page number between Pass 1 & Pass 2
     if has_ptc && !anchor_maps_equal(target_pages, paged.anchor_pages) {
-        if move p3_dom_opt is .Some(d3) && move p3_styled_opt is .Some(s3) && move p3_fonts_opt is .Some(f3) && move p3_sheet_opt is .Some(sh3) {
-            fonts = move f3
+        if move p3_dom_opt is .Some(d3) && move p3_styled_opt is .Some(s3) && move p3_sheet_opt is .Some(sh3) {
+            fonts.forget_text(own_faces)
             sheet = move sh3
             warnings.truncate(pre_pass2_warnings_len)
             layout_out = layout_document_with_pages_and_cache(

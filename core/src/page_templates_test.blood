@@ -260,3 +260,13 @@ test "header and footer bottom-positioned elements match Chrome 159 (GH #98)" {
         assert found
     }
 }
+
+test "a font that only a template declares is not used for the body" {
+    let face = font_test_calt_data_uri()
+    let o = tpl_options("<style>@font-face{font-family:HeaderOnly;src:url($face)}</style><div style=\"font:9pt HeaderOnly\">xyz</div>", "")
+    o.compress = false
+    // The page reference has the body laid out again after the templates
+    let html = "<style>p{font:16px HeaderOnly,Helvetica} p::after{content:target-counter(\"#x\",page)}</style><p id=\"x\">abc</p>"
+    let pdf = std.text.from_utf8_lossy(render_html_to_pdf(html, o).pdf_bytes)
+    assert pdf.contains("(abc") && pdf.split("/FontFile2").len() == 2u64
+}

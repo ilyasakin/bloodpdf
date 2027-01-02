@@ -2251,12 +2251,12 @@ test "non-ASCII pair cache distinguishes colliding glyph keys across subset rese
         })?
     } catch { PdfError { .. } => { assert false; return } }
     // Zero ASCII hints select the glyph-pair path, even for the synthetic A/V pair.
-    assert font_kern_slot(1, 2) == font_kern_slot(1, 258)
-    assert font_pair_kern_1000_mut(mut reg.ttfs[0], 0, 0, 1, 2) == -80.0
+    assert font_kern_slot(1, 2) == font_kern_slot(1, 514)
+    assert font_pair_kern_1000(reg.ttfs[0], 0u32, 0x1_0002u32) == -80.0
     reg.reset_render_state()
-    assert font_pair_kern_1000_ro(reg.ttfs[0], 0u32, 0x1_0002u32) == -80.0
-    assert font_pair_kern_1000_mut(mut reg.ttfs[0], 0, 0, 1, 258) == 0.0
-    assert font_pair_kern_1000_ro(reg.ttfs[0], 0u32, 0x1_0002u32) == -80.0
+    assert font_pair_kern_1000(reg.ttfs[0], 0u32, 0x1_0002u32) == -80.0
+    assert font_pair_kern_1000(reg.ttfs[0], 0u32, 0x1_0202u32) == 0.0
+    assert font_pair_kern_1000(reg.ttfs[0], 0u32, 0x1_0002u32) == -80.0
 }
 
 priv fn font_test_ttf_to_woff1(ttf: [u8]) -> (Vec<u8>, u64) {
@@ -4626,6 +4626,54 @@ priv fn font_test_build_ot_ttf(
         tables.push(FontOutTable { tag: font_tag(71, 80, 79, 83), data: move v })
     }
     font_assemble_sfnt(mut tables)
+}
+
+priv fn font_test_u16s(words: [u16]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for w in words { b.push_u16_be(w) }
+    b.into_vec()
+}
+
+test "the digest of a coverage table has the bits of its glyphs, and all bits when a font has too many entries" {
+    let all = 0xFFFF_FFFF_FFFF_FFFFu64
+    let entries: u64 = 4
+    let glyphs = font_test_u16s([1, 2, 3, 130])
+    assert ot_cov_digest(glyphs, 0, 8, mut entries) == ((1u64 << 3) | (1u64 << 2), 1u64 | (1u64 << 2))
+    let ranges = font_test_u16s([2, 1, 62, 65, 0])
+    assert ot_cov_digest(ranges, 0, 10, mut entries) == ((3u64 << 62) | 3u64, 3u64)
+    assert ot_cov_digest(font_test_u16s([2, 1, 5, 4200, 0]), 0, 10, mut entries) == (all, all)
+    // One entry was left, and now none is.
+    assert entries == 0
+    assert ot_cov_digest(glyphs, 0, 8, mut entries) == (all, all)
+}
+
+test "full shaping applies what an earlier lookup makes possible and the positions of each script" {
+    // 1-4 are é, a, b and я, 500 wide. 'liga' makes éa 6, 300 wide, and 'calt' makes that 7, 700 wide.
+    let gsub = font_test_u16s([
+        1, 0, 10, 32, 58, 1, 0x4446, 0x4C54, 8, 4, 0, 0, 0xFFFF, 2, 0, 1,
+        2, 0x6361, 0x6C74, 14, 0x6C69, 0x6761, 20, 0, 1, 1, 0, 1, 0,
+        2, 6, 38, 4, 0, 1, 8, 1, 8, 1, 14, 1, 1, 1, 1, 4, 6, 2, 2, 1, 0, 1, 8, 1, 6, 1, 1, 1, 6,
+    ])
+    // 'kern' makes я narrower by 100 in Cyrillic, and does nothing in other scripts
+    let gpos = font_test_u16s([
+        1, 0, 10, 46, 60, 2, 0x4446, 0x4C54, 14, 0x6379, 0x726C, 24, 4, 0, 0, 0xFFFF, 0, 4, 0, 0, 0xFFFF, 1, 0,
+        1, 0x6B65, 0x726E, 8, 0, 1, 0, 1, 4, 1, 0, 1, 8, 1, 8, 4, 0xFF9C, 1, 1, 4,
+    ])
+    let cmap: Vec<GlyphUnicodeEntry> = [
+        GlyphUnicodeEntry { gid: 2, codepoint: 0x61 }, GlyphUnicodeEntry { gid: 3, codepoint: 0x62 },
+        GlyphUnicodeEntry { gid: 1, codepoint: 0xE9 }, GlyphUnicodeEntry { gid: 4, codepoint: 0x44F },
+    ]
+    let data = font_test_build_ot_ttf(
+        1000, [500, 500, 500, 500, 500, 500, 300, 700], cmap.view_of(), [], gsub.view_of(), gpos.view_of(),
+    )
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf_owned(FontInput { family: "Calt", weight: 400, style: FontStyle.Normal, data })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let cases: Vec<(str, f64)> = [("éab", 1200.0), ("яb", 900.0), ("яb", 900.0), ("éb", 1000.0), ("яb", 900.0)]
+    for (text, units) in cases {
+        assert std.f64.abs(reg.measure_text(fid, text, 10.0, 0.0) - units * font_adv_pt_per_unit(10.0, 1000)) < 1.0e-6
+    }
 }
 
 test "g1 gdef mark attachment type and accurate ignore marks" {

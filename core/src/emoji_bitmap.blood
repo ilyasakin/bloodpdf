@@ -200,6 +200,7 @@ priv fn emoji_use_picture_advances(mut ttf: ParsedTrueType, face: ColorFace) {
         if ttf.ascii_gid.len() == 128 && ttf.ascii_adv.len() == 128 {
             for cp in 0u64..128u64 {
                 ttf.ascii_adv[cp] = ttf_glyph_advance_1000(ttf, ttf.ascii_gid[cp])
+                ttf.ascii_raw[cp] = ttf_glyph_advance_raw(ttf, ttf.ascii_gid[cp])
             }
         }
     }
