@@ -77,7 +77,7 @@ pub fn MeasuredBoxes.of(dom: DomTree, attr: str) -> MeasuredBoxes {
 // of an earlier batch, so this starts at every new node with an older parent.
 @inline(never)
 pub fn MeasuredBoxes.add_batch(mut m: MeasuredBoxes, dom: DomTree, attr: str, min_id: u32) -> () {
-    if attr.is_empty() { return }
+    if str_empty(attr) { return }
     let name = std.text.ascii_lower_str(attr)
     for i in min_id..dom.nodes.len().to_u32() {
         let parent = dom.nodes[i.to_u64()].parent

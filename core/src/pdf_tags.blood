@@ -1,5 +1,11 @@
 namespace bloodpdf
 
+priv const XREF_PACKED_BIT: u64 = 0x8000_0000_0000_0000u64
+priv const XREF_OFFSET_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+priv const OWNER_RESOLVED_BIT: u32 = 0x8000_0000u32
+priv const OWNER_ID_MASK: u32 = 0x7FFF_FFFFu32
+priv const TAG_NONE_IDX: u32 = 0xFFFF_FFFFu32
+
 // Each page or Form has its own dense MCID space. An annotation uses
 // one ParentTree key directly, without a marked-content array.
 priv struct TagSource {
@@ -20,11 +26,49 @@ priv fn begin_mark(mut tr: PageResourceTracker, mut s: std.bytes.Bytes, owner: u
     }
 }
 
+// Unified marked-content opener for text runs (handles untagged /ActualText,
+// PDF/UA-1 combined /MCID + /ActualText, and /Artifact + /ActualText).
+priv fn begin_text_mark(
+    mut tr: PageResourceTracker,
+    mut s: std.bytes.Bytes,
+    owner: u32,
+    has_actual_text: bool,
+    actual_text: str,
+) -> bool {
+    if tr.tagged && !tr.in_figure {
+        if owner == 0u32 {
+            if has_actual_text {
+                b_str(mut s, "/Artifact << /ActualText ")
+                push_pdf_utf16be_hex(mut s, actual_text)
+                b_str(mut s, " >> BDC\n")
+            } else {
+                b_str(mut s, "/Artifact BMC\n")
+            }
+        } else {
+            b_str(mut s, "/Span << /MCID ")
+            s.push_u64(tr.owners.len())
+            if has_actual_text {
+                b_str(mut s, " /ActualText ")
+                push_pdf_utf16be_hex(mut s, actual_text)
+            }
+            b_str(mut s, " >> BDC\n")
+            tr.owners.push(owner)
+        }
+        return true
+    }
+    if has_actual_text {
+        push_actual_text_bdc(mut s, actual_text)
+        return true
+    }
+    false
+}
+
 priv fn tag_link_owner(tree: TagTree, id: u32) -> u32 {
-    let n = id.to_u64()
-    while n > 0u64 && n < tree.nodes.len() {
-        if tree.nodes[n].role == "Link" { return n.to_u32() }
-        n = tree.nodes[n].parent.to_u64()
+    let n = id
+    while n > 0u32 && tree.is_resident(n) {
+        let p = tree.phys_idx(n)
+        if str_eq(tree.nodes[p].role, "Link") { return n }
+        n = tree.nodes[p].parent
     }
     0u32
 }
@@ -34,10 +78,14 @@ priv fn tag_ref(mut b: std.bytes.Bytes, id: u32) -> () {
     b_str(mut b, " 0 R")
 }
 
+priv fn tag_can_fold_span(role: str) -> bool {
+    packed_str_has(";TD;TH;P;H1;H2;H3;H4;H5;H6;LBody;Caption;BlockQuote;Quote;Code;Link;Note;", role)
+}
+
 priv fn tag_table_attrs(mut b: std.bytes.Bytes, n: TagNode, default_th_scope: bool) -> () {
     let scope = if !n.scope.is_empty() {
         n.scope
-    } else if default_th_scope && n.role == "TH" {
+    } else if default_th_scope && str_eq(n.role, "TH") {
         "Column"
     } else {
         ""
@@ -59,148 +107,158 @@ priv fn tag_table_attrs(mut b: std.bytes.Bytes, n: TagNode, default_th_scope: bo
     b_str(mut b, " >>")
 }
 
-priv fn tag_content_ref(mut b: std.bytes.Bytes, source: TagSource, mcid: u32) -> () {
-    if source.annotation {
-        b_str(mut b, " << /Type /OBJR /Obj ")
-        tag_ref(mut b, source.object_id)
-    } else {
-        b_str(mut b, " << /Type /MCR /MCID ")
-        b.push_u64(mcid.to_u64())
-        if source.object_id != 0u32 {
-            b_str(mut b, " /Stm ")
-            tag_ref(mut b, source.object_id)
-        }
+priv fn tag_emit_mcr_raw(mut b: std.bytes.Bytes, page_id: u32, stm_id: u32, mcid: u32) -> () {
+    b_str(mut b, " << /Type /MCR /MCID ")
+    b.push_u64(mcid.to_u64())
+    if stm_id != 0u32 {
+        b_str(mut b, " /Stm ")
+        tag_ref(mut b, stm_id)
     }
     b_str(mut b, " /Pg ")
-    tag_ref(mut b, source.page)
+    tag_ref(mut b, page_id)
     b_str(mut b, " >>")
 }
 
-// Group references by semantic owner, preserving DOM order independently
-// of visual paint order. Walk backwards to prune unpainted subtrees. Empty
-// cells in a painted row still occupy a column in the accessible table.
-priv fn emit_tag_tree(mut sw: StreamingPdfWriter) -> u32 {
-    let count = sw.tags.nodes.len()
-    if count < 2u64 { return 0u32 }
-    let ids = Vec.filled<u32>(count, 0u32)
-    let children: Vec<Vec<u32>> = []
-    let refs: Vec<Vec<(u32, u32)>> = []
-    for _ in 0..count {
-        children.push([])
-        refs.push([])
+@inline(never)
+priv fn tag_emit_mcr_pairs(mut b: std.bytes.Bytes, sources: [TagSource], mcr_data: [u32], start: u32, end: u32) -> () {
+    let m = start.to_u64()
+    let e = end.to_u64()
+    while m < e {
+        let src = sources[mcr_data[m * 2u64].to_u64()]
+        let mcid = mcr_data[m * 2u64 + 1u64]
+        if src.annotation {
+            b_str(mut b, " << /Type /OBJR /Obj ")
+            tag_ref(mut b, src.object_id)
+            b_str(mut b, " /Pg ")
+            tag_ref(mut b, src.page)
+            b_str(mut b, " >>")
+        } else {
+            tag_emit_mcr_raw(mut b, src.page, src.object_id, mcid)
+        }
+        m += 1u64
     }
-    for i in 0..sw.w.sources.len() {
-        for j in 0..sw.w.sources[i].owners.len() {
-            let idx = sw.w.sources[i].owners[j].to_u64()
-            refs[idx].push((i.to_u32(), j.to_u32()))
+}
+
+@inline(never)
+priv fn tag_write_struct_elem_header(
+    mut b: std.bytes.Bytes,
+    n: TagNode,
+    logical_id: u64,
+    parent_obj_id: u32,
+    strict_tags: bool,
+) -> () {
+    b_str(mut b, "<< /Type /StructElem /S /")
+    b_str(mut b, n.role)
+    b_str(mut b, " /P ")
+    tag_ref(mut b, parent_obj_id)
+    if str_eq(n.role, "Note") {
+        b_str(mut b, " /ID (note-")
+        b.push_u64(logical_id)
+        b_byte(mut b, 41u8)
+    }
+    if !n.alt.is_empty() {
+        b_str(mut b, " /Alt ")
+        push_pdf_text_string(mut b, n.alt)
+    }
+    if !n.lang.is_empty() {
+        b_str(mut b, " /Lang ")
+        push_pdf_text_string(mut b, n.lang)
+    }
+    tag_table_attrs(mut b, n, strict_tags)
+    b_str(mut b, " /K [")
+}
+
+priv fn tag_build_csr(cnt: [u32]) -> (Vec<u32>, Vec<u32>, u32) {
+    let n = cnt.len()
+    let off = Vec.filled<u32>(n + 1u64, 0u32)
+    let cur = Vec.filled<u32>(n, 0u32)
+    let acc = 0u32
+    for i in 0..n {
+        off[i] = acc
+        cur[i] = acc
+        acc += cnt[i]
+    }
+    off[n] = acc
+    (move off, move cur, acc)
+}
+
+@inline(never)
+priv fn tag_fold_spans_and_alloc(
+    mut w: PdfWriter,
+    nodes: [TagNode],
+    pin_off: u64,
+    start_i: u64,
+    n: u64,
+    pin_guard: u64,
+    mcr_cnt: [u32],
+    mut ids: Vec<u32>,
+    mut live_kids: Vec<u32>,
+    first_kid: [u32],
+    pinned_obj_ids: [u32],
+) -> (Vec<u32>, Vec<u32>) {
+    let folded_span = Vec.filled<u32>(n, TAG_NONE_IDX)
+    let folded_into = Vec.filled<u32>(n, TAG_NONE_IDX)
+    for pi in start_i..n {
+        let is_pin = pin_guard > 0u64 && pi < pin_guard
+        if !is_pin && ids[pi] != 0u32 && live_kids[pi] == 1u32 && mcr_cnt[pi] == 0u32
+            && tag_can_fold_span(nodes[pin_off + pi].role)
+        {
+            let ci = first_kid[pi].to_u64()
+            if ci < n && (pin_guard == 0u64 || ci >= pin_guard) && live_kids[ci] == 0u32 && mcr_cnt[ci] > 0u32 {
+                let cn = nodes[pin_off + ci]
+                if str_eq(cn.role, "Span") && cn.alt.is_empty() && cn.lang.is_empty() {
+                    folded_span[pi] = ci.to_u32()
+                    folded_into[ci] = pi.to_u32()
+                    live_kids[pi] = 0u32
+                }
+            }
         }
     }
-    let root = pdf_alloc_id(mut sw.w)
-    ids[0] = root
-    let pos = count
-    while pos > 1u64 {
-        pos -= 1u64
-        let role = sw.tags.nodes[pos].role
-        // Preserve empty body cells, but omit entirely blank running
-        // row groups used only to reserve space in paged layouts.
-        let cell = role == "TH" || (role == "TD" && !sw.tags.nodes[pos].repeat)
-        if pos == 1u64 || cell || !refs[pos].is_empty() || ids[pos] != 0u32 {
-            ids[pos] = pdf_alloc_id(mut sw.w)
-            if pos > 1u64 { ids[sw.tags.nodes[pos].parent.to_u64()] = 1u32 }
+    for i in start_i..n {
+        if ids[i] == 0u32 || folded_into[i] != TAG_NONE_IDX { continue }
+        if pin_guard > 0u64 && i < pin_guard && i < pinned_obj_ids.len() && pinned_obj_ids[i] != 0u32 {
+            ids[i] = pinned_obj_ids[i]
+        } else {
+            ids[i] = pdf_alloc_id(mut w)
         }
     }
-    for i in 1..count {
-        let n = sw.tags.nodes[i]
-        if ids[i] == 0u32 {
-            if n.role != "TD" || ids[n.parent.to_u64()] == 0u32 { continue }
-            ids[i] = pdf_alloc_id(mut sw.w)
+    for i in start_i..n {
+        if folded_into[i] != TAG_NONE_IDX {
+            ids[i] = ids[folded_into[i].to_u64()]
         }
-        children[n.parent.to_u64()].push(ids[i])
     }
-    if sw.compress {
-        // Only structure dictionaries go in object streams. All their IDs
-        // are now reserved, before the streams themselves are allocated.
-        sw_flush_objs(mut sw)
-        sw.packed = Vec.filled<(u32, u16)>(sw.w.next_id.to_u64(), (0u32, 0u16))
-    }
-    let strict_tags = sw.std_cfg.standard.requires_tagged()
-    for i in 1..count {
-        if ids[i] == 0u32 { continue }
-        let n = sw.tags.nodes[i]
-        let parent = ids[n.parent.to_u64()]
-        let b = std.bytes.Bytes.new()
-        b_str(mut b, "<< /Type /StructElem /S /")
-        b_str(mut b, n.role)
-        b_str(mut b, " /P ")
-        tag_ref(mut b, parent)
-        if n.role == "Note" {
-            b_str(mut b, " /ID (note-")
-            b.push_u64(i)
-            b_byte(mut b, 41u8)
-        }
-        if !n.alt.is_empty() {
-            b_str(mut b, " /Alt ")
-            push_pdf_text_string(mut b, n.alt)
-        }
-        if !n.lang.is_empty() {
-            b_str(mut b, " /Lang ")
-            push_pdf_text_string(mut b, n.lang)
-        }
-        tag_table_attrs(mut b, n, strict_tags)
-        b_str(mut b, " /K [")
-        for j in 0..refs[i].len() {
-            let (src, mcid) = refs[i][j]
-            tag_content_ref(mut b, sw.w.sources[src.to_u64()], mcid)
-        }
-        for k in 0..children[i].len() {
-            b_byte(mut b, 32u8)
-            tag_ref(mut b, children[i][k])
-        }
-        b_str(mut b, " ] >>")
-        pdf_set_object(mut sw.w, ids[i], std.bytes.Bytes.into_vec(move b))
-        if sw.w.objects.len() >= 128u64 { flush_tag_objects(mut sw) }
-    }
-    let b = std.bytes.Bytes.new()
-    b_str(mut b, "<< /Type /StructTreeRoot /K [")
-    tag_ref(mut b, ids[1])
-    b_str(mut b, "] /ParentTree << /Nums [")
-    for i in 0..sw.w.sources.len() {
-        let src = sw.w.sources[i]
-        b_byte(mut b, 32u8)
-        b.push_u64(i)
-        if !src.annotation { b_str(mut b, " [") }
-        for j in 0..src.owners.len() {
-            b_byte(mut b, 32u8)
-            tag_ref(mut b, ids[src.owners[j].to_u64()])
-        }
-        if !src.annotation { b_byte(mut b, 93u8) }
-    }
-    b_str(mut b, " ] >> /ParentTreeNextKey ")
-    b.push_u64(sw.w.sources.len())
-    b_str(mut b, " >>")
-    pdf_set_object(mut sw.w, root, std.bytes.Bytes.into_vec(move b))
-    if sw.compress { flush_tag_objects(mut sw) }
-    root
+    (move folded_span, move folded_into)
 }
 
 // Object offsets in the header are relative to /First, the first body byte.
-priv fn flush_tag_objects(mut sw: StreamingPdfWriter) -> () {
-    if !sw.compress {
-        sw_flush_objs(mut sw)
+@inline(never)
+priv fn flush_pending_tag_objs(mut sw: StreamingPdfWriter) -> () {
+    if sw.pending_tag_objs.is_empty() {
         return
     }
-    let objs = std.mem.take(mut sw.w.objects)
+    let objs = std.mem.take(mut sw.pending_tag_objs)
+    if !sw.compress {
+        for obj in move objs {
+            push_obj_header(mut sw.out, sw.flushed_bytes, mut sw.offsets, obj.id)
+            sw.out.push_bytes(obj.body.view_of())
+            b_str(mut sw.out, "\nendobj\n")
+        }
+        return
+    }
+    let stm_id = pdf_alloc_id(mut sw.w)
     let data = std.bytes.Bytes.new()
     let offset = 0u64
     for i in 0..objs.len() {
         let id = objs[i].id.to_u64()
-        sw.packed[id] = (sw.w.next_id, i.to_u16())
+        ensure_offset_slot(mut sw.offsets, id)
+        sw.offsets[id] = XREF_PACKED_BIT | (stm_id.to_u64() << 16u64) | i
         data.push_u64(id)
         b_byte(mut data, 32u8)
         data.push_u64(offset)
         b_byte(mut data, 10u8)
         offset += objs[i].body.len() + 1u64
     }
+    sw.has_packed = true
     let dict = std.bytes.Bytes.new()
     b_str(mut dict, "/Type /ObjStm /N ")
     dict.push_u64(objs.len())
@@ -210,12 +268,390 @@ priv fn flush_tag_objects(mut sw: StreamingPdfWriter) -> () {
         data.push_bytes(obj.body.view_of())
         b_byte(mut data, 10u8)
     }
-    let _ = pdf_add_stream_object(mut sw.w, dict.view_of(), data.view_of(), true)
-    sw_flush_objs(mut sw)
+    let body = make_stream_object_scratch(dict.view_of(), data.view_of(), true, mut sw.w.deflate)
+    push_obj_header(mut sw.out, sw.flushed_bytes, mut sw.offsets, stm_id)
+    sw.out.push_bytes(body.view_of())
+    b_str(mut sw.out, "\nendobj\n")
 }
 
-// Type 2 entries point into object streams. Regular entries, including the
-// xref stream itself, use absolute offsets even after a client drains pages.
+priv fn sw_push_tag_obj(mut sw: StreamingPdfWriter, id: u32, move body: Vec<u8>) -> () {
+    if !sw.compress {
+        push_obj_header(mut sw.out, sw.flushed_bytes, mut sw.offsets, id)
+        sw.out.push_bytes(body.view_of())
+        b_str(mut sw.out, "\nendobj\n")
+        return
+    }
+    sw.pending_tag_objs.push(PdfObject { id, body: move body })
+    if sw.pending_tag_objs.len() >= 128u64 {
+        flush_pending_tag_objs(mut sw)
+    }
+}
+
+priv fn sw_ensure_pinned_obj_id(mut sw: StreamingPdfWriter, mut tags: TagTree, id: u32) -> u32 {
+    let cur = id
+    while cur > 0u32 && cur < tags.pinned_end {
+        let cu = cur.to_u64()
+        if tags.pinned_obj_ids[cu] == 0u32 {
+            tags.pinned_obj_ids[cu] = pdf_alloc_id(mut sw.w)
+        }
+        cur = tags.nodes[cu].parent
+    }
+    if id < tags.pinned_end { tags.pinned_obj_ids[id.to_u64()] } else { 0u32 }
+}
+
+@inline(never)
+priv fn sw_emit_parent_tree_array(mut sw: StreamingPdfWriter, src_idx: u64, obj_ids: [u32]) -> () {
+    let arr_id = pdf_alloc_id(mut sw.w)
+    let b = std.bytes.Bytes.with_capacity(obj_ids.len() * 10u64 + 4u64)
+    b_byte(mut b, 91u8) // '['
+    for i in 0..obj_ids.len() {
+        b_byte(mut b, 32u8)
+        tag_ref(mut b, obj_ids[i])
+    }
+    b_str(mut b, " ]")
+    sw_push_tag_obj(mut sw, arr_id, std.bytes.Bytes.into_vec(move b))
+    let need = src_idx + 1u64
+    if sw.parent_tree_arr_ids.len() < need {
+        let extra = need - sw.parent_tree_arr_ids.len()
+        sw.parent_tree_arr_ids.reserve(extra)
+        for _ in 0..extra { sw.parent_tree_arr_ids.push(0u32) }
+    }
+    sw.parent_tree_arr_ids[src_idx] = arr_id
+}
+
+priv fn tag_map_local_idx(tags: TagTree, raw: u32, base: u32, safe_limit: u32, is_final: bool) -> Option<u64> {
+    if is_final {
+        if tags.is_resident(raw) { .Some(tags.phys_idx(raw)) } else { .None }
+    } else if raw >= base && raw < safe_limit {
+        .Some((raw - base).to_u64())
+    } else {
+        .None
+    }
+}
+
+// Unified forest emitter shared by incremental `flush_tag_batch` (`is_final=false`) and
+// final `emit_tag_tree` (`is_final=true`). Packs `/StructElem` and per-page `/ParentTree`
+// arrays into `/ObjStm`s and evicts flushed `TagNode`s / page `owners` from RAM.
+@inline(never)
+priv fn sw_emit_tag_forest(
+    mut sw: StreamingPdfWriter,
+    mut tags: TagTree,
+    safe_limit: u32,
+    strict_tags: bool,
+    is_final: bool,
+) -> u32 {
+    let base = tags.evicted_base
+    let pin = tags.pinned_end.to_u64()
+    let pin_off: u64 = 0u64
+    let start_i: u64 = 1u64
+    let n: u64 = tags.nodes.len()
+    let pin_guard: u64 = pin
+    if is_final {
+        if n < 2u64 { return 0u32 }
+        if sw.compress { sw_flush_objs(mut sw) }
+    } else {
+        if tags.pinned_end == 0u32 || safe_limit <= base { return 0u32 }
+        n = (safe_limit - base).to_u64()
+        if pin + n > tags.nodes.len() { return 0u32 }
+        pin_off = pin
+        start_i = 0u64
+        pin_guard = 0u64
+    }
+
+    // Pass 1: flat CSR of MCRs/OBJRs belonging to this range across unflushed sources.
+    let mcr_cnt = Vec.filled<u32>(n, 0u32)
+    for si in sw.flushed_sources_cursor..sw.w.sources.len() {
+        if is_final {
+            if si < sw.parent_tree_arr_ids.len() && sw.parent_tree_arr_ids[si] != 0u32 { continue }
+        } else if sw.w.sources[si].annotation {
+            continue
+        }
+        let ow = sw.w.sources[si].owners.view_of()
+        for j in 0..ow.len() {
+            let raw = ow[j]
+            if (raw & OWNER_RESOLVED_BIT) == 0u32 {
+                if tag_map_local_idx(tags, raw, base, safe_limit, is_final) is .Some(li) {
+                    mcr_cnt[li] += 1u32
+                }
+            }
+        }
+    }
+    let (mcr_off, mcr_cur, total_mcr) = tag_build_csr(mcr_cnt.view_of())
+    let mcr_data = Vec.filled<u32>(total_mcr.to_u64() * 2u64, 0u32)
+    for si in sw.flushed_sources_cursor..sw.w.sources.len() {
+        if is_final {
+            if si < sw.parent_tree_arr_ids.len() && sw.parent_tree_arr_ids[si] != 0u32 { continue }
+        } else if sw.w.sources[si].annotation {
+            continue
+        }
+        let ow = sw.w.sources[si].owners.view_of()
+        for j in 0..ow.len() {
+            let raw = ow[j]
+            if (raw & OWNER_RESOLVED_BIT) == 0u32 {
+                if tag_map_local_idx(tags, raw, base, safe_limit, is_final) is .Some(li) {
+                    let slot = mcr_cur[li].to_u64() * 2u64
+                    mcr_data[slot] = si.to_u32()
+                    mcr_data[slot + 1u64] = j.to_u32()
+                    mcr_cur[li] += 1u32
+                }
+            }
+        }
+    }
+
+    // Pass 2: bottom-up liveness & direct child counting (ids[i] != 0 marks alive).
+    let ids = Vec.filled<u32>(n, 0u32)
+    let live_kids = Vec.filled<u32>(n, 0u32)
+    let first_kid = Vec.filled<u32>(n, TAG_NONE_IDX)
+    let li = n
+    while li > start_i {
+        li -= 1u64
+        let node = tags.nodes[pin_off + li]
+        let cell = str_eq(node.role, "TH") || (str_eq(node.role, "TD") && !node.repeat)
+        let has_pin = is_final && (li == 1u64 || (pin > 0u64 && li < pin
+            && (!tags.pinned_flushed_kids[li].is_empty() || tags.pinned_obj_ids[li] != 0u32)))
+        if cell || mcr_cnt[li] > 0u32 || has_pin || ids[li] != 0u32 {
+            ids[li] = 1u32
+            if !is_final || li > 1u64 {
+                if tag_map_local_idx(tags, node.parent, base, safe_limit, is_final) is .Some(pli) {
+                    ids[pli] = 1u32
+                    live_kids[pli] += 1u32
+                    first_kid[pli] = li.to_u32()
+                }
+            }
+        }
+    }
+    for i in start_i..n {
+        if ids[i] == 0u32 && str_eq(tags.nodes[pin_off + i].role, "TD") {
+            let p = tags.nodes[pin_off + i].parent
+            if tag_map_local_idx(tags, p, base, safe_limit, is_final) is .Some(pli) {
+                if ids[pli] != 0u32 {
+                    ids[i] = 1u32
+                    live_kids[pli] += 1u32
+                    first_kid[pli] = i.to_u32()
+                }
+            } else if !is_final && p < tags.pinned_end && tags.pinned_obj_ids[p.to_u64()] != 0u32 {
+                ids[i] = 1u32
+            }
+        }
+    }
+
+    // Pass 3: fold trivial leaf Spans & allocate PDF object IDs.
+    let root = if is_final {
+        let r = pdf_alloc_id(mut sw.w)
+        ids[0] = r
+        r
+    } else { 0u32 }
+    let (folded_span, folded_into) = tag_fold_spans_and_alloc(
+        mut sw.w, tags.nodes.view_of(), pin_off, start_i, n, pin_guard,
+        mcr_cnt.view_of(), mut ids, mut live_kids, first_kid.view_of(), tags.pinned_obj_ids.view_of(),
+    )
+
+    // Pass 4: build flat CSR of local children (child local indices) & attach batch roots to pinned parents.
+    let (kid_off, kid_cur, kacc) = tag_build_csr(live_kids.view_of())
+    let kid_idx = Vec.filled<u32>(kacc.to_u64(), 0u32)
+    for i in start_i..n {
+        if ids[i] == 0u32 || folded_into[i] != TAG_NONE_IDX { continue }
+        let p = tags.nodes[pin_off + i].parent
+        if !is_final || i > 1u64 {
+            if tag_map_local_idx(tags, p, base, safe_limit, is_final) is .Some(pli) {
+                kid_idx[kid_cur[pli].to_u64()] = i.to_u32()
+                kid_cur[pli] += 1u32
+            } else if !is_final && p > 0u32 && p < tags.pinned_end {
+                let _ = sw_ensure_pinned_obj_id(mut sw, mut tags, p)
+                tags.pinned_flushed_kids[p.to_u64()].push(ids[i])
+            }
+        }
+    }
+
+    // Pass 5: emit /StructElem objects directly into sw (packed into /ObjStm when compressed).
+    for i in start_i..n {
+        if ids[i] == 0u32 || folded_into[i] != TAG_NONE_IDX { continue }
+        let node = tags.nodes[pin_off + i]
+        let p_obj = if is_final && i == 1u64 {
+            root
+        } else if tag_map_local_idx(tags, node.parent, base, safe_limit, is_final) is .Some(pli) {
+            ids[pli]
+        } else {
+            tags.pinned_obj_ids[node.parent.to_u64()]
+        }
+        let logical_id = if !is_final {
+            base.to_u64() + i
+        } else if pin == 0u64 || i < pin {
+            i
+        } else {
+            base.to_u64() + (i - pin)
+        }
+        let b = std.bytes.Bytes.new()
+        tag_write_struct_elem_header(mut b, node, logical_id, p_obj, strict_tags)
+        if is_final && pin > 0u64 && i < pin {
+            let pr = tags.pinned_refs.view_of()
+            let r = 0u64
+            while r + 3u64 < pr.len() {
+                if pr[r] == i.to_u32() {
+                    tag_emit_mcr_raw(mut b, pr[r + 1u64], pr[r + 2u64], pr[r + 3u64])
+                }
+                r += 4u64
+            }
+        }
+        tag_emit_mcr_pairs(mut b, sw.w.sources.view_of(), mcr_data.view_of(), mcr_off[i], mcr_off[i + 1u64])
+        if folded_span[i] != TAG_NONE_IDX {
+            let fs = folded_span[i].to_u64()
+            tag_emit_mcr_pairs(mut b, sw.w.sources.view_of(), mcr_data.view_of(), mcr_off[fs], mcr_off[fs + 1u64])
+        }
+        let ks = kid_off[i].to_u64()
+        let ke = kid_off[i + 1u64].to_u64()
+        if is_final && pin > 0u64 && i < pin && !tags.pinned_flushed_kids[i].is_empty() {
+            for k in ks..ke {
+                let cph = kid_idx[k].to_u64()
+                if cph < pin {
+                    b_byte(mut b, 32u8)
+                    tag_ref(mut b, ids[cph])
+                }
+            }
+            for fk in 0..tags.pinned_flushed_kids[i].len() {
+                b_byte(mut b, 32u8)
+                tag_ref(mut b, tags.pinned_flushed_kids[i][fk])
+            }
+            for k in ks..ke {
+                let cph = kid_idx[k].to_u64()
+                if cph >= pin {
+                    b_byte(mut b, 32u8)
+                    tag_ref(mut b, ids[cph])
+                }
+            }
+        } else {
+            for k in ks..ke {
+                b_byte(mut b, 32u8)
+                tag_ref(mut b, ids[kid_idx[k].to_u64()])
+            }
+        }
+        b_str(mut b, " ] >>")
+        sw_push_tag_obj(mut sw, ids[i], std.bytes.Bytes.into_vec(move b))
+    }
+
+    // Pass 6: flush completed per-page /ParentTree arrays and free page owners immediately.
+    if !is_final {
+        let can_advance = true
+        for si in sw.flushed_sources_cursor..sw.w.sources.len() {
+            if si < sw.parent_tree_arr_ids.len() && sw.parent_tree_arr_ids[si] != 0u32 {
+                if can_advance { sw.flushed_sources_cursor = si + 1u64 }
+                continue
+            }
+            if sw.w.sources[si].annotation {
+                can_advance = false
+                continue
+            }
+            let ow_len = sw.w.sources[si].owners.len()
+            if ow_len == 0u64 {
+                if can_advance { sw.flushed_sources_cursor = si + 1u64 }
+                continue
+            }
+            let all_ready = for j in 0..ow_len {
+                let raw = sw.w.sources[si].owners[j]
+                if (raw & OWNER_RESOLVED_BIT) == 0u32 && raw >= tags.pinned_end && (raw < base || raw >= safe_limit) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if all_ready {
+                let page_id = sw.w.sources[si].page
+                let stm_id = sw.w.sources[si].object_id
+                let arr = Vec.filled<u32>(ow_len, 0u32)
+                for j in 0..ow_len {
+                    let raw = sw.w.sources[si].owners[j]
+                    if (raw & OWNER_RESOLVED_BIT) != 0u32 {
+                        arr[j] = raw & OWNER_ID_MASK
+                    } else if raw < tags.pinned_end {
+                        let pid = sw_ensure_pinned_obj_id(mut sw, mut tags, raw)
+                        tags.pinned_refs.push(raw)
+                        tags.pinned_refs.push(page_id)
+                        tags.pinned_refs.push(stm_id)
+                        tags.pinned_refs.push(j.to_u32())
+                        arr[j] = pid
+                    } else {
+                        arr[j] = ids[(raw - base).to_u64()]
+                    }
+                }
+                sw_emit_parent_tree_array(mut sw, si, arr.view_of())
+                sw.w.sources[si].owners = []
+                if can_advance { sw.flushed_sources_cursor = si + 1u64 }
+            } else {
+                can_advance = false
+                for j in 0..ow_len {
+                    let raw = sw.w.sources[si].owners[j]
+                    if (raw & OWNER_RESOLVED_BIT) == 0u32 && raw >= base && raw < safe_limit {
+                        sw.w.sources[si].owners[j] = OWNER_RESOLVED_BIT | ids[(raw - base).to_u64()]
+                    }
+                }
+            }
+        }
+        tags.evict_range(safe_limit)
+        return 0u32
+    }
+
+    for si in sw.flushed_sources_cursor..sw.w.sources.len() {
+        if si < sw.parent_tree_arr_ids.len() && sw.parent_tree_arr_ids[si] != 0u32 { continue }
+        if sw.w.sources[si].annotation || sw.w.sources[si].owners.is_empty() { continue }
+        let ow_len = sw.w.sources[si].owners.len()
+        let arr = Vec.filled<u32>(ow_len, 0u32)
+        for j in 0..ow_len {
+            let raw = sw.w.sources[si].owners[j]
+            arr[j] = if (raw & OWNER_RESOLVED_BIT) != 0u32 { raw & OWNER_ID_MASK } else { ids[tags.phys_idx(raw)] }
+        }
+        sw_emit_parent_tree_array(mut sw, si, arr.view_of())
+        sw.w.sources[si].owners = []
+    }
+
+    // Pass 7: emit compact /StructTreeRoot referencing per-page indirect /ParentTree arrays.
+    let b = std.bytes.Bytes.new()
+    b_str(mut b, "<< /Type /StructTreeRoot /K [")
+    tag_ref(mut b, ids[1])
+    b_str(mut b, "] /ParentTree << /Nums [")
+    for si in 0..sw.w.sources.len() {
+        b_byte(mut b, 32u8)
+        b.push_u64(si)
+        if si < sw.parent_tree_arr_ids.len() && sw.parent_tree_arr_ids[si] != 0u32 {
+            b_byte(mut b, 32u8)
+            tag_ref(mut b, sw.parent_tree_arr_ids[si])
+        } else if sw.w.sources[si].annotation && !sw.w.sources[si].owners.is_empty() {
+            let raw = sw.w.sources[si].owners[0]
+            let oid = if (raw & OWNER_RESOLVED_BIT) != 0u32 { raw & OWNER_ID_MASK } else { ids[tags.phys_idx(raw)] }
+            b_byte(mut b, 32u8)
+            tag_ref(mut b, oid)
+        } else {
+            b_str(mut b, " []")
+        }
+    }
+    b_str(mut b, " ] >> /ParentTreeNextKey ")
+    b.push_u64(sw.w.sources.len())
+    b_str(mut b, " >>")
+    sw_push_tag_obj(mut sw, root, std.bytes.Bytes.into_vec(move b))
+    flush_pending_tag_objs(mut sw)
+    root
+}
+
+pub fn StreamingPdfWriter.flush_tag_batch(
+    mut sw: StreamingPdfWriter,
+    mut tags: TagTree,
+    safe_limit: u32,
+    strict_tags: bool,
+) -> () {
+    let _ = sw_emit_tag_forest(mut sw, mut tags, safe_limit, strict_tags, false)
+}
+
+@inline(never)
+priv fn emit_tag_tree(mut sw: StreamingPdfWriter) -> u32 {
+    let strict_tags = sw.std_cfg.standard.requires_tagged()
+    let tags = std.mem.replace(mut sw.tags, TagTree { nodes: [], lang: "" })
+    let root = sw_emit_tag_forest(mut sw, mut tags, 0u32, strict_tags, true)
+    sw.tags = move tags
+    root
+}
+
+// Type 2 entries point into object streams (encoded with XREF_PACKED_BIT in sw.offsets).
+// Regular entries, including the xref stream itself, use absolute byte offsets.
+@inline(never)
 priv fn write_xref_stream(mut sw: StreamingPdfWriter) -> () {
     let id = pdf_alloc_id(mut sw.w)
     let start = sw.flushed_bytes + sw.out.len()
@@ -227,13 +663,16 @@ priv fn write_xref_stream(mut sw: StreamingPdfWriter) -> () {
     data.push_u64_be(0u64)
     data.push_u16_be(65535u16)
     for i in 1..size {
-        if i < sw.packed.len() && sw.packed[i].0 != 0u32 {
+        let entry = if i < sw.offsets.len() { sw.offsets[i] } else { 0u64 }
+        if (entry & XREF_PACKED_BIT) != 0u64 {
+            let stm_id = (entry & XREF_OFFSET_MASK) >> 16u64
+            let slot = (entry & 0xFFFFu64).to_u16()
             b_byte(mut data, 2u8)
-            data.push_u64_be(sw.packed[i].0.to_u64())
-            data.push_u16_be(sw.packed[i].1)
+            data.push_u64_be(stm_id)
+            data.push_u16_be(slot)
         } else {
             b_byte(mut data, 1u8)
-            data.push_u64_be(sw.offsets[i])
+            data.push_u64_be(entry)
             data.push_u16_be(0u16)
         }
     }

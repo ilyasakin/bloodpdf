@@ -61,7 +61,7 @@ pub fn parse_u64_ascii(s: str) -> Option<u64> {
     if n == 0 { return .None }
     let acc: u64 = 0
     for i in 0..n {
-        let b = s.byte(i)
+        let b = str_byte(s, i)
         if b < '0' || b > '9' { return .None }
         let d = (b - '0').to_u64()
         if acc > (18446744073709551615u64 - d) / 10u64 { return .None }
@@ -75,7 +75,7 @@ pub fn split_ascii_byte(s: str, sep: u8) -> Vec<str> {
     let n = s.len()
     let start: u64 = 0
     for i in 0..n {
-        if s.byte(i) == sep {
+        if str_byte(s, i) == sep {
             let v: view str = s[start..i]
             out.push(v.to_owned())
             start = i + 1
@@ -91,25 +91,32 @@ priv fn html_is_void_element(tag_lower: str) -> bool {
 }
 
 priv fn html_is_raw_text_element(tag_lower: str) -> bool {
-    tag_lower == "style" || tag_lower == "script"
+    str_eq(tag_lower, "style") || str_eq(tag_lower, "script")
 }
 
 priv fn html_is_rcdata_element(tag_lower: str) -> bool {
-    tag_lower == "title" || tag_lower == "textarea"
+    str_eq(tag_lower, "title") || str_eq(tag_lower, "textarea")
 }
 
 priv fn html_closes_paragraph(tag_lower: str) -> bool {
     packed_str_has(";address;article;aside;blockquote;center;details;dialog;dir;div;dl;fieldset;figcaption;figure;footer;form;h1;h2;h3;h4;h5;h6;header;hgroup;hr;main;menu;nav;ol;p;pre;search;section;summary;table;ul;", tag_lower)
 }
 
+// Whether the start or end of the tag ends the line that the text before it is on.
+priv fn html_ends_line(raw_tag: view str) -> bool {
+    let tag = std.text.ascii_lower_str(raw_tag.to_owned())
+    html_closes_paragraph(tag) || packed_str_has(";br;li;dt;dd;", tag)
+}
+
 priv fn html_is_heading_tag(tag_lower: str) -> bool {
-    tag_lower.len() == 2 && tag_lower.byte(0) == 'h' && tag_lower.byte(1) >= '1' && tag_lower.byte(1) <= '6'
+    tag_lower.len() == 2 && str_byte(tag_lower, 0) == 'h' && str_byte(tag_lower, 1) >= '1' && str_byte(tag_lower, 1) <= '6'
 }
 
 // ============================================================================
 // UTF-8 Encoding & HTML5 Entity Decoder
 // ============================================================================
 
+@inline(never)
 priv fn html_push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
     let code: u32 = if cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) { 0xFFFD } else { cp }
     let _ = out.push_scalar(code)
@@ -173,7 +180,7 @@ priv fn decode_html_entities_into(input: str, start: u64, end: u64, in_attr: boo
     // Fast path: scan for '&' in [start..end)
     let amp_pos = end
     while i < end {
-        if input.byte(i) == '&' {
+        if str_byte(input, i) == '&' {
             amp_pos = i
             break
         }
@@ -192,21 +199,21 @@ priv fn decode_html_entities_into(input: str, start: u64, end: u64, in_attr: boo
     }
     i = amp_pos
     while i < end {
-        let b = input.byte(i)
+        let b = str_byte(input, i)
         if b != '&' {
             b_byte(mut out, b)
             i += 1
             continue
         }
         // Look ahead for entity
-        if i + 2 < end && input.byte(i + 1) == '#' {
-            let is_hex = input.byte(i + 2) == 'x' || input.byte(i + 2) == 'X'
+        if i + 2 < end && str_byte(input, i + 1) == '#' {
+            let is_hex = str_byte(input, i + 2) == 'x' || str_byte(input, i + 2) == 'X'
             let j: u64 = if is_hex { i + 3 } else { i + 2 }
             let digits_start = j
             let val: u32 = 0
             let overflow = false
             while j < end {
-                let c = input.byte(j)
+                let c = str_byte(input, j)
                 if is_hex {
                     if html_hex_val(c) is .Some(d) {
                         if val <= 0x10FFFF {
@@ -235,19 +242,19 @@ priv fn decode_html_entities_into(input: str, start: u64, end: u64, in_attr: boo
             if j > digits_start {
                 let cp = if overflow { 0xFFFD } else { html_fix_numeric_cp(val) }
                 html_push_utf8_scalar(mut out, cp)
-                if j < end && input.byte(j) == ';' {
+                if j < end && str_byte(input, j) == ';' {
                     j += 1
                 }
                 i = j
                 continue
             }
-        } else if i + 2 < end && std.text.is_ascii_alpha(input.byte(i + 1)) {
+        } else if i + 2 < end && std.text.is_ascii_alpha(str_byte(input, i + 1)) {
             let j: u64 = i + 1
             let limit = if i + 32 < end { i + 32 } else { end }
-            while j < limit && std.text.is_ascii_alnum(input.byte(j)) {
+            while j < limit && std.text.is_ascii_alnum(str_byte(input, j)) {
                 j += 1
             }
-            if j < end && input.byte(j) == ';' {
+            if j < end && str_byte(input, j) == ';' {
                 let name: view str = input[i + 1..j]
                 if html_lookup_named_entity(name) is .Some(cp) {
                     html_push_utf8_scalar(mut out, cp)
@@ -257,10 +264,10 @@ priv fn decode_html_entities_into(input: str, start: u64, end: u64, in_attr: boo
             } else {
                 // WHATWG HTML5 §13.2.5.73: in attribute values, do NOT decode a
                 // semicolon-less named entity if followed by '=' or ASCII alphanumeric
-                let blocked_by_attr = in_attr && j < end && (input.byte(j) == '=' || std.text.is_ascii_alnum(input.byte(j)))
+                let blocked_by_attr = in_attr && j < end && (str_byte(input, j) == '=' || std.text.is_ascii_alnum(str_byte(input, j)))
                 if !blocked_by_attr {
                     let name: view str = input[i + 1..j]
-                    if name == "nbsp" || name == "amp" || name == "lt" || name == "gt" || name == "quot" || name == "copy" || name == "reg" {
+                    if packed_str_has(";nbsp;amp;lt;gt;quot;copy;reg;", name) {
                         if html_lookup_named_entity(name) is .Some(cp) {
                             html_push_utf8_scalar(mut out, cp)
                             i = j
@@ -275,6 +282,7 @@ priv fn decode_html_entities_into(input: str, start: u64, end: u64, in_attr: boo
     }
 }
 
+@inline(never)
 priv fn decode_html_entities_inner(input: str, in_attr: bool) -> str {
     let n = input.len()
     // Fast path: no '&' at all
@@ -319,19 +327,27 @@ priv const HTML_TF_STOP_CELL: u32 = 32u32
 priv const HTML_TF_AUTO_CLOSE: u32 = 64u32
 // Allowed directly inside a table, so never foster parented.
 priv const HTML_TF_IN_TABLE: u32 = 128u32
+// HTML elements that trigger deduplicated unsupported-element warnings.
+priv const HTML_TF_UNSUPPORTED: u32 = 262144u32
+
+pub const HTML_WARN_VIDEO: u8 = 1u8
+pub const HTML_WARN_AUDIO: u8 = 2u8
+pub const HTML_WARN_CANVAS: u8 = 4u8
+pub const HTML_WARN_SCRIPT: u8 = 8u8
+pub const HTML_WARN_EXT_CSS: u8 = 16u8
 
 // The stop groups (`STOP_*`) the tag ends the scope of, above the `HTML_TF_*` bits.
 priv fn html_scope_stop_flags(t: str) -> u32 {
     if packed_str_has(";table;svg;body;html;", t) {
-        return 0xFFFF_FF00u32
+        return 0x0003_FF00u32
     }
     let f: u32 = 0u32
     if packed_str_has(";div;li;td;th;section;article;aside;header;footer;nav;main;blockquote;caption;", t) { f = f | STOP_P }
     if packed_str_has(";td;th;caption;template;object;marquee;applet;button;", t) { f = f | STOP_A }
     if packed_str_has(";ul;ol;menu;", t) { f = f | STOP_LI }
-    if t == "dl" { f = f | STOP_DL }
-    if t == "select" || t == "optgroup" { f = f | STOP_OPT }
-    if t == "select" { f = f | STOP_SEL }
+    if str_eq(t, "dl") { f = f | STOP_DL }
+    if str_eq(t, "select") || str_eq(t, "optgroup") { f = f | STOP_OPT }
+    if str_eq(t, "select") { f = f | STOP_SEL }
     if packed_str_has(";tr;thead;tbody;tfoot;", t) { f = f | STOP_CELL }
     if packed_str_has(";thead;tbody;tfoot;", t) { f = f | STOP_ROW }
     f
@@ -351,11 +367,14 @@ priv fn html_compute_tag_flags(s: str) -> u32 {
     if packed_str_has(";caption;colgroup;col;thead;tbody;tfoot;tr;td;th;script;style;template;form;table;", s) {
         f = f | HTML_TF_IN_TABLE
     }
+    if packed_str_has(";link;video;audio;canvas;script;", s) {
+        f = f | HTML_TF_UNSUPPORTED
+    }
     f
 }
 
 // Every tag html_compute_tag_flags knows. Their flags are worked out once, at compile time.
-priv const HTML_FLAGGED_TAGS: str = ";a;address;applet;area;article;aside;base;blockquote;body;br;button;caption;center;col;colgroup;dd;details;dialog;dir;div;dl;dt;embed;fieldset;figcaption;figure;footer;form;h1;h2;h3;h4;h5;h6;header;hgroup;hr;html;img;input;li;link;main;marquee;menu;meta;nav;object;ol;optgroup;option;p;param;pre;script;search;section;select;source;style;summary;svg;table;tbody;td;template;textarea;tfoot;th;thead;title;tr;track;ul;wbr;"
+priv const HTML_FLAGGED_TAGS: str = ";a;address;applet;area;article;aside;audio;base;blockquote;body;br;button;canvas;caption;center;col;colgroup;dd;details;dialog;dir;div;dl;dt;embed;fieldset;figcaption;figure;footer;form;h1;h2;h3;h4;h5;h6;header;hgroup;hr;html;img;input;li;link;main;marquee;menu;meta;nav;object;ol;optgroup;option;p;param;pre;script;search;section;select;source;style;summary;svg;table;tbody;td;template;textarea;tfoot;th;thead;title;tr;track;ul;video;wbr;"
 
 priv struct HtmlTagTable {
     start: [u16; 256]
@@ -436,8 +455,11 @@ priv struct HtmlBuilder {
     id_math: u16
     id_template: u16
     stream_lock_nodes_len: u64 = 0u64
+    unsupported_html_flags: u8 = 0u8
+    ext_stylesheets: Vec<str> = []
 }
 
+@inline(never)
 priv fn html_intern_str(mut pool: Vec<str>, mut flags: Vec<u32>, mut map: Map<str, u32>, s: str) -> u16 {
     if map.lookup(s) is .Some(id) {
         return id.to_u16()
@@ -460,15 +482,15 @@ priv fn HtmlBuilder.intern_tag(mut b: HtmlBuilder, s: str) -> u16 {
 priv fn HtmlBuilder.intern_tag_slice(mut b: HtmlBuilder, input: str, start: u64, end: u64) -> u16 {
     let slen = end - start
     if slen == 2 {
-        let b0 = input.byte(start)
+        let b0 = str_byte(input, start)
         if b0 == 't' {
-            let b1 = input.byte(start + 1)
+            let b1 = str_byte(input, start + 1)
             if b1 == 'd' { return b.id_td }
             if b1 == 'r' { return b.id_tr }
             if b1 == 'h' { return b.id_th }
         }
-    } else if slen == 5 && input.byte(start) == 'c' && input.byte(start + 1) == 'l'
-        && input.byte(start + 2) == 'a' && input.byte(start + 3) == 's' && input.byte(start + 4) == 's'
+    } else if slen == 5 && str_byte(input, start) == 'c' && str_byte(input, start + 1) == 'l'
+        && str_byte(input, start + 2) == 'a' && str_byte(input, start + 3) == 's' && str_byte(input, start + 4) == 's'
     {
         return b.id_class
     }
@@ -549,6 +571,7 @@ priv fn HtmlBuilder.new_with_hint(input_len: u64) -> HtmlBuilder {
     }
 }
 
+@inline(never)
 priv fn HtmlBuilder.push_open(mut b: HtmlBuilder, node_id: u32, tag_id: u16, is_svg: bool) -> bool {
     if is_svg {
         b.svg_depth += 1
@@ -685,10 +708,10 @@ priv fn HtmlBuilder.find_foster_table(b: HtmlBuilder) -> Option<u32> {
         let nid = b.open_stack[idx.to_u64()]
         let node = b.nodes[nid.to_u64()]
         let t: view str = b.tag_pool[node.tag_id.to_u64()]
-        if t == "table" {
+        if str_eq(t, "table") {
             return .Some(nid)
         }
-        if t == "template" || t == "svg" || t == "math" {
+        if packed_str_has(";template;svg;math;", t) {
             return .None
         }
         idx -= 1
@@ -744,6 +767,7 @@ priv fn HtmlBuilder.reserve_text(mut b: HtmlBuilder, add: u64) {
     }
 }
 
+@inline(never)
 priv fn HtmlBuilder.push_text_bytes_range(mut b: HtmlBuilder, input: str, start: u64, end: u64, decode_entities: bool) {
     if end <= start {
         return
@@ -806,6 +830,7 @@ priv fn HtmlBuilder.push_text_bytes_range(mut b: HtmlBuilder, input: str, start:
     let _ = b.append_node(NodeKind.Text, 0u16, in_svg_now, t_start.to_u32(), t_len.to_u32())
 }
 
+@inline(never)
 priv fn HtmlBuilder.push_text_str(mut b: HtmlBuilder, text: str) {
     if text.is_empty() {
         return
@@ -813,6 +838,7 @@ priv fn HtmlBuilder.push_text_str(mut b: HtmlBuilder, text: str) {
     b.push_text_bytes_range(text, 0, text.len(), false)
 }
 
+@inline(never)
 priv fn HtmlBuilder.push_comment_range(mut b: HtmlBuilder, input: str, start: u64, end: u64) {
     let t_start = b.text_buf.len()
     if end > start {
@@ -857,6 +883,7 @@ priv const STOP_HTML: u32 = 65536u32
 priv const STOP_A: u32 = 131072u32
 
 
+@inline(never)
 priv fn HtmlBuilder.close_if_open_in_scope(mut b: HtmlBuilder, target: str, stop_group: u32) {
     let idx: i64 = b.open_stack.len().to_i64() - 1
     while idx > 0 {
@@ -898,12 +925,12 @@ priv fn HtmlBuilder.auto_close_before_start_id(mut b: HtmlBuilder, tag_id: u16, 
         let pnode = b.nodes[pid2.to_u64()]
         if pnode.kind == NodeKind.Element {
             let ptag: view str = b.tag_pool[pnode.tag_id.to_u64()]
-            if ptag == "table" {
+            if str_eq(ptag, "table") {
                 let tbody_id = b.append_node(NodeKind.Element, b.id_tbody, false, 0u32, 0u32)
                 let _ = b.push_open(tbody_id, b.id_tbody, false)
                 let tr_id = b.append_node(NodeKind.Element, b.id_tr, false, 0u32, 0u32)
                 let _ = b.push_open(tr_id, b.id_tr, false)
-            } else if ptag == "tbody" || ptag == "thead" || ptag == "tfoot" {
+            } else if packed_str_has(";tbody;thead;tfoot;", ptag) {
                 let tr_id = b.append_node(NodeKind.Element, b.id_tr, false, 0u32, 0u32)
                 let _ = b.push_open(tr_id, b.id_tr, false)
             }
@@ -927,7 +954,7 @@ priv fn HtmlBuilder.auto_close_before_start_id(mut b: HtmlBuilder, tag_id: u16, 
         // WHATWG HTML5: <tr> directly inside <table> inserts an implicit <tbody>
         let pid2 = b.current_parent()
         let pnode = b.nodes[pid2.to_u64()]
-        if pnode.kind == NodeKind.Element && b.tag_pool[pnode.tag_id.to_u64()] == "table" {
+        if pnode.kind == NodeKind.Element && str_eq(b.tag_pool[pnode.tag_id.to_u64()], "table") {
             let tbody_id = b.append_node(NodeKind.Element, b.id_tbody, false, 0u32, 0u32)
             let _ = b.push_open(tbody_id, b.id_tbody, false)
         }
@@ -976,10 +1003,10 @@ priv fn HtmlBuilder.document_body_depth(b: HtmlBuilder) -> u64 {
     if b.open_stack.len() < 2 { return 0 }
     let first = b.nodes[b.open_stack[1].to_u64()]
     let tag: view str = b.tag_pool[first.tag_id.to_u64()]
-    if tag == "body" { return 2 }
-    if tag == "html" && b.open_stack.len() >= 3 {
+    if str_eq(tag, "body") { return 2 }
+    if str_eq(tag, "html") && b.open_stack.len() >= 3 {
         let second = b.nodes[b.open_stack[2].to_u64()]
-        if b.tag_pool[second.tag_id.to_u64()] == "body" { return 3 }
+        if str_eq(b.tag_pool[second.tag_id.to_u64()], "body") { return 3 }
     }
     0
 }
@@ -1051,7 +1078,7 @@ priv fn HtmlBuilder.handle_end_tag(mut b: HtmlBuilder, raw_tag: str) {
             }
             .None => DOM_NONE
         }
-        let table_barrier = if tag_lower != "table" && tag_lower != "body" && tag_lower != "html" {
+        let table_barrier = if !str_eq(tag_lower, "table") && !str_eq(tag_lower, "body") && !str_eq(tag_lower, "html") {
             b.capped_last_html_table
         } else {
             DOM_NONE
@@ -1089,7 +1116,7 @@ priv fn HtmlBuilder.handle_end_tag(mut b: HtmlBuilder, raw_tag: str) {
             return
         }
         // Do not cross table boundary when closing non-table tags
-        if !node.is_svg && ntag == "table" && tag_lower != "table" && tag_lower != "body" && tag_lower != "html" {
+        if !node.is_svg && str_eq(ntag, "table") && !str_eq(tag_lower, "table") && !str_eq(tag_lower, "body") && !str_eq(tag_lower, "html") {
             return
         }
         idx -= 1
@@ -1101,13 +1128,13 @@ priv fn html_find_closing_raw_tag(input: str, start: u64, tag_lower: str) -> (u6
     let tlen = tag_lower.len()
     let i = start
     while i + 2 + tlen <= n {
-        if input.byte(i) == '<' && input.byte(i + 1) == '/' {
+        if str_byte(input, i) == '<' && str_byte(input, i + 1) == '/' {
             let candidate: view str = input[i + 2..i + 2 + tlen]
             if std.text.eq_ignore_ascii_case(candidate, tag_lower) {
                 let after = i + 2 + tlen
-                if after == n || input.byte(after) == '>' || html_is_space(input.byte(after)) || input.byte(after) == '/' {
+                if after == n || str_byte(input, after) == '>' || html_is_space(str_byte(input, after)) || str_byte(input, after) == '/' {
                     let end_gt = after
-                    while end_gt < n && input.byte(end_gt) != '>' {
+                    while end_gt < n && str_byte(input, end_gt) != '>' {
                         end_gt += 1
                     }
                     let next_pos = if end_gt < n { end_gt + 1 } else { n }
@@ -1141,16 +1168,30 @@ priv fn HtmlBuilder.extract_meta_from_range(mut b: HtmlBuilder, attr_start: u32,
         }
         i += 1
     }
+    if str_eq(name_val, "creator") {
+        if !b.meta.is_creator_set {
+            b.meta.creator = content_val
+            b.meta.is_creator_set = true
+        }
+        return
+    }
+    if str_eq(name_val, "producer") {
+        if !b.meta.is_producer_set {
+            b.meta.producer = content_val
+            b.meta.is_producer_set = true
+        }
+        return
+    }
     if content_val.is_empty() {
         return
     }
-    if name_val == "author" && b.meta.author.is_empty() {
+    if str_eq(name_val, "author") && b.meta.author.is_empty() {
         b.meta.author = content_val
-    } else if name_val == "subject" {
+    } else if str_eq(name_val, "subject") {
         b.meta.subject = content_val
-    } else if name_val == "description" && b.meta.subject.is_empty() {
+    } else if str_eq(name_val, "description") && b.meta.subject.is_empty() {
         b.meta.subject = content_val
-    } else if name_val == "keywords" && b.meta.keywords.is_empty() {
+    } else if str_eq(name_val, "keywords") && b.meta.keywords.is_empty() {
         b.meta.keywords = content_val
     }
 }
@@ -1158,7 +1199,7 @@ priv fn HtmlBuilder.extract_meta_from_range(mut b: HtmlBuilder, attr_start: u32,
 priv fn html_is_all_ascii_lower(input: str, start: u64, end: u64) -> bool {
     let i = start
     while i < end {
-        let c = input.byte(i)
+        let c = str_byte(input, i)
         if c >= 'A' && c <= 'Z' {
             return false
         }
@@ -1176,19 +1217,19 @@ priv fn HtmlBuilder.parse_attributes(mut b: HtmlBuilder, input: str, mut pos: u6
     let cur_gen: u32 = 0u32
 
     while pos < n {
-        while pos < n && html_is_space(input.byte(pos)) {
+        while pos < n && html_is_space(str_byte(input, pos)) {
             pos += 1
         }
         if pos >= n {
             break
         }
-        let ch = input.byte(pos)
+        let ch = str_byte(input, pos)
         if ch == '>' {
             pos += 1
             break
         }
         if ch == '/' {
-            if pos + 1 < n && input.byte(pos + 1) == '>' {
+            if pos + 1 < n && str_byte(input, pos + 1) == '>' {
                 self_closing = true
                 pos += 2
                 break
@@ -1199,7 +1240,7 @@ priv fn HtmlBuilder.parse_attributes(mut b: HtmlBuilder, input: str, mut pos: u6
 
         // Read attribute name
         let name_start = pos
-        while pos < n && !html_is_attr_name_end(input.byte(pos)) {
+        while pos < n && !html_is_attr_name_end(str_byte(input, pos)) {
             pos += 1
         }
         if pos == name_start {
@@ -1214,25 +1255,25 @@ priv fn HtmlBuilder.parse_attributes(mut b: HtmlBuilder, input: str, mut pos: u6
             b.intern_tag(lowered).to_u32()
         }
 
-        while pos < n && html_is_space(input.byte(pos)) {
+        while pos < n && html_is_space(str_byte(input, pos)) {
             pos += 1
         }
 
         let val_start = b.text_buf.len().to_u32()
         let val_len: u32 = 0u32
-        if pos < n && input.byte(pos) == '=' {
+        if pos < n && str_byte(input, pos) == '=' {
             pos += 1
-            while pos < n && html_is_space(input.byte(pos)) {
+            while pos < n && html_is_space(str_byte(input, pos)) {
                 pos += 1
             }
             if pos < n {
-                let q = input.byte(pos)
+                let q = str_byte(input, pos)
                 if q == '"' || q == '\'' {
                     pos += 1
                     let vs = pos
                     let has_amp = false
                     while pos < n {
-                        let c = input.byte(pos)
+                        let c = str_byte(input, pos)
                         if c == q {
                             break
                         }
@@ -1253,13 +1294,13 @@ priv fn HtmlBuilder.parse_attributes(mut b: HtmlBuilder, input: str, mut pos: u6
                         decode_html_entities_into(input, vs, pos, true, mut b.text_buf)
                         val_len = (b.text_buf.len() - before).to_u32()
                     }
-                    if pos < n && input.byte(pos) == q {
+                    if pos < n && str_byte(input, pos) == q {
                         pos += 1
                     }
                 } else {
                     let vs = pos
-                    while pos < n && !html_is_space(input.byte(pos)) && input.byte(pos) != '>' {
-                        if input.byte(pos) == '/' && pos + 1 < n && input.byte(pos + 1) == '>' {
+                    while pos < n && !html_is_space(str_byte(input, pos)) && str_byte(input, pos) != '>' {
+                        if str_byte(input, pos) == '/' && pos + 1 < n && str_byte(input, pos + 1) == '>' {
                             break
                         }
                         pos += 1
@@ -1385,6 +1426,7 @@ pub struct StreamingHtmlParser {
     pub batch_row_limit: u32
 }
 
+@inline(never)
 pub fn StreamingHtmlParser.new() -> StreamingHtmlParser {
     StreamingHtmlParser {
         builder: HtmlBuilder.new_with_hint(0)
@@ -1456,9 +1498,9 @@ priv fn html_token_complete_at(input: str, pos: u64) -> bool {
     if pos + 1 >= n {
         return false
     }
-    let nb = input.byte(pos + 1)
+    let nb = str_byte(input, pos + 1)
     if nb == '!' {
-        if pos + 3 < n && input.byte(pos + 2) == '-' && input.byte(pos + 3) == '-' {
+        if pos + 3 < n && str_byte(input, pos + 2) == '-' && str_byte(input, pos + 3) == '-' {
             let found = std.text.find_from(input, "-->", pos + 4) catch { NotFound => n }
             return found + 3 <= n
         }
@@ -1466,16 +1508,16 @@ priv fn html_token_complete_at(input: str, pos: u64) -> bool {
             let found = std.text.find_from(input, "]]>", pos + 9) catch { NotFound => n }
             return found + 3 <= n
         }
-        if pos + 3 >= n || (input.byte(pos + 2) == '[' && pos + 9 >= n) {
+        if pos + 3 >= n || (str_byte(input, pos + 2) == '[' && pos + 9 >= n) {
             return false
         }
         let q = pos + 2
-        while q < n && input.byte(q) != '>' { q += 1 }
+        while q < n && str_byte(input, q) != '>' { q += 1 }
         return q < n
     }
     if nb == '?' || nb == '/' {
         let q = pos + 2
-        while q < n && input.byte(q) != '>' { q += 1 }
+        while q < n && str_byte(input, q) != '>' { q += 1 }
         return q < n
     }
     if !html_is_tag_name_start(nb) {
@@ -1484,7 +1526,7 @@ priv fn html_token_complete_at(input: str, pos: u64) -> bool {
     // Start tag: scan tag name + unquoted '>'
     let name_start = pos + 1
     let p = name_start
-    while p < n && html_is_tag_name_char(input.byte(p)) {
+    while p < n && html_is_tag_name_char(str_byte(input, p)) {
         p += 1
     }
     if p >= n {
@@ -1493,7 +1535,7 @@ priv fn html_token_complete_at(input: str, pos: u64) -> bool {
     let name_end = p
     let in_q: u8 = 0
     while p < n {
-        let c = input.byte(p)
+        let c = str_byte(input, p)
         if in_q != 0 {
             if c == in_q { in_q = 0 }
         } else if c == '"' || c == '\'' {
@@ -1522,10 +1564,7 @@ priv fn html_token_complete_at(input: str, pos: u64) -> bool {
 }
 
 priv fn html_is_streamable_wrapper_tag(tag: view str) -> bool {
-    tag == "div" || tag == "main" || tag == "section" || tag == "article"
-        || tag == "aside" || tag == "header" || tag == "footer" || tag == "nav"
-        || tag == "form" || tag == "fieldset" || tag == "blockquote" || tag == "figure"
-        || tag == "details" || tag == "center" || tag == "dialog"
+    packed_str_has(";div;main;section;article;aside;header;footer;nav;form;fieldset;blockquote;figure;details;center;dialog;", tag)
 }
 
 priv fn HtmlBuilder.check_open_tbody_streamable(b: HtmlBuilder) -> Option<u32> {
@@ -1537,14 +1576,14 @@ priv fn HtmlBuilder.check_open_tbody_streamable(b: HtmlBuilder) -> Option<u32> {
     let tbl_id = b.open_stack[slen - 2]
     let t_tag: view str = b.tag_pool[b.nodes[tid.to_u64()].tag_id.to_u64()]
     let tbl_tag: view str = b.tag_pool[b.nodes[tbl_id.to_u64()].tag_id.to_u64()]
-    if t_tag != "tbody" || tbl_tag != "table" {
+    if !str_eq(t_tag, "tbody") || !str_eq(tbl_tag, "table") {
         return .None
     }
     let idx = slen - 3
     while true {
         let aid = b.open_stack[idx]
         let a_tag: view str = b.tag_pool[b.nodes[aid.to_u64()].tag_id.to_u64()]
-        if a_tag == "body" {
+        if str_eq(a_tag, "body") {
             return .Some(tid)
         }
         if !html_is_streamable_wrapper_tag(a_tag) {
@@ -1768,7 +1807,7 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
         let g = n
         while g > 0 {
             g -= 1
-            if input.byte(g) == '>' {
+            if str_byte(input, g) == '>' {
                 safe_gt_pos = g
                 break
             }
@@ -1776,7 +1815,7 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
     }
     if !p.bom_checked && (n >= 3 || is_eof) {
         p.bom_checked = true
-        if n >= 3 && input.byte(0) == 0xEF && input.byte(1) == 0xBB && input.byte(2) == 0xBF {
+        if n >= 3 && str_byte(input, 0) == 0xEF && str_byte(input, 1) == 0xBB && str_byte(input, 2) == 0xBF {
             p.cursor = 3u64
         }
     }
@@ -1787,7 +1826,7 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
         let text_start = pos
         let text_has_amp = false
         while pos < n {
-            let tb = input.byte(pos)
+            let tb = str_byte(input, pos)
             if tb == '<' {
                 break
             }
@@ -1805,7 +1844,7 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                     let scan = emit_end
                     while scan > lim {
                         scan -= 1
-                        let cb = input.byte(scan)
+                        let cb = str_byte(input, scan)
                         if cb == ';' || html_is_space(cb) {
                             break
                         }
@@ -1815,19 +1854,19 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                         }
                     }
                 }
-                if p.builder.strip_next_newline && emit_end > text_start && input.byte(emit_end - 1) == '\r' {
+                if p.builder.strip_next_newline && emit_end > text_start && str_byte(input, emit_end - 1) == '\r' {
                     emit_end -= 1
                 }
             }
             let chunk_start = text_start
             if p.builder.strip_next_newline && emit_end > chunk_start {
                 p.builder.strip_next_newline = false
-                if input.byte(chunk_start) == '\r' {
+                if str_byte(input, chunk_start) == '\r' {
                     chunk_start += 1
-                    if chunk_start < emit_end && input.byte(chunk_start) == '\n' {
+                    if chunk_start < emit_end && str_byte(input, chunk_start) == '\n' {
                         chunk_start += 1
                     }
-                } else if input.byte(chunk_start) == '\n' {
+                } else if str_byte(input, chunk_start) == '\n' {
                     chunk_start += 1
                 }
             }
@@ -1845,9 +1884,9 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
         p.builder.strip_next_newline = false
 
         if !is_eof {
-            let nb0 = if pos + 1 < n { input.byte(pos + 1) } else { 0u8 }
+            let nb0 = if pos + 1 < n { str_byte(input, pos + 1) } else { 0u8 }
             let fast_ok = (nb0 == '/' && pos < safe_gt_pos)
-                || (pos + 3 < n && input.byte(pos + 3) == '>' && nb0 != '!' && nb0 != '?')
+                || (pos + 3 < n && str_byte(input, pos + 3) == '>' && nb0 != '!' && nb0 != '?')
             if !fast_ok && !html_token_complete_at(input, pos) {
                 p.cursor = pos
                 return HtmlFeedStep.NeedMore
@@ -1861,10 +1900,10 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
             break
         }
 
-        let next_b = input.byte(pos + 1)
+        let next_b = str_byte(input, pos + 1)
 
         // Comment: <!-- ... -->
-        if pos + 3 < n && next_b == '!' && input.byte(pos + 2) == '-' && input.byte(pos + 3) == '-' {
+        if pos + 3 < n && next_b == '!' && str_byte(input, pos + 2) == '-' && str_byte(input, pos + 3) == '-' {
             let c_start = pos + 4
             let c_end = std.text.find_from(input, "-->", c_start) catch { NotFound => n }
             p.builder.push_comment_range(input, c_start, c_end)
@@ -1890,7 +1929,7 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
         // DOCTYPE or bogus declaration
         if next_b == '!' || next_b == '?' {
             let decl_end = pos + 2
-            while decl_end < n && input.byte(decl_end) != '>' {
+            while decl_end < n && str_byte(input, decl_end) != '>' {
                 decl_end += 1
             }
             pos = if decl_end < n { decl_end + 1 } else { n }
@@ -1900,10 +1939,10 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
         // End tag: </tag ...>
         if next_b == '/' {
             // Ultra-fast 2-byte table close fast-path: </td> and </tr> (0 slice/lower/handle_end_tag!)
-            if pos + 4 < n && input.byte(pos + 2) == 't' && input.byte(pos + 4) == '>'
+            if pos + 4 < n && str_byte(input, pos + 2) == 't' && str_byte(input, pos + 4) == '>'
                 && p.builder.capped_stack.is_empty() && p.builder.open_stack.len() > 1
             {
-                let b3 = input.byte(pos + 3)
+                let b3 = str_byte(input, pos + 3)
                 if b3 == 'd' || b3 == 'r' {
                     let want_tid = if b3 == 'd' { p.builder.id_td } else { p.builder.id_tr }
                     let top_idx = p.builder.open_stack.len() - 1
@@ -1930,11 +1969,11 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                 }
             }
             let q = pos + 2
-            while q < n && html_is_space(input.byte(q)) { q += 1 }
+            while q < n && html_is_space(str_byte(input, q)) { q += 1 }
             let name_start = q
-            while q < n && html_is_tag_name_char(input.byte(q)) { q += 1 }
+            while q < n && html_is_tag_name_char(str_byte(input, q)) { q += 1 }
             let raw_tag_end = q
-            while q < n && input.byte(q) != '>' { q += 1 }
+            while q < n && str_byte(input, q) != '>' { q += 1 }
             pos = if q < n { q + 1 } else { n }
             if raw_tag_end > name_start {
                 let raw_tag: view str = input[name_start..raw_tag_end]
@@ -1984,7 +2023,10 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                     && !html_is_non_block_meta_tag(raw_tag)
                 {
                     p.stream_body_blocks += 1u32
-                    if p.stream_body_blocks >= p.batch_row_limit {
+                    // An inline element may have more of its line after it, but a part of the document has to end somewhere.
+                    if p.stream_body_blocks >= p.batch_row_limit
+                        && (html_ends_line(raw_tag) || p.stream_body_blocks >= 8u32 * p.batch_row_limit)
+                    {
                         p.stream_block_active = true
                         p.cursor = pos
                         return HtmlFeedStep.BatchReady {
@@ -2004,8 +2046,8 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
         if html_is_tag_name_start(next_b) {
             // Ultra-fast hot table start-tag path: <tr>, <td>, <td class="..."> (0 map/attr-parser overhead!)
             if next_b == 't' && pos + 3 < n && p.builder.svg_depth == 0 && p.builder.capped_stack.is_empty() {
-                let b2 = input.byte(pos + 2)
-                let b3 = input.byte(pos + 3)
+                let b2 = str_byte(input, pos + 2)
+                let b3 = str_byte(input, pos + 3)
                 if b2 == 'r' && b3 == '>' {
                     let ptid = p.builder.nodes[p.builder.current_parent().to_u64()].tag_id
                     if ptid == p.builder.id_tbody {
@@ -2041,12 +2083,12 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                             let q = pos + 11
                             let has_amp = false
                             while q < n {
-                                let cb = input.byte(q)
+                                let cb = str_byte(input, q)
                                 if cb == '"' { break }
                                 if cb == '&' { has_amp = true; break }
                                 q += 1
                             }
-                            if !has_amp && q + 1 < n && input.byte(q) == '"' && input.byte(q + 1) == '>' {
+                            if !has_amp && q + 1 < n && str_byte(input, q) == '"' && str_byte(input, q + 1) == '>' {
                                 if p.stream_tbody_id != DOM_NONE && p.stream_nested_table == 0 {
                                     while p.stream_cur_col.to_u64() < p.stream_rowspan_rem.len()
                                         && p.stream_rowspan_rem[p.stream_cur_col.to_u64()] > 0u32
@@ -2074,7 +2116,7 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
             }
             let name_start = pos + 1
             let q = name_start
-            while q < n && html_is_tag_name_char(input.byte(q)) { q += 1 }
+            while q < n && html_is_tag_name_char(str_byte(input, q)) { q += 1 }
             let name_end = q
             let is_already_lower = html_is_all_ascii_lower(input, name_start, name_end)
             let tag_lower_owned: str = if is_already_lower {
@@ -2085,7 +2127,7 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
             }
             let tag_lower: view str = if is_already_lower { input[name_start..name_end] } else { tag_lower_owned }
 
-            let entering_svg = tag_lower == "svg"
+            let entering_svg = str_eq(tag_lower, "svg")
             let in_svg = (p.builder.svg_depth > 0 && p.builder.svg_fo_depth == 0) || entering_svg
             let text_start = p.builder.text_buf.len()
             let (attr_start, attr_len, self_closing) = p.builder.parse_attributes(input, mut q, in_svg)
@@ -2095,7 +2137,7 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
             if p.builder.template_depth > 0 {
                 p.builder.attrs.truncate(attr_start.to_u64())
                 p.builder.text_buf.truncate(text_start)
-                if tag_lower == "template" && !self_closing {
+                if str_eq(tag_lower, "template") && !self_closing {
                     p.builder.template_depth += 1
                 }
                 continue
@@ -2105,11 +2147,11 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
             // (including style blocks) in source order.
             let drop_dup_wrapper = !in_svg && tag_lower.len() == 4
                 && (
-                    ((tag_lower == "html" || tag_lower == "head" || tag_lower == "body")
+                    ((packed_str_has(";html;head;body;", tag_lower))
                         && p.builder.document_body_depth() > 0)
-                    || (tag_lower == "html"
+                    || (str_eq(tag_lower, "html")
                         && p.builder.open_stack.len() >= 2
-                        && p.builder.tag_pool[p.builder.nodes[p.builder.open_stack[1].to_u64()].tag_id.to_u64()] == "html")
+                        && str_eq(p.builder.tag_pool[p.builder.nodes[p.builder.open_stack[1].to_u64()].tag_id.to_u64()], "html"))
                 )
             if drop_dup_wrapper {
                 p.builder.attrs.truncate(attr_start.to_u64())
@@ -2129,7 +2171,7 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
             if !in_svg {
                 p.builder.auto_close_before_start_id(stored_tid, tag_lower)
                 if p.stream_tbody_id != DOM_NONE && p.stream_nested_table == 0
-                    && (stored_tid == p.builder.id_tbody || tag_lower == "thead" || tag_lower == "tfoot")
+                    && (stored_tid == p.builder.id_tbody || str_eq(tag_lower, "thead") || str_eq(tag_lower, "tfoot"))
                 {
                     let still_open = for oi in 0..p.builder.open_stack.len() {
                         if p.builder.open_stack[oi] == p.stream_tbody_id { break true }
@@ -2144,11 +2186,14 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                 }
             }
 
-            if tag_lower == "meta" && !in_svg && p.builder.template_depth == 0 && attr_len > 0 {
+            if str_eq(tag_lower, "meta") && !in_svg && p.builder.template_depth == 0 && attr_len > 0 {
                 p.builder.extract_meta_from_range(attr_start, attr_len)
             }
 
             let tfl = p.builder.tag_flags[stored_tid.to_u64()]
+            if !in_svg && (tfl & HTML_TF_UNSUPPORTED) != 0u32 {
+                p.builder.record_unsupported_tag(tag_lower, attr_start, attr_len)
+            }
             let is_void = !in_svg && (tfl & HTML_TF_VOID) != 0u32
             // Foreign elements honor the slash. Keep HTML's non-void behavior outside math.
             let should_self_close = is_void || (self_closing &&
@@ -2169,7 +2214,7 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
             if !in_svg && !should_self_close && p.builder.template_depth == 0 {
                 if packed_str_has(";b;strong;i;em;u;s;small;code;mark;font;", tag_lower) && p.builder.active_fmt.len() < 8u64 {
                     p.builder.active_fmt.push((stored_tid, attr_start, attr_len))
-                } else if tag_lower == "p" && !p.builder.active_fmt.is_empty() {
+                } else if str_eq(tag_lower, "p") && !p.builder.active_fmt.is_empty() {
                     let _ = p.builder.push_open(node_id, stored_tid, false)
                     for fi in 0..p.builder.active_fmt.len() {
                         let (ftid, fas, fal) = p.builder.active_fmt[fi]
@@ -2181,7 +2226,7 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
             }
 
             if p.stream_tbody_id != DOM_NONE && !in_svg {
-                if tag_lower == "table" {
+                if str_eq(tag_lower, "table") {
                     p.stream_nested_table += 1
                 } else if p.stream_nested_table == 0 {
                     if stored_tid == p.builder.id_tr {
@@ -2229,18 +2274,18 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                     p.try_activate_stream_body(node_id)
                 }
 
-                if !in_svg && tag_lower == "pre" {
+                if !in_svg && str_eq(tag_lower, "pre") {
                     p.builder.strip_next_newline = true
                 }
 
                 if !in_svg && (tfl & HTML_TF_RAW_RCDATA) != 0u32 {
                     let (raw_end, next_pos) = html_find_closing_raw_tag(input, pos, tag_lower)
                     let raw_start = pos
-                    if tag_lower == "textarea" && raw_start < raw_end {
-                        if input.byte(raw_start) == '\r' {
+                    if str_eq(tag_lower, "textarea") && raw_start < raw_end {
+                        if str_byte(input, raw_start) == '\r' {
                             raw_start += 1
-                            if raw_start < raw_end && input.byte(raw_start) == '\n' { raw_start += 1 }
-                        } else if input.byte(raw_start) == '\n' {
+                            if raw_start < raw_end && str_byte(input, raw_start) == '\n' { raw_start += 1 }
+                        } else if str_byte(input, raw_start) == '\n' {
                             raw_start += 1
                         }
                     }
@@ -2248,12 +2293,12 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                     if raw_end > raw_start && pushed_to_open {
                         p.builder.push_text_bytes_range(input, raw_start, raw_end, is_rcdata)
                     }
-                    if tag_lower == "style" && p.builder.template_depth == 0 && raw_end > raw_start {
+                    if str_eq(tag_lower, "style") && p.builder.template_depth == 0 && raw_end > raw_start {
                         let raw_v: view str = input[raw_start..raw_end]
                         if !raw_v.trim().is_empty() {
                             p.builder.styles.push(raw_v.to_owned())
                         }
-                    } else if tag_lower == "title" && p.builder.template_depth == 0 && p.builder.meta.title.is_empty() && raw_end > raw_start {
+                    } else if str_eq(tag_lower, "title") && p.builder.template_depth == 0 && p.builder.meta.title.is_empty() && raw_end > raw_start {
                         let raw_v: view str = input[raw_start..raw_end]
                         let decoded = decode_html_entities(raw_v.to_owned())
                         let t = decoded.trim()
@@ -2261,7 +2306,7 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                     }
                     if pushed_to_open { p.builder.pop_top() } else { p.builder.pop_capped_top() }
                     pos = next_pos
-                } else if in_svg && tag_lower == "style" {
+                } else if in_svg && str_eq(tag_lower, "style") {
                     let (raw_end, next_pos) = html_find_closing_raw_tag(input, pos, "style")
                     if raw_end > pos {
                         if pushed_to_open {
@@ -2294,6 +2339,127 @@ pub fn StreamingHtmlParser.styles(p: StreamingHtmlParser) -> [str] {
     p.builder.styles.view_of()
 }
 
+@inline(never)
+priv fn html_attr_has_token_ci(val: str, token: str) -> bool {
+    let n = val.len()
+    let tlen = token.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && html_is_space(str_byte(val, i)) { i += 1 }
+        let s = i
+        while i < n && !html_is_space(str_byte(val, i)) { i += 1 }
+        if i - s == tlen {
+            let v: view str = val[s..i]
+            if std.text.eq_ignore_ascii_case(v, token) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@inline(never)
+priv fn html_is_js_script_type(raw: str) -> bool {
+    let n = raw.len()
+    let s: u64 = 0u64
+    while s < n && html_is_space(str_byte(raw, s)) { s += 1 }
+    let e = s
+    while e < n && str_byte(raw, e) != ';' { e += 1 }
+    while e > s && html_is_space(str_byte(raw, e - 1)) { e -= 1 }
+    if e == s {
+        return true
+    }
+    if e - s > 32u64 {
+        return false
+    }
+    let v: view str = raw[s..e]
+    let t = std.text.ascii_lower_str(v.to_owned())
+    str_eq(t, "module")
+        || packed_str_has(";text/javascript;application/javascript;text/ecmascript;application/ecmascript;text/x-javascript;application/x-javascript;text/jscript;text/livescript;text/x-ecmascript;application/x-ecmascript;", t)
+        || t.starts_with("text/javascript1.")
+}
+
+@inline(never)
+priv fn HtmlBuilder.find_attr_val(b: HtmlBuilder, start: u64, end: u64, name: str) -> Option<str> {
+    for i in start..end {
+        let a = b.attrs[i]
+        let aname: view str = b.tag_pool[a.name_id.to_u64()]
+        if aname == name {
+            let vs = a.val_start.to_u64()
+            return .Some(std.text.from_utf8_lossy(b.text_buf.view_of()[vs..(vs + a.val_len.to_u64())]))
+        }
+    }
+    .None
+}
+
+@inline(never)
+priv fn HtmlBuilder.record_unsupported_tag(mut b: HtmlBuilder, tag_lower: str, attr_start: u32, attr_len: u32) {
+    let flag: u8 = if str_eq(tag_lower, "video") { HTML_WARN_VIDEO }
+        else if str_eq(tag_lower, "audio") { HTML_WARN_AUDIO }
+        else if str_eq(tag_lower, "canvas") { HTML_WARN_CANVAS }
+        else { 0u8 }
+    if flag != 0u8 {
+        b.unsupported_html_flags = b.unsupported_html_flags | flag
+        return
+    }
+    let start = attr_start.to_u64()
+    let end = start + attr_len.to_u64()
+    if str_eq(tag_lower, "script") {
+        if (b.unsupported_html_flags & HTML_WARN_SCRIPT) == 0u8 {
+            let is_js = if b.find_attr_val(start, end, "type") is .Some(v) { html_is_js_script_type(v) } else { true }
+            if is_js { b.unsupported_html_flags = b.unsupported_html_flags | HTML_WARN_SCRIPT }
+        }
+        return
+    }
+    if str_eq(tag_lower, "link") {
+        let is_ss = if b.find_attr_val(start, end, "rel") is .Some(v) { html_attr_has_token_ci(v, "stylesheet") } else { false }
+        if !is_ss { return }
+        let .Some(raw_href) = b.find_attr_val(start, end, "href") else { return }
+        let href = raw_href.trim()
+        if href.is_empty() { return }
+        b.unsupported_html_flags = b.unsupported_html_flags | HTML_WARN_EXT_CSS
+        if b.ext_stylesheets.len() >= 8u64 { return }
+        let capped = if href.len() > 200u64 {
+            let cut: u64 = 200u64
+            while cut > 0u64 && html_is_utf8_cont(str_byte(href, cut)) { cut -= 1u64 }
+            let buf = std.bytes.Bytes.with_capacity(cut + 3u64)
+            let hb: [u8] = href
+            buf.push_bytes(hb[0..cut])
+            b_str(mut buf, "...")
+            buf.into_str_lossy()
+        } else {
+            move href
+        }
+        for existing in b.ext_stylesheets {
+            if existing == capped { return }
+        }
+        b.ext_stylesheets.push(move capped)
+    }
+}
+
+@inline(never)
+pub fn StreamingHtmlParser.collect_html_warnings(p: StreamingHtmlParser, mut warnings: Vec<str>) {
+    let flags = p.builder.unsupported_html_flags
+    if flags == 0u8 {
+        return
+    }
+    for href in p.builder.ext_stylesheets {
+        warnings.push("external stylesheet skipped (inline CSS or pass options.css): $href")
+    }
+    if (flags & HTML_WARN_VIDEO) != 0u8 {
+        warnings.push("embedded <video> element is not supported in PDF")
+    }
+    if (flags & HTML_WARN_AUDIO) != 0u8 {
+        warnings.push("embedded <audio> element is not supported in PDF")
+    }
+    if (flags & HTML_WARN_CANVAS) != 0u8 {
+        warnings.push("<canvas> element requires JavaScript and is not rendered in PDF")
+    }
+    if (flags & HTML_WARN_SCRIPT) != 0u8 {
+        warnings.push("<script> execution is not supported in PDF")
+    }
+}
+
 pub fn StreamingHtmlParser.disable_streaming(mut p: StreamingHtmlParser) {
     p.stream_disabled = true
 }
@@ -2310,6 +2476,7 @@ pub fn StreamingHtmlParser.preview_dom(p: StreamingHtmlParser) -> DomTree {
         tag_pool: p.builder.tag_pool.clone()
         styles: []
         meta: p.builder.meta.clone()
+        unsupported_html_flags: p.builder.unsupported_html_flags
     }
 }
 
@@ -2327,22 +2494,22 @@ pub fn StreamingHtmlParser.rows_after_batch(p: StreamingHtmlParser) -> u32 {
     let rows: u32 = 0u32
     let depth: u32 = 0u32
     while i < n {
-        if s.byte(i) != '<' {
+        if str_byte(s, i) != '<' {
             i += 1
             continue
         }
-        if i + 3 < n && s.byte(i + 1) == '!' && s.byte(i + 2) == '-' && s.byte(i + 3) == '-' {
+        if i + 3 < n && str_byte(s, i + 1) == '!' && str_byte(s, i + 2) == '-' && str_byte(s, i + 3) == '-' {
             let j = i + 4
-            while j + 2 < n && !(s.byte(j) == '-' && s.byte(j + 1) == '-' && s.byte(j + 2) == '>') {
+            while j + 2 < n && !(str_byte(s, j) == '-' && str_byte(s, j + 1) == '-' && str_byte(s, j + 2) == '>') {
                 j += 1
             }
             i = j + 3
             continue
         }
-        let close = i + 1 < n && s.byte(i + 1) == '/'
+        let close = i + 1 < n && str_byte(s, i + 1) == '/'
         let ns = if close { i + 2 } else { i + 1 }
         let ne = ns
-        while ne < n && html_is_tag_name_char(s.byte(ne)) {
+        while ne < n && html_is_tag_name_char(str_byte(s, ne)) {
             ne += 1
         }
         if ne >= n {
@@ -2370,7 +2537,7 @@ pub fn StreamingHtmlParser.rows_after_batch(p: StreamingHtmlParser) -> u32 {
         let te = ne
         let qch: u8 = 0u8
         while te < n {
-            let tb = s.byte(te)
+            let tb = str_byte(s, te)
             if qch != 0u8 {
                 if tb == qch { qch = 0u8 }
             } else if tb == '"' || tb == '\'' {
@@ -2391,24 +2558,24 @@ pub fn StreamingHtmlParser.blocks_after_batch(p: StreamingHtmlParser) -> u32 {
     let n = s.len()
     let i = p.cursor
     while i < n {
-        let b = s.byte(i)
+        let b = str_byte(s, i)
         if html_is_space(b) { i += 1; continue }
         if b != '<' { return 1u32 }
-        if i + 3 < n && s.byte(i + 1) == '!' && s.byte(i + 2) == '-' && s.byte(i + 3) == '-' {
+        if i + 3 < n && str_byte(s, i + 1) == '!' && str_byte(s, i + 2) == '-' && str_byte(s, i + 3) == '-' {
             let j = i + 4
-            while j + 2 < n && !(s.byte(j) == '-' && s.byte(j + 1) == '-' && s.byte(j + 2) == '>') { j += 1 }
+            while j + 2 < n && !(str_byte(s, j) == '-' && str_byte(s, j + 1) == '-' && str_byte(s, j + 2) == '>') { j += 1 }
             i = j + 3
             continue
         }
-        if i + 1 < n && s.byte(i + 1) == '/' {
+        if i + 1 < n && str_byte(s, i + 1) == '/' {
             let ns = i + 2
             let ne = ns
-            while ne < n && html_is_tag_name_char(s.byte(ne)) { ne += 1 }
+            while ne < n && html_is_tag_name_char(str_byte(s, ne)) { ne += 1 }
             let nm: view str = s[ns..ne]
             if std.text.eq_ignore_ascii_case(nm, "body") || std.text.eq_ignore_ascii_case(nm, "html") {
                 return 0u32
             }
-            while ne < n && s.byte(ne) != '>' { ne += 1 }
+            while ne < n && str_byte(s, ne) != '>' { ne += 1 }
             i = ne + 1
             continue
         }
@@ -2479,22 +2646,22 @@ pub fn StreamingHtmlParser.scan_remaining_tbody_col_tokens(p: StreamingHtmlParse
     let cell_buf = std.bytes.Bytes.new()
     let flush_cell = false
     while i < n {
-        let b = s.byte(i)
+        let b = str_byte(s, i)
         if b == '<' {
-            if i + 3 < n && s.byte(i + 1) == '!' && s.byte(i + 2) == '-' && s.byte(i + 3) == '-' {
+            if i + 3 < n && str_byte(s, i + 1) == '!' && str_byte(s, i + 2) == '-' && str_byte(s, i + 3) == '-' {
                 let j = i + 4
-                while j + 2 < n && !(s.byte(j) == '-' && s.byte(j + 1) == '-' && s.byte(j + 2) == '>') { j += 1 }
+                while j + 2 < n && !(str_byte(s, j) == '-' && str_byte(s, j + 1) == '-' && str_byte(s, j + 2) == '>') { j += 1 }
                 i = if j + 3 <= n { j + 3 } else { n }
                 continue
             }
-            let close = i + 1 < n && s.byte(i + 1) == '/'
+            let close = i + 1 < n && str_byte(s, i + 1) == '/'
             let ns = if close { i + 2 } else { i + 1 }
             let ne = ns
-            while ne < n && html_is_tag_name_char(s.byte(ne)) { ne += 1 }
+            while ne < n && html_is_tag_name_char(str_byte(s, ne)) { ne += 1 }
             let tag_end = ne
             let q: u8 = 0u8
             while tag_end < n {
-                let tb = s.byte(tag_end)
+                let tb = str_byte(s, tag_end)
                 if q != 0u8 {
                     if tb == q { q = 0u8 }
                 } else if tb == '"' || tb == '\'' {
@@ -2559,9 +2726,9 @@ pub fn StreamingHtmlParser.scan_remaining_tbody_col_tokens(p: StreamingHtmlParse
                             let tn = txt.len()
                             let ti: u64 = 0u64
                             while ti < tn {
-                                while ti < tn && (txt.byte(ti) == ' ' || txt.byte(ti) == '\t' || txt.byte(ti) == '\n' || txt.byte(ti) == '\r') { ti += 1 }
+                                while ti < tn && (str_byte(txt, ti) == ' ' || str_byte(txt, ti) == '\t' || str_byte(txt, ti) == '\n' || str_byte(txt, ti) == '\r') { ti += 1 }
                                 let ws = ti
-                                while ti < tn && txt.byte(ti) != ' ' && txt.byte(ti) != '\t' && txt.byte(ti) != '\n' && txt.byte(ti) != '\r' { ti += 1 }
+                                while ti < tn && str_byte(txt, ti) != ' ' && str_byte(txt, ti) != '\t' && str_byte(txt, ti) != '\n' && str_byte(txt, ti) != '\r' { ti += 1 }
                                 if ti > ws && (ti - ws) > out[cur_col].0.len() {
                                     out[cur_col].0 = txt[ws..ti].clone()
                                 }
@@ -2609,6 +2776,7 @@ pub fn StreamingHtmlParser.take_dom_for_batch(mut p: StreamingHtmlParser) -> Dom
         tag_pool: move tag_pool
         styles: move styles
         meta: move meta
+        unsupported_html_flags: p.builder.unsupported_html_flags
     }
 }
 
@@ -2667,6 +2835,7 @@ pub fn StreamingHtmlParser.finish_dom(mut p: StreamingHtmlParser) -> DomTree {
     p.take_dom_for_batch()
 }
 
+@inline(never)
 pub fn parse_html(input: str) -> DomTree {
     let p = StreamingHtmlParser {
         builder: HtmlBuilder.new_with_hint(input.len())
@@ -2706,6 +2875,7 @@ pub fn parse_html(input: str) -> DomTree {
         tag_pool: move p.builder.tag_pool
         styles: move p.builder.styles
         meta: move p.builder.meta
+        unsupported_html_flags: p.builder.unsupported_html_flags
     }
 }
 

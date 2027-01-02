@@ -488,6 +488,185 @@ test "a leading break moves a fitting row without tightening its height" {
     let .Some(a) = pt_page_find_text_run(out.pages[1], "Start") else { assert false; return }
     let .Some(b) = pt_page_find_text_run(out.pages[1], "Next") else { assert false; return }
     assert pt_approx(b.y - a.y, 100.0, 0.5)
+    // In a middle row in a deeper box, in one of several cells and on the cell, and in the last and first rows
+    let (brk, h) = ("style='break-before:page'", "style='height:100pt'")
+    for body in [
+        "<table><tr><td>First</td></tr><tr $h><td><div $brk>Start</div></td></tr><tr><td>Next</td></tr></table>",
+        "<table><tr><td>First</td></tr><tr $h><td><div><div $brk>Start</div></div></td></tr><tr><td>Next</td></tr></table>",
+        "<table><tr><td>First</td></tr><tr $h><td>Start</td><td><div $brk>Side</div></td></tr><tr><td>Next</td></tr></table>",
+        "<table><tr><td>First</td></tr><tr $h><td>Start</td><td $brk>Side</td></tr><tr><td>Next</td></tr></table>",
+        "<table><tr><td>First</td></tr><tr $h><td><div><div $brk>Start</div></div></td></tr></table><div>Next</div>",
+        "<div>First</div><table><tr $h><td><div><div $brk>Start</div></div></td></tr></table><div>Next</div>",
+        "<div>First</div><table><tr $h><td $brk><div>Start</div></td></tr></table><div>Next</div>",
+        "<div>First</div><table><tr $h><td $brk>Start<div>Detail</div></td></tr></table><div>Next</div>",
+    ] {
+        let out = pt_run_paginate("""
+        <style>@page { size: 240pt 200pt; margin: 0 }
+          body { margin: 0; font: 10pt/20pt sans-serif }
+          table { border-spacing: 0; background: #eee } td { padding: 0; vertical-align: top }
+        </style>$body
+        """, RenderOptions.default())
+        assert out.pages.len() == 2
+        assert pt_page_contains_text(out.pages[0], "First")
+        let .Some(a) = pt_page_find_text_run(out.pages[1], "Start") else { assert false; return }
+        let .Some(b) = pt_page_find_text_run(out.pages[1], "Next") else { assert false; return }
+        assert pt_approx(b.y - a.y, 100.0, 0.5)
+        if body.starts_with("<table") {
+            // The table goes on to the end of the page.
+            let table_h = 0.0
+            for cmd in out.pages[0].commands {
+                if cmd is DrawCommand.FillRect { rect, .. } { table_h = std.f64.max(table_h, rect.h) }
+            }
+            assert pt_approx(table_h, 200.0, 0.5)
+        }
+    }
+}
+
+test "a break at the end of one of several table cells comes after the row" {
+    // The first cell of the third row goes on to the next page, where the next row follows it: only a break in that cell counts.
+    let out = pt_run_paginate("""
+    <style>@page { size: 240pt 200pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif } .a { break-after: page }</style>
+    <table><tr><td>First</td><td>Side</td></tr>
+    <tr><td>Second</td><td><div><div class="a">Side</div></div></td></tr>
+    <tr><td><div style="height:150pt">Third</div><div>More<br>More<br>More<br>Rest</div></td><td><div class="a">Side</div></td></tr>
+    <tr><td>Last</td></tr>
+    <tr><td><div style="height:120pt">Fourth</div><div class="a">More<br>More<br>More<br>End</div></td><td>Side</td></tr>
+    <tr><td>After</td></tr></table>
+    """, RenderOptions.default())
+    assert out.pages.len() == 5
+    assert pt_page_contains_text(out.pages[3], "End") && pt_page_contains_text(out.pages[4], "After")
+    assert pt_page_contains_text(out.pages[0], "Second") && pt_page_contains_text(out.pages[1], "Third")
+    assert pt_page_contains_text(out.pages[2], "Rest") && pt_page_contains_text(out.pages[2], "Last")
+}
+
+test "a tall table row with a page break at the edge of its cell keeps all lines on its pages" {
+    let (open, close) = ("<div>".repeat(30u64), "</div>".repeat(30u64))
+    let lines = ""
+    for i in 0..16u32 { lines.push("Row$i<br>") }
+    for side in ["before", "after"] {
+        let row = "<tr><td><div><div style='break-$side:page'>$open$lines$close</div></div></td></tr>"
+        for body in ["<table><tr><td>First</td></tr>$row<tr><td>Last</td></tr></table>", "<table><thead><tr><td>Header</td></tr></thead>$row</table>"] {
+            let out = pt_run_paginate(
+                "<style>@page { size: 300pt 200pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif } table { border-spacing: 0 } td { padding: 0 }</style>$body",
+                RenderOptions.default(),
+            )
+            for i in 0..16u32 {
+                let shown = false
+                for page in out.pages {
+                    if pt_page_find_text_run(page, "Row$i") is .Some(run) { shown = shown || run.y < 200.0 }
+                }
+                assert shown
+            }
+        }
+    }
+}
+
+test "a page break in a table cell loses no lines that go on below the row" {
+    let (open, close) = ("<div>".repeat(40u64), "</div>".repeat(40u64))
+    let lines = ""
+    for i in 0..16u32 { lines.push("Row$i<br>") }
+    for side in ["before", "after"] {
+        let block = "<div style='break-$side:page'>$lines</div>"
+        let low = "<table><tr><td>First</td></tr><tr><td><div style='height:20pt'>$block</div></td><td>Side</td></tr><tr><td>Last</td></tr></table>"
+        for body in [low, low.replace("height:20pt'>", "height:20pt;break-$side:page'>"), "<table><tr><td><div style='height:20pt'>$open$block$close</div></td></tr></table>",
+            "<table><tr><td>First</td></tr><tr style='height:160pt'><td rowspan='2' style='overflow:hidden'>$block</td><td>Side</td></tr><tr style='height:160pt'><td>Side</td></tr><tr><td>Last</td></tr></table>"] {
+            let out = pt_run_paginate(
+                "<style>@page { size: 300pt 400pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif } td { padding: 0 } table { margin-top: 150pt }</style>$body",
+                RenderOptions.default(),
+            )
+            for i in 0..16u32 {
+                let shown = false
+                for page in out.pages {
+                    if pt_page_find_text_run(page, "Row$i") is .Some(run) { shown = shown || run.y < 400.0 }
+                }
+                assert shown
+            }
+        }
+    }
+}
+
+test "page breaks in table cells give the right pages" {
+    let (row, next) = ("<tr><td>First</td></tr><tr style='height:40pt'>", "<tr style='height:40pt'><td>Next</td></tr>")
+    let head = "<thead><tr><td>Head</td></tr></thead>"
+    let run = "<div style='position:running(h)'>Title</div>"
+    let avoid = "<td style='padding:10pt 0'><div style='break-inside:avoid'>Alpha<br>Beta<br>Gamma<br>Delta</div></td>"
+    for (rows, pages) in [
+        // A row that is split over pages beside a cell from an earlier row
+        ("<tr><td rowspan='3'>Group</td><td>First</td></tr><tr><td><div class='b'>Alpha<br>Beta<br>Gamma<br>Delta<br>Epsilon<br>Zeta</div></td></tr><tr><td>Next</td></tr>",
+            "Group First Alpha Delta|Epsilon Zeta|Next"),
+        // A label at the bottom of a spanning cell, which the end of the page would cut
+        ("$row<td rowspan='2' class='c'>Alpha<div style='position:absolute;bottom:0'>Label</div></td><td><div class='b'>Side</div></td></tr>$next",
+            "First Alpha Label Side Next"),
+        // The break of the spanning cell itself, and one at the start of a cell beside it
+        ("$row<td rowspan='2' class='c'><div class='b'>Alpha<br>Beta</div></td><td>Side</td></tr>$next", "First Alpha Beta Side Next"),
+        ("$row<td rowspan='2' class='c'>Alpha</td><td><div style='break-before:page'>Side</div></td></tr>$next", "First Alpha Side Next"),
+        // A break of a row itself, which ends the page above the next row as before
+        ("<tr><td>First</td><td rowspan='3' class='c'><div>Alpha<br>Beta</div></td></tr><tr class='b'><td>One<br>Two<br>Three<br>Four<br>Five</td></tr><tr><td>Next</td></tr>",
+            "First One Three Alpha Beta|Four Five|Next"),
+        // Columns in the last row of a spanning cell
+        ("<tr><td rowspan='2'>Group</td><td>First</td></tr><tr><td class='b'><div style='columns:2'>Alpha<br>Beta<br>Gamma<br>Delta<br>Epsilon<br>Zeta<br>Eta<br>Theta<br>Iota<br>Kappa<br>Lambda<br>Mu</div></td></tr><tr><td>Next</td></tr>",
+            "Group First Alpha Theta|Iota Mu|Next"),
+        // No page with only the header, for a break of the row itself and one on the box in the last row
+        ("$head<tr><td>First</td></tr><tr class='b'>$avoid</tr><tr><td>Next</td></tr>", "First Head|Alpha Beta Head|Gamma Delta Head|Next Head"),
+        ("$head<tr><td>First</td></tr><tr>${avoid.replace("<div", "<div class='b'")}</tr>", "First Head|Alpha Beta Head|Gamma Delta Head"),
+        // One header, where a break that stays in its cell comes before one that is taken out
+        ("$head<tr><td><div style='contain:layout'><div class='b'>Alpha</div></div></td></tr><tr><td><div style='break-before:page'>Beta<br>Gamma<br>Delta<br>End</div></td></tr>",
+            "Alpha Head|Beta Delta End Head"),
+        ("$head<tr><td><div class='b'>Alpha</div></td></tr><tr><td><div class='b'>Beta</div></td></tr><tr><td><div style='contain:layout'><div style='break-before:page'>Gamma</div></div></td></tr>",
+            "Alpha Head|Beta Head|Gamma Head"),
+        // The page with only the header stays for a break after an empty box, and in a row beside a spanning cell
+        ("$head<tr><td>First</td></tr><tr style='break-before:page'><td><div><div id='a'></div><div style='break-before:page'>Alpha</div></div></td></tr><tr><td>Next</td></tr>",
+            "First Head|Head|Alpha Next Head"),
+        ("$head<tr><td rowspan='2'>Group</td><td>First</td></tr><tr style='break-before:page'><td><div style='break-before:page'>Alpha<br>Beta<br>Gamma<br>Delta<br>End</div></td></tr><tr><td>Next</td></tr>",
+            "Group First Head|Head|Alpha Gamma Head|Delta End Next Head"),
+        // A running element before or after the box is out of flow, so its breaks and those of the cell count once
+        ("$head<tr><td>First</td></tr><tr><td class='b' style='break-before:page'>$run<div class='b' style='break-before:page'>Alpha</div>$run</td></tr><tr><td>Next</td></tr>",
+            "First Head|Alpha Head|Next Head"),
+        // It isn't made after a break that ended the page above, in a row with a footnote
+        ("$head<tr><td><div class='b'>Alpha</div></td></tr><tr><td><div class='b'>Beta</div></td></tr><tr><td><div style='break-before:page'>Gamma<span style='float:footnote'>Note</span></div></td></tr>",
+            "Alpha Head|Beta Head|Gamma Note Head"),
+        // Layout and size containment keep breaks in the box
+        ("<tr><td>First</td></tr><tr><td><div style='contain:layout'><div style='break-before:page'>Alpha</div></div></td><td>Side</td></tr><tr><td>Next</td></tr>",
+            "First Alpha Side Next"),
+        ("<tr><td>First</td></tr><tr><td><div style='contain:content'><div class='b'>Alpha</div></div></td><td>Side</td></tr><tr><td>Next</td></tr>",
+            "First Alpha Side Next"),
+        ("<tr><td>First</td></tr><tr><td><div style='container-type:size;height:20pt'><div class='b'>Alpha</div></div></td><td>Side</td></tr><tr><td>Next</td></tr>",
+            "First Alpha Side Next"),
+        // A break at the end of one of several cells ends the page, also if the next row or the group avoids one
+        ("<tr style='height:40pt'><td>First</td></tr><tr style='height:40pt'><td><div class='b'>Alpha</div></td><td>Side</td></tr><tr style='height:40pt;break-before:avoid'><td>Next</td></tr>",
+            "First Alpha Side|Next"),
+        ("<tr style='height:40pt'><td>First</td></tr><tbody style='break-inside:avoid'><tr style='height:40pt'><td><div class='b'>Alpha</div></td><td>Side</td></tr><tr style='height:40pt'><td>Next</td></tr></tbody>",
+            "First Alpha Side|Next"),
+        // A footnote has its room below the lines
+        ("<tr><td>First</td></tr><tr><td><div class='b'>Alpha<span style='float:footnote'>Note<br>Note<br>End</span><br>Beta<br>Gamma</div></td></tr><tr><td>Next</td></tr>",
+            "First|Alpha Note End|Beta Gamma|Next"),
+    ] {
+        // As a PDF, where finished pages are written before the rest is placed
+        let opts = RenderOptions.default()
+        opts.compress = false
+        let pdf = render_html_to_pdf("""
+        <style>@page { size: 300pt 100pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif } table { border-spacing: 0 }
+        td { padding: 0 } .b { break-after: page } .c { overflow: hidden; position: relative }</style><table>$rows</table>
+        """, opts)
+        let n = 0u32
+        for words in pages.split("|") {
+            let page = ""
+            for word in words.split(" ") {
+                if page.is_empty() { page = pt_reg180_stream_containing(pdf.pdf_bytes.view_of(), "($word) Tj") }
+                assert page.contains("($word) Tj")
+            }
+            n = n + 1u32
+        }
+        assert pdf.page_count == n
+    }
+}
+
+test "a page break on a float at the end of a table cell isn't one of the row" {
+    let out = pt_run_paginate(
+        "<table><tr><td>First</td></tr><tr><td><div style='float:left;break-after:page'>Row</div></td><td>Side</td></tr><tr><td>Last</td></tr></table>",
+        RenderOptions.default(),
+    )
+    assert out.pages.len() == 1
 }
 
 test "a terminal break in a table cell does not repeat the header alone" {
@@ -495,14 +674,17 @@ test "a terminal break in a table cell does not repeat the header alone" {
     <table><thead><tr><td>Header</td></tr></thead>
     <tbody><tr><td><div style="break-after:page">Detail</div></td></tr></tbody></table>
     """
-    let out = pt_run_paginate(html, RenderOptions.default())
-    assert out.pages.len() == 1
-    assert pt_page_contains_text(out.pages[0], "Detail")
-    html.push("<div>After</div>")
-    let followed = pt_run_paginate(html, RenderOptions.default())
-    assert followed.pages.len() == 2
-    assert pt_page_contains_text(followed.pages[1], "After")
-    assert !pt_page_contains_text(followed.pages[1], "Header")
+    let on_cell = html.replace(" style=\"break-after:page\"", "").replace("<tbody><tr><td>", "<tbody><tr><td style=\"break-after:page\">")
+    let low = html.replace("break-after:page", "break-after:page;height:5pt")
+    for html in [html, low, html.replace("<div", "<div><div").replace("</div>", "</div></div>"), on_cell, on_cell.replace("</div>", "</div>End")] {
+        let out = pt_run_paginate(html, RenderOptions.default())
+        assert out.pages.len() == 1
+        assert pt_page_contains_text(out.pages[0], "Detail")
+        let followed = pt_run_paginate("$html<div>After</div>", RenderOptions.default())
+        assert followed.pages.len() == 2
+        assert pt_page_contains_text(followed.pages[1], "After")
+        assert !pt_page_contains_text(followed.pages[1], "Header")
+    }
 }
 
 test "long tables reserve cloned body padding on streamed pages" {
@@ -5080,6 +5262,24 @@ test "end padding moves only the last good place to break along with it" {
     assert pt_places("<div class=\"end\"><div style=\"height:170px\"></div>${table}<thead>${row}x</td></tr></thead>${row}ONE<br>TWO<br>SIX<br>TEN</td></tr></table></div>") == "ONE 2:20 TWO 2:40 SIX 2:60 TEN 2:80 "
 }
 
+test "the end padding of a box with a single child is not left alone on the next page" {
+    let page = "<div style=\"height:254px\"></div>"
+    // One line, one picture, one table: no place to break inside, so the box moves as a whole.
+    assert pt_places("${page}<div class=\"end\"><p>ONE</p></div><p>TWO</p>") == "ONE 2:0 TWO 2:40 "
+    assert pt_places("${page}<div class=\"end\"><div><p>ONE</p></div></div><p>TWO</p>") == "ONE 2:0 TWO 2:40 "
+    assert pt_places("${page}<div style=\"border-bottom:20px solid\"><p>ONE</p></div><p>TWO</p>") == "ONE 2:0 TWO 2:40 "
+    // Two or three lines: the last one goes along with the padding.
+    assert pt_places("<div style=\"height:234px\"></div><div class=\"end\"><p>ONE<br>TWO</p></div>") == "ONE 1:254 TWO 2:0 "
+    assert pt_places("<div style=\"height:214px\"></div><div class=\"end\"><p>ONE<br>TWO<br>SIX</p></div>") == "ONE 1:234 TWO 1:254 SIX 2:0 "
+    // A flex column breaks in its start padding, or moves as a whole without one. It keeps its lines together.
+    let column = "<main class=\"end col\""
+    assert pt_places("<div style=\"height:244px\"></div>${column} style=\"padding-top:10px\"><p>ONE</p></main>") == "ONE 2:0 "
+    assert pt_places("<div style=\"height:224px\"></div>${column} style=\"padding-top:10px\"><p>ONE<br>TWO</p></main>") == "ONE 2:0 TWO 2:20 "
+    assert pt_places("${page}${column}><p>ONE</p></main>") == "ONE 2:0 "
+    // With room for the padding, nothing moves.
+    assert pt_places("<div style=\"height:240px\"></div><div class=\"end\"><p>ONE</p></div><p>TWO</p>") == "ONE 1:260 TWO 2:0 "
+}
+
 // With collapsed borders, the repeated footer row's bottom border sticks out below the row by half
 // its width: the rows that fit on a page leave room for it, so it stays inside the page area.
 test "paginate repeated table footer keeps its collapsed bottom border on the page" {
@@ -5849,6 +6049,24 @@ test "test_reg180_padded_inline_top_stack_sub_and_inline_block" {
     assert text_ys[2] >= text_ys[0] + 8.0
 }
 
+test "a margin box prints its parts as the line shows them" {
+    let page = "<style>@page { size:240pt 240pt; margin:40pt; @top-left { font:10pt SynthPart; CONTENT } }</style><p>A</p>"
+    // The runs that hold text, and the text of them.
+    let cases: [(str, str)] = [
+        ("content:'ç ' 'ö'; text-transform:uppercase", "Ç Ö"),
+        ("content:'A  A ' ' V'", "A A V"),
+        ("content:'A  A ' ' V'; white-space:pre", "A  A | V"),
+        ("content:'A ' 'V'", "A |V"),
+    ]
+    for (content, want) in cases {
+        let out = pt_reg180_paginate_with_synth_font(page.replace("CONTENT", content), "SynthPart", RenderOptions.default())
+        for part in want.split("|") {
+            let .Some(run) = pt_page_find_text_run(out.pages[0], part) else { assert false; return }
+            assert run.text == part
+        }
+    }
+}
+
 test "test_reg180_streaming_wrapper_break_before_metadata_and_abs_cb" {
     let b = std.bytes.Bytes.new()
     b.push_str("""
@@ -6359,4 +6577,353 @@ test "test_ghsa2_merge_sort_grid_and_z_order" {
         move root, [], move sp, move ep, move rp, [], parse_stylesheet(""), opts, "", mut fonts, [],
     )
     assert out_g.pages.len() >= 120u64 && out_g.pages.len() <= 400u64
+}
+
+test "test_pr329_nested_bottom_padded_box_does_not_strand_empty_top_padding" {
+    let html = """
+    <html><head><style>
+      @page { size: 200pt 100pt; margin: 0; }
+      body { margin: 0; font: 12pt/20pt Helvetica; }
+      p { margin: 0; }
+    </style></head><body>
+      <div style="height: 35pt">TOP</div>
+      <div style="padding-top: 10pt; padding-bottom: 20pt; background: #eee">
+        <div style="padding-bottom: 10pt"><p>ONE<br>TWO</p></div>
+      </div>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.page_width = 200.0
+    opts.page_height = 100.0
+    opts.margin_top = 0.0
+    opts.margin_right = 0.0
+    opts.margin_bottom = 0.0
+    opts.margin_left = 0.0
+    let out = pt_run_paginate(html, opts)
+    // ONE must stay on page 1 (splitting ONE/TWO) instead of stranding empty padding-top on page 1.
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "ONE")
+    assert pt_page_contains_text(out.pages[1], "TWO")
+}
+
+test "test_pr329_bottom_padded_block_around_padded_flex_column_keeps_lines_together" {
+    let html = """
+    <html><head><style>
+      @page { size: 200pt 100pt; margin: 0; }
+      body { margin: 0; font: 12pt/20pt Helvetica; }
+      p { margin: 0; }
+    </style></head><body>
+      <div style="height: 45pt">TOP</div>
+      <div style="padding-bottom: 20pt">
+        <div style="display: flex; flex-direction: column; padding-top: 10pt"><p>ONE<br>TWO</p></div>
+      </div>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.page_width = 200.0
+    opts.page_height = 100.0
+    opts.margin_top = 0.0
+    opts.margin_right = 0.0
+    opts.margin_bottom = 0.0
+    opts.margin_left = 0.0
+    let out = pt_run_paginate(html, opts)
+    assert out.pages.len() == 2u64
+    // Flex column breaks in its own padding-top; ONE and TWO stay together on page 2.
+    assert !pt_page_contains_text(out.pages[0], "ONE")
+    assert pt_page_contains_text(out.pages[1], "ONE")
+    assert pt_page_contains_text(out.pages[1], "TWO")
+}
+
+test "test_pr326_negative_y_table_still_hoists_cell_edge_break" {
+    let html = """
+    <html><head><style>
+      @page { size: 200pt 100pt; margin: 0; }
+      body { margin: 0; font: 12pt/15pt Helvetica; }
+      table { margin-top: -25pt; border-collapse: collapse; }
+      td { padding: 0; }
+    </style></head><body>
+      <table>
+        <tr><td>ROW1</td></tr>
+        <tr><td><div style="break-before: page">ROW2A</div></td><td>ROW2B</td></tr>
+        <tr><td>ROW3</td></tr>
+      </table>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.page_width = 200.0
+    opts.page_height = 100.0
+    opts.margin_top = 0.0
+    opts.margin_right = 0.0
+    opts.margin_bottom = 0.0
+    opts.margin_left = 0.0
+    let out = pt_run_paginate(html, opts)
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "ROW1")
+    // Both cells of row 2 must move together to page 2 despite negative row y.
+    assert !pt_page_contains_text(out.pages[0], "ROW2B")
+    assert pt_page_contains_text(out.pages[1], "ROW2A")
+    assert pt_page_contains_text(out.pages[1], "ROW2B")
+    assert pt_page_contains_text(out.pages[1], "ROW3")
+}
+
+test "gh313 break-after avoid heading keeps only first lines of following splittable block" {
+    // Content height = 180pt (keep_cap = 81pt).
+    // Filler = 110pt -> 70pt left on page 1.
+    // Heading = 20pt -> 50pt left below heading.
+    // Next div = 4 lines * 20pt = 80pt (<= 81pt keep_cap!).
+    // Chrome keeps heading + first 2 lines (orphans=2 -> 40pt <= 50pt) on page 1 and splits lines 3-4 to page 2.
+    let html = """
+    <html><head><style>
+      @page { size: 400pt 220pt; margin: 20pt; }
+      body { margin: 0; font: 12pt/20pt Helvetica; }
+      h2 { margin: 0; font: 14pt/20pt Helvetica; break-after: avoid; }
+      p { margin: 0; }
+    </style></head><body>
+      <div style="height: 110pt">FILLER</div>
+      <h2>HEAD-SPLIT</h2>
+      <div><p>LINE-ONE<br>LINE-TWO<br>LINE-THREE<br>LINE-FOUR</p></div>
+    </body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "HEAD-SPLIT")
+    assert pt_page_contains_text(out.pages[0], "LINE-ONE")
+    assert pt_page_contains_text(out.pages[0], "LINE-TWO")
+    assert !pt_page_contains_text(out.pages[0], "LINE-THREE")
+    assert pt_page_contains_text(out.pages[1], "LINE-THREE")
+    assert pt_page_contains_text(out.pages[1], "LINE-FOUR")
+
+    // Exact #313 scenario: nested wrapper around splittable paragraphs stays on page 1.
+    let nested = """
+    <html><head><style>
+      @page { size: 400pt 220pt; margin: 20pt; }
+      body { margin: 0; font: 12pt/20pt Helvetica; }
+      h2 { margin: 0; font: 14pt/20pt Helvetica; break-after: avoid; }
+      p { margin: 0; }
+    </style></head><body>
+      <div style="height: 110pt">FILLER</div>
+      <h2>HEAD-NESTED</h2>
+      <div><div><p>N1<br>N2<br>N3<br>N4</p></div></div>
+    </body></html>
+    """
+    let out_nested = pt_run_paginate(nested, RenderOptions.default())
+    assert out_nested.pages.len() == 2u64
+    assert pt_page_contains_text(out_nested.pages[0], "HEAD-NESTED")
+    assert pt_page_contains_text(out_nested.pages[0], "N1")
+    assert pt_page_contains_text(out_nested.pages[0], "N2")
+    assert pt_page_contains_text(out_nested.pages[1], "N3")
+
+    // When following div has break-inside: avoid, heading + entire div move to page 2.
+    let avoid_inside = """
+    <html><head><style>
+      @page { size: 400pt 220pt; margin: 20pt; }
+      body { margin: 0; font: 12pt/20pt Helvetica; }
+      h2 { margin: 0; font: 14pt/20pt Helvetica; break-after: avoid; }
+      p { margin: 0; }
+    </style></head><body>
+      <div style="height: 110pt">FILLER</div>
+      <h2>HEAD-AVOID</h2>
+      <div style="break-inside: avoid"><p>A1<br>A2<br>A3<br>A4</p></div>
+    </body></html>
+    """
+    let out_avoid = pt_run_paginate(avoid_inside, RenderOptions.default())
+    assert out_avoid.pages.len() == 2u64
+    assert !pt_page_contains_text(out_avoid.pages[0], "HEAD-AVOID")
+    assert pt_page_contains_text(out_avoid.pages[1], "HEAD-AVOID")
+    assert pt_page_contains_text(out_avoid.pages[1], "A1")
+
+    // When remaining height cannot fit heading + orphans (20 + 40 = 60pt > 45pt), heading moves to page 2.
+    let tight = """
+    <html><head><style>
+      @page { size: 400pt 220pt; margin: 20pt; }
+      body { margin: 0; font: 12pt/20pt Helvetica; }
+      h2 { margin: 0; font: 14pt/20pt Helvetica; break-after: avoid; }
+      p { margin: 0; }
+    </style></head><body>
+      <div style="height: 135pt">FILLER</div>
+      <h2>HEAD-TIGHT</h2>
+      <div><p>T1<br>T2<br>T3<br>T4</p></div>
+    </body></html>
+    """
+    let out_tight = pt_run_paginate(tight, RenderOptions.default())
+    assert out_tight.pages.len() == 2u64
+    assert !pt_page_contains_text(out_tight.pages[0], "HEAD-TIGHT")
+    assert pt_page_contains_text(out_tight.pages[1], "HEAD-TIGHT")
+    assert pt_page_contains_text(out_tight.pages[1], "T1")
+
+    // Single-line padded <p> after heading must not orphan heading when padding-bottom doesn't fit.
+    let padded = """
+    <html><head><style>
+      @page { size: 400pt 220pt; margin: 20pt; }
+      body { margin: 0; font: 12pt/20pt Helvetica; }
+      h2 { margin: 0; font: 14pt/20pt Helvetica; break-after: avoid; }
+      p { margin: 0; padding: 15pt 0; }
+    </style></head><body>
+      <div style="height: 120pt">FILLER</div>
+      <h2>HEAD-PAD</h2>
+      <p>ONLY-ONE-LINE</p>
+    </body></html>
+    """
+    let out_pad = pt_run_paginate(padded, RenderOptions.default())
+    assert out_pad.pages.len() == 2u64
+    assert !pt_page_contains_text(out_pad.pages[0], "HEAD-PAD")
+    assert pt_page_contains_text(out_pad.pages[1], "HEAD-PAD")
+    assert pt_page_contains_text(out_pad.pages[1], "ONLY-ONE-LINE")
+}
+
+test "reg182 break-after avoid heading does not strand before flex starts_too_late" {
+    // Regression 1: single-row flex with padding-bottom where rem falls in [items_end, b.rect.h).
+    let row_html = """
+    <html><head><style>
+      @page { size: 300pt 200pt; margin: 0; }
+      body { margin: 0; font: 12pt Helvetica; }
+      h2 { margin: 0; font: 12pt/20pt Helvetica; break-after: avoid; }
+    </style></head><body>
+      <div style="height: 120pt">Filler</div>
+      <h2>HEAD-FLEX-ROW</h2>
+      <div style="display: flex; padding-bottom: 30pt; background: #eee">
+        <div><p style="margin: 0; line-height: 15pt">L1<br>L2<br>L3</p></div>
+      </div>
+    </body></html>
+    """
+    let out_row = pt_run_paginate(row_html, RenderOptions.default())
+    assert out_row.pages.len() == 2u64
+    assert !pt_page_contains_text(out_row.pages[0], "HEAD-FLEX-ROW")
+    assert pt_page_contains_text(out_row.pages[1], "HEAD-FLEX-ROW")
+    assert pt_page_contains_text(out_row.pages[1], "L1")
+
+    // Regression 2: flex-direction: column with item margin-bottom (is_plain_column).
+    let col_html = """
+    <html><head><style>
+      @page { size: 300pt 200pt; margin: 0; }
+      body { margin: 0; font: 12pt Helvetica; }
+      h2 { margin: 0; font: 12pt/20pt Helvetica; break-after: avoid; }
+    </style></head><body>
+      <div style="height: 120pt">Filler</div>
+      <h2>HEAD-FLEX-COL</h2>
+      <div style="display: flex; flex-direction: column; background: #eee">
+        <div style="height: 20pt">Row 1</div>
+        <div style="height: 20pt; margin-bottom: 30pt">Row 2</div>
+      </div>
+    </body></html>
+    """
+    let out_col = pt_run_paginate(col_html, RenderOptions.default())
+    assert out_col.pages.len() == 2u64
+    assert !pt_page_contains_text(out_col.pages[0], "HEAD-FLEX-COL")
+    assert pt_page_contains_text(out_col.pages[1], "HEAD-FLEX-COL")
+    assert pt_page_contains_text(out_col.pages[1], "Row 1")
+}
+
+test "reg182 break-after avoid heading does not strand before single-page multicol" {
+    let html = """
+    <html><head><style>
+      @page { size: 300pt 200pt; margin: 0; }
+      body { margin: 0; font: 12pt Helvetica; }
+      h2 { margin: 0; font: 12pt/20pt Helvetica; break-after: avoid; }
+    </style></head><body>
+      <div style="height: 140pt">Filler</div>
+      <h2>HEAD-MC</h2>
+      <div style="column-count: 2; line-height: 15pt">
+        <p style="margin: 0">A1<br>A2<br>B1<br>B2<br>C1<br>C2</p>
+      </div>
+    </body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert !pt_page_contains_text(out.pages[0], "HEAD-MC")
+    assert pt_page_contains_text(out.pages[1], "HEAD-MC")
+    assert pt_page_contains_text(out.pages[1], "A1")
+}
+
+test "reg182 break-after avoid heading does not strand before atomic flex or grid band" {
+    // Case 4a: flex item with opacity (item_has_splittable_content == false)
+    let html_op = """
+    <html><head><style>
+      @page { size: 300pt 200pt; margin: 0; }
+      body { margin: 0; font: 12pt Helvetica; }
+      h2 { margin: 0; font: 12pt/20pt Helvetica; break-after: avoid; }
+    </style></head><body>
+      <div style="height: 135pt">Filler</div>
+      <h2>HEAD-OP</h2>
+      <div style="display: flex">
+        <div style="opacity: 0.9"><p style="margin: 0; line-height: 15pt">L1<br>L2<br>L3<br>L4</p></div>
+        <div><p style="margin: 0; line-height: 15pt">R1<br>R2<br>R3<br>R4</p></div>
+      </div>
+    </body></html>
+    """
+    let out_op = pt_run_paginate(html_op, RenderOptions.default())
+    assert out_op.pages.len() == 2u64
+    assert !pt_page_contains_text(out_op.pages[0], "HEAD-OP")
+    assert pt_page_contains_text(out_op.pages[1], "HEAD-OP")
+    assert pt_page_contains_text(out_op.pages[1], "L1")
+
+    // Case 4b: grid item with explicit height and 1-line child
+    let html_gr = """
+    <html><head><style>
+      @page { size: 300pt 200pt; margin: 0; }
+      body { margin: 0; font: 12pt Helvetica; }
+      h2 { margin: 0; font: 12pt/20pt Helvetica; break-after: avoid; }
+    </style></head><body>
+      <div style="height: 145pt">Filler</div>
+      <h2>HEAD-GR</h2>
+      <div style="display: grid; grid-template-columns: 1fr 1fr">
+        <div style="height: 50pt"><p style="margin: 0; line-height: 15pt">GL1</p></div>
+        <div style="height: 50pt"><p style="margin: 0; line-height: 15pt">GR1</p></div>
+      </div>
+    </body></html>
+    """
+    let out_gr = pt_run_paginate(html_gr, RenderOptions.default())
+    assert out_gr.pages.len() == 2u64
+    assert !pt_page_contains_text(out_gr.pages[0], "HEAD-GR")
+    assert pt_page_contains_text(out_gr.pages[1], "HEAD-GR")
+    assert pt_page_contains_text(out_gr.pages[1], "GL1")
+}
+
+test "reg182 break-after avoid heading skips running element empty anchor and leading float" {
+    let cases = [
+        "<div style='position: running(hdr)'>Header</div>",
+        "<div id='anchor'></div>",
+        "<div style='float: left; width: 40pt; height: 60pt'></div>",
+    ]
+    for lead in cases {
+        let html = """
+        <html><head><style>
+          @page { size: 300pt 200pt; margin: 0; }
+          body { margin: 0; font: 12pt Helvetica; }
+          h2 { margin: 0; font: 12pt/20pt Helvetica; break-after: avoid; }
+        </style></head><body>
+          <div style="height: 150pt">Filler</div>
+          <h2>HEAD-SKIP</h2>
+          <div>$lead<p style="margin: 0; line-height: 20pt">S1<br>S2<br>S3</p></div>
+        </body></html>
+        """
+        let out = pt_run_paginate(html, RenderOptions.default())
+        assert out.pages.len() == 2u64
+        assert !pt_page_contains_text(out.pages[0], "HEAD-SKIP")
+        assert pt_page_contains_text(out.pages[1], "HEAD-SKIP")
+        assert pt_page_contains_text(out.pages[1], "S1")
+    }
+}
+
+test "reg182 nested wrapper does not leak splits_few_lines into padded flex column" {
+    let html = """
+    <html><head><style>
+      @page { size: 300pt 100pt; margin: 0; }
+      body { margin: 0; font: 12pt Helvetica; }
+    </style></head><body>
+      <div style="height: 50pt">Filler</div>
+      <div style="padding-bottom: 30pt; background: #eee">
+        <div>
+          <div style="display: flex; flex-direction: column; padding-top: 10pt">
+            <p style="margin: 0; line-height: 15pt">Line 1<br>Line 2</p>
+          </div>
+        </div>
+      </div>
+    </body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert !pt_page_contains_text(out.pages[0], "Line 1")
+    assert pt_page_contains_text(out.pages[1], "Line 1")
+    assert pt_page_contains_text(out.pages[1], "Line 2")
 }

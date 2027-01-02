@@ -1387,6 +1387,32 @@ test "CSS-wide size keywords replace deferred expressions independently" {
     assert b.height.value == 15.0
 }
 
+test "CSS-wide keywords replace the deferred expressions of every longhand that a shorthand sets" {
+    let tree = parse_html("<main><div id='a'></div><div id='b'></div><div id='c'></div><div id='d'></div></main>")
+    let st = compute_styles(tree, parse_stylesheet("""
+        main { flex: 1 1 min(40%, 20pt) }
+        div { margin: min(5%, 10pt); flex: 1 1 min(50%, 10pt) }
+        #a { width: min(50%, 10pt); width: revert; margin-left: revert; flex: revert }
+        #b { margin: revert; flex: unset }
+        #c { margin: unset; flex: inherit }
+        #d { margin-inline: revert; flex: initial }
+    """), 300.0, 400.0)
+    let cases: [(str, str)] = [
+        ("a", "margin-top margin-right margin-bottom"), ("b", ""), ("c", "flex-basis"), ("d", "margin-top margin-bottom"),
+    ]
+    for (id, want) in cases {
+        let s = st.style_of(css_find_id(tree, id))
+        let props = want.split(" ")
+        for prop in ["width", "margin-top", "margin-right", "margin-bottom", "margin-left", "flex-basis"] {
+            let has = false
+            for expr in s.position_exprs { if expr.property == prop { has = true } }
+            let wants = false
+            for w in props { if w == prop { wants = true } }
+            assert has == wants
+        }
+    }
+}
+
 test "css3 cascade wide keywords inherit initial unset and spaced important" {
     let html = """
         <div id="par">
@@ -5058,3 +5084,247 @@ test "test_reg190_layer_ranks_deep_name_no_collision" {
     let st3 = compute_styles(tree3, sheet3, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     assert st3.style_of(css_find_id(tree3, "t")).color == Color.rgb(0, 170, 0)
 }
+
+// <font color size face> and <body text> are presentational hints in Chrome (HTML Rendering
+// §15.3.1/§15.3.3); they used to be ignored. Legacy colour values accept bare hex digits and
+// junk, and <font size> maps 1-7 and +n/-n to x-small .. xxx-large.
+test "font color size face and body text attributes map to CSS like Chrome" {
+    let html = """
+    <html><body text="003300"><p id="p">t</p>
+    <font id="f1" color="red" size="5" face="Georgia, serif">a</font>
+    <font id="f2" color="ff8000" size="+3">b</font>
+    <font id="f3" color="chucknorris" size="1">c</font>
+    <font id="f4" size="-1"><span id="s4">d</span></font>
+    <font id="f5" size="9" color="">e</font>
+    <font id="f6" size="x">f</font>
+    <font id="f7" face="Courier">g</font>
+    <font id="f8" size="2px">h</font>
+    </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert st.style_of(css_find_id(tree, "p")).color == Color.rgb(0, 0x33, 0)
+    let f1 = st.style_of(css_find_id(tree, "f1"))
+    assert f1.color == Color.rgb(255, 0, 0)
+    assert css_test_approx(f1.font_size, 18.0)
+    assert f1.font_family.len() >= 1 && f1.font_family[0] == "Georgia"
+    let f2 = st.style_of(css_find_id(tree, "f2"))
+    assert f2.color == Color.rgb(255, 0x80, 0)
+    assert css_test_approx(f2.font_size, 24.0)
+    let f3 = st.style_of(css_find_id(tree, "f3"))
+    assert f3.color == Color.rgb(0xC0, 0, 0)
+    assert css_test_approx(f3.font_size, 7.5)
+    assert css_test_approx(st.style_of(css_find_id(tree, "s4")).font_size, 9.75)
+    let f5 = st.style_of(css_find_id(tree, "f5"))
+    assert css_test_approx(f5.font_size, 36.0)
+    assert f5.color == Color.rgb(0, 0x33, 0)
+    assert css_test_approx(st.style_of(css_find_id(tree, "f6")).font_size, 12.0)
+    // face on its own, and a size with trailing text (digits up to the first non-digit)
+    let f7 = st.style_of(css_find_id(tree, "f7")).font_family
+    assert f7.len() >= 1 && f7[0] == "Courier"
+    assert css_test_approx(st.style_of(css_find_id(tree, "f8")).font_size, 9.75)
+}
+
+// Legacy colour attributes take only colour names and #rgb as CSS: functional notations and
+// system colours go through the legacy hex rules like any other text, per code point (Chrome
+// reads UTF-16), and one to three digits give one hex digit per channel. <font face> is ignored
+// when it is not a font-family list: var() and CSS-wide keywords never reach the cascade.
+test "legacy colour and face attributes evaluate no CSS functions or keywords" {
+    let html = """
+    <html><body style="--x: Courier; font-family: Helvetica">
+    <font id="c1" color="rgb(0,0,255)">a</font>
+    <font id="c2" color="hsl(120, 100%, 50%)">a</font>
+    <font id="c3" color="Canvas">a</font>
+    <font id="c4" color="currentcolor">a</font>
+    <font id="c5" color="\u{e9}1a2b3c">a</font>
+    <font id="c6" color="\u{1F600}aabbcc">a</font>
+    <font id="c7" color="fff">a</font>
+    <font id="c8" color="#fff">a</font>
+    <font id="c9" color="NAVY">a</font>
+    <font id="c10" color="transparent">a</font>
+    <font id="f1" face="var(--x)">a</font>
+    <font id="f2" face="revert">a</font>
+    <font id="f3" face="Georgia, inherit">a</font>
+    <font id="f4" face="env(x), serif">a</font>
+    <font id="f5" face="'Foo (Bold)', serif">a</font>
+    <font id="f6" face="'inherit'">a</font>
+    </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let want = [
+        ("c1", Color.rgb(0, 0, 37)), ("c2", Color.rgb(0, 1, 80)), ("c3", Color.rgb(202, 0, 160)),
+        ("c4", Color.rgb(192, 224, 0)), ("c5", Color.rgb(1, 43, 192)), ("c6", Color.rgb(0, 171, 204)),
+        ("c7", Color.rgb(15, 15, 15)), ("c8", Color.rgb(255, 255, 255)), ("c9", Color.rgb(0, 0, 128)),
+        ("c10", Color.rgb(0, 0, 0)),
+    ]
+    for (id, c) in want {
+        assert st.style_of(css_find_id(tree, id)).color == c
+    }
+    for id in ["f1", "f2", "f3", "f4"] {
+        let ff = st.style_of(css_find_id(tree, id)).font_family
+        assert ff.len() == 1 && ff[0] == "Helvetica"
+    }
+    assert st.style_of(css_find_id(tree, "f5")).font_family[0] == "Foo (Bold)"
+    assert st.style_of(css_find_id(tree, "f6")).font_family[0] == "inherit"
+}
+
+// <table bordercolor> is a presentational hint in Chrome; it used to be ignored, so the borders
+// stayed outset / inset in the default colour.
+test "table bordercolor attribute colours the table and cell borders like Chrome" {
+    let html = """
+    <html><body>
+    <table id="t" border="3" bordercolor="red"><tr><td id="a">a</td><th id="h">h</th></tr></table>
+    <table id="g" border="1"><tr><td id="b">b</td></tr></table>
+    <table id="n" bordercolor="blue" style="border-width:2px;border-style:solid"><tr><td id="c">c</td></tr></table>
+    <div id="d" bordercolor="green" style="border:1px solid">d</div>
+    </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let t = st.style_of(css_find_id(tree, "t"))
+    assert t.border_top.style == BorderStyle.Solid && t.border_top.color == Color.rgb(255, 0, 0)
+    assert css_test_approx(t.border_top.width, 2.25)
+    let a = st.style_of(css_find_id(tree, "a"))
+    assert a.border_left.style == BorderStyle.Solid && a.border_left.color == Color.rgb(255, 0, 0)
+    assert css_test_approx(a.border_left.width, 0.75)
+    assert st.style_of(css_find_id(tree, "h")).border_top.color == Color.rgb(255, 0, 0)
+    let g = st.style_of(css_find_id(tree, "g"))
+    assert g.border_top.style == BorderStyle.Outset
+    let b = st.style_of(css_find_id(tree, "b"))
+    assert b.border_left.style == BorderStyle.Inset
+    let n = st.style_of(css_find_id(tree, "n"))
+    assert n.border_top.style == BorderStyle.Solid && n.border_top.color == Color.rgb(0, 0, 255)
+    assert st.style_of(css_find_id(tree, "d")).border_top.color == Color.rgb(0, 0, 0)
+}
+
+// bordercolor is read with the legacy colour rules, so any text gives one colour and no CSS is
+// evaluated (values checked in Chrome); it also applies with border="0". A non-empty value that
+// gives no colour ("transparent") still makes the borders solid, in currentcolor, as in Chrome.
+test "table bordercolor values are legacy colours and apply with border 0" {
+    let html = """
+    <html><body>
+    <table id="t1" border="3" bordercolor="notacolor"><tr><td id="c1">a</td></tr></table>
+    <table id="t2" border="3" bordercolor="red blue green yellow"><tr><td id="c2">a</td></tr></table>
+    <table id="t3" border="3" bordercolor="var(--x)" style="--x: lime"><tr><td id="c3">a</td></tr></table>
+    <table id="t4" border="3" bordercolor="revert"><tr><td id="c4">a</td></tr></table>
+    <table id="t5" border="3" bordercolor="rgb(0,0,255)"><tr><td id="c5">a</td></tr></table>
+    <table id="t6" border="3" bordercolor="transparent" style="color: purple"><tr><td id="c6">a</td></tr></table>
+    <table id="t7" border="0" bordercolor="blue" style="border-width:2px;border-style:solid"><tr><td id="c7">a</td></tr></table>
+    <table id="t8" border="0" bordercolor="blue"><tr><td id="c8">a</td></tr></table>
+    <table id="t9" border="3" bordercolor=""><tr><td id="c9">a</td></tr></table>
+    </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let solid = [
+        ("t1", "c1", Color.rgb(0, 172, 0)), ("t2", "c2", Color.rgb(14, 224, 0)), ("t3", "c3", Color.rgb(160, 0, 0)),
+        ("t4", "c4", Color.rgb(14, 14, 0)), ("t5", "c5", Color.rgb(0, 0, 37)), ("t6", "c6", Color.rgb(128, 0, 128)),
+    ]
+    for (t, c, col) in solid {
+        let ts = st.style_of(css_find_id(tree, t))
+        assert ts.border_top.style == BorderStyle.Solid && ts.border_top.color == col && ts.border_left.color == col
+        let cs = st.style_of(css_find_id(tree, c))
+        assert cs.border_top.style == BorderStyle.Solid && cs.border_top.color == col
+    }
+    let t7 = st.style_of(css_find_id(tree, "t7"))
+    assert t7.border_top.style == BorderStyle.Solid && t7.border_top.color == Color.rgb(0, 0, 255)
+    assert css_test_approx(t7.border_top.width, 1.5)
+    let t8 = st.style_of(css_find_id(tree, "t8"))
+    assert t8.border_top.style == BorderStyle.None && t8.border_top.color == Color.rgb(0, 0, 255)
+    assert st.style_of(css_find_id(tree, "c8")).border_top.style == BorderStyle.None
+    let t9 = st.style_of(css_find_id(tree, "t9"))
+    assert t9.border_top.style == BorderStyle.Outset
+    assert st.style_of(css_find_id(tree, "c9")).border_top.style == BorderStyle.Inset
+}
+
+test "svg inherited fill and stroke ignore invalid raw values" {
+    let css = """
+        .p { fill: #ffa500; stroke: #000080; --bad: not-a-color }
+        #c1 { fill: not-a-color; stroke: garbage-value }
+        #c2 { fill: #008000; fill: not-a-color }
+        #c3 { fill: #008000; fill: var(--bad) }
+        #c4 { fill: url(#g1); stroke: url(#g2) #ff0000 }
+        #c5 { fill: url(no-hash); stroke: url(#g2) not-a-color }
+        #c6 { fill: currentColor; stroke: none }
+    """
+    let html = """
+    <html><body><div class="p">
+      <span id="c1"><svg id="s1" width="10" height="10" viewBox="0 0 10 10"><rect width="10" height="10"/></svg></span>
+      <span id="c2"></span>
+      <span id="c3"></span>
+      <span id="c4"></span>
+      <span id="c5"></span>
+      <span id="c6"></span>
+    </div></body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert st.style_of(css_find_id(tree, "c1")).svg_inherited == "fill:#ffa500;stroke:#000080;"
+    assert st.style_of(css_find_id(tree, "c2")).svg_inherited == "fill:#008000;stroke:#000080;"
+    assert st.style_of(css_find_id(tree, "c3")).svg_inherited == "fill:#ffa500;stroke:#000080;"
+    assert st.style_of(css_find_id(tree, "c4")).svg_inherited == "fill:url(#g1);stroke:url(#g2) #ff0000;"
+    assert st.style_of(css_find_id(tree, "c5")).svg_inherited == "fill:#ffa500;stroke:#000080;"
+    assert st.style_of(css_find_id(tree, "c6")).svg_inherited == "fill:currentColor;stroke:none;"
+    let reg = FontRegistry.new()
+    let cmds = render_svg_with_resources(tree, css_find_id(tree, "s1"), Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, mut reg, Color.black(), st, [])
+    let found = false
+    for c in cmds {
+        if c is DrawCommand.DrawPath { path } {
+            assert path.fill_color == .Some(Color.rgb(0xff, 0xa5, 0x00))
+            assert path.stroke_color == .Some(Color.rgb(0x00, 0x00, 0x80))
+            found = true
+        }
+    }
+    assert found
+}
+
+test "svg inherited properties respect all initial unset revert" {
+    let css = """
+        .p { fill: #ffa500; stroke: #000080 }
+        #a1 { fill: #0000ff; all: initial }
+        #a2 { all: initial; fill: #008000 }
+        #a3 { fill: #0000ff; all: unset }
+        #a4 { fill: #0000ff; all: unset }
+        #a5 { fill: #0000ff; all: revert }
+        #a6 { fill: #0000ff; all: revert }
+        #a7 { fill: #0000ff; all: initial; fill: inherit }
+        #a8 { fill: #0000ff; all: var(--missing) }
+    """
+    let html = """
+    <html><body>
+      <div class="p">
+        <span id="a1"><svg id="sa1" width="10" height="10" viewBox="0 0 10 10"><rect width="10" height="10"/></svg></span>
+        <span id="a2"></span>
+        <span id="a3"></span>
+        <span id="a5"></span>
+        <span id="a7"></span>
+        <span id="a8"></span>
+      </div>
+      <span id="a4"></span>
+      <span id="a6"></span>
+    </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert st.style_of(css_find_id(tree, "a1")).svg_inherited == ""
+    assert st.style_of(css_find_id(tree, "a2")).svg_inherited == "fill:#008000;"
+    assert st.style_of(css_find_id(tree, "a3")).svg_inherited == "fill:#ffa500;stroke:#000080;"
+    assert st.style_of(css_find_id(tree, "a4")).svg_inherited == ""
+    assert st.style_of(css_find_id(tree, "a5")).svg_inherited == "fill:#ffa500;stroke:#000080;"
+    assert st.style_of(css_find_id(tree, "a6")).svg_inherited == ""
+    assert st.style_of(css_find_id(tree, "a7")).svg_inherited == "fill:#ffa500;"
+    assert st.style_of(css_find_id(tree, "a8")).svg_inherited == "fill:#ffa500;stroke:#000080;"
+    let reg = FontRegistry.new()
+    let cmds = render_svg_with_resources(tree, css_find_id(tree, "sa1"), Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, mut reg, Color.black(), st, [])
+    let found = false
+    for c in cmds {
+        if c is DrawCommand.DrawPath { path } {
+            assert path.fill_color == .Some(Color.black())
+            assert path.stroke_color.is_none()
+            found = true
+        }
+    }
+    assert found
+}
+

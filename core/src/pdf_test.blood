@@ -828,6 +828,28 @@ test "pdf dashed dotted strokes vector path caps joins and fill rules" {
     assert bytes_contains_ascii(pdf.view_of(), "f*\n")
 }
 
+test "a thin dashed line is one fill with a rectangle per dash" {
+    // (from, to, dashes, offset, what is written): a dash ends on the thousandth that its end rounds to.
+    let cases: [((f64, f64), (f64, f64), Vec<f64>, f64, str); 4] = [
+        ((10.0, 20.0), (21.0, 20.0), [4.0, 2.0], 0.0, " rg\n10 79.5 4 1 re\n16 79.5 4 1 re\nf\nQ\n")
+        ((30.0, 40.0), (30.0, 31.0), [3.0], 1.0, " rg\n29.5 60 1 2 re\n29.5 65 1 3 re\nf\nQ\n")
+        ((0.0004, 20.0), (9.0, 20.0), [3.0002, 9.0], 0.0, " rg\n0 79.5 3.001 1 re\nf\nQ\n")
+        ((0.3125, 20.0), (0.3125, 30.0), [6.0], 0.0, " rg\n-0.188 74 1.001 6 re\nf\nQ\n")
+    ]
+    for (from, to, dashes, offset, want) in cases {
+        let path = VectorPath.empty()
+        path.ops = [PathOp.MoveTo { x: from.0, y: from.1 }, PathOp.LineTo { x: to.0, y: to.1 }]
+        path.stroke_color = .Some(Color.rgb(200, 0, 0))
+        path.stroke_width = 1.0
+        path.dash_array = dashes.clone()
+        path.dash_offset = offset
+        let page = PageDisplayList { width: 100.0, height: 100.0, commands: [DrawCommand.DrawPath { path: move path }], links: [] }
+        let doc = PdfDocument { meta: DocumentMeta.default(), pages: [move page], fonts: [], images: [], outlines: [], compress: false }
+        let pdf = write_pdf(doc)?
+        assert bytes_contains_ascii(pdf.view_of(), want)
+    }
+}
+
 test "pdf multi level outlines bookmarks h1 h2 h3 hierarchy" {
     let p1 = PageDisplayList { width: PAGE_A4_WIDTH, height: PAGE_A4_HEIGHT, commands: [], links: [] }
     let p2 = PageDisplayList { width: PAGE_A4_WIDTH, height: PAGE_A4_HEIGHT, commands: [], links: [] }
@@ -2778,4 +2800,263 @@ test "test_reg190_wavy_text_decoration_huge_finite_coords" {
     assert !bytes_contains_ascii(pdf.view_of(), "inf")
     assert !bytes_contains_ascii(pdf.view_of(), "Infinity")
     assert pdf.len() < 4096u64
+}
+
+test "actual_text emits valid combined MCID+ActualText in tagged PDF and respects fast-path guard" {
+    let tt_font = PdfFontResource {
+        id: 14u32
+        name: "TestDeva"
+        is_truetype: true
+        std14_name: ""
+        metrics: FontMetrics.default_sans()
+        ttf_bytes: [0u8, 1u8, 0u8, 0u8]
+        widths: [
+            GlyphWidthEntry { gid: 1u16, width: 500u16 }
+            GlyphWidthEntry { gid: 2u16, width: 500u16 }
+        ]
+        to_unicode_entries: [
+            GlyphUnicodeEntry { gid: 1u16, codepoint: 0x0939u32 }
+            GlyphUnicodeEntry { gid: 2u16, codepoint: 0x093Fu32 }
+        ]
+        to_unicode_cmap: ""
+    }
+    let hindi_run = TextRun {
+        font_id: 14u32
+        font_size: 14.0
+        color: Color.black()
+        x: 40.0
+        y: 60.0
+        text: "हिन्दी"
+        gids: [2u16, 1u16]
+        kerns: []
+        width: 24.0
+        letter_spacing: 0.0
+        word_spacing: 0.0
+        snap_y: true
+        actual_text: true
+        tag_id: 2u32
+    }
+    let art_run = TextRun {
+        font_id: 14u32
+        font_size: 10.0
+        color: Color.black()
+        x: 40.0
+        y: 20.0
+        text: "\u{11005}"
+        gids: [1u16]
+        kerns: []
+        width: 10.0
+        letter_spacing: 0.0
+        word_spacing: 0.0
+        snap_y: true
+        actual_text: true
+        tag_id: 0u32
+    }
+
+    // 1. Untagged PDF: /Span << /ActualText <FEFF...> >> BDC inside BT..ET (incl. SMP surrogate pair)
+    let page_u = PageDisplayList {
+        width: 300.0
+        height: 200.0
+        commands: [
+            DrawCommand.DrawText { run: hindi_run.clone() }
+            DrawCommand.DrawText { run: art_run.clone() }
+        ]
+        links: []
+    }
+    let doc_u = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [move page_u]
+        fonts: [tt_font.clone()]
+        images: []
+        outlines: []
+        compress: false
+    }
+    let bytes_u = write_pdf(doc_u)?
+    let _ = verify_all_xref_offsets(bytes_u.view_of())
+    assert bytes_contains_ascii(bytes_u.view_of(), "/Span << /ActualText <FEFF0939093F0928094D09260940> >> BDC\n")
+    assert bytes_contains_ascii(bytes_u.view_of(), "/Span << /ActualText <FEFFD804DC05> >> BDC\n")
+
+    // 2. Tagged PDF (PDF/UA-1): combined /Span << /MCID 0 /ActualText <FEFF...> >> BDC and /Artifact << /ActualText ... >> BDC
+    let tags = TagTree.new()
+    tags.nodes.push(TagNode {
+        parent: 1u32, role: "P", alt: "", lang: "", scope: ""
+        row_span: 1u32, col_span: 1u32, repeat: false
+    })
+    let cpage = CompressedPage {
+        width: 300.0
+        height: 200.0
+        has_preencoded: false
+        stream_bytes: []
+        stream_compressed: false
+        partial_zlib: PartialZlibState.none()
+        gs_alphas: []
+        fallback_commands: [
+            DrawCommand.DrawText { run: hindi_run.clone() }
+            DrawCommand.DrawText { run: art_run.clone() }
+        ]
+        links: []
+    }
+    let cfg = PdfStandardConfig.default()
+    cfg.standard = PdfStandard.PdfUa1
+    let bytes_t = write_pdf_with_tags(
+        move tags,
+        move cfg,
+        DocumentMeta.default(),
+        [move cpage],
+        [move tt_font],
+        [],
+        [],
+        false,
+        [],
+    )?
+    let _ = verify_all_xref_offsets(bytes_t.view_of())
+    assert bytes_contains_ascii(bytes_t.view_of(), "/Span << /MCID 0 /ActualText <FEFF0939093F0928094D09260940> >> BDC\n")
+    assert bytes_contains_ascii(bytes_t.view_of(), "/Artifact << /ActualText <FEFFD804DC05> >> BDC\n")
+    // Must NOT emit outer un-tagged /Span << /ActualText >> BDC wrapping /MCID!
+    assert !bytes_contains_ascii(bytes_t.view_of(), "/Span << /ActualText <FEFF0939")
+    assert engine_test_count_ascii(bytes_t.view_of(), "/Type /MCR ") == 1u32
+
+    // 3. Fast-path PageStreamEncoder.emit_pool_run_fast MUST decline runs with actual_text == true
+    let pool = TextRunPool.new()
+    let ridx = pool.push_text_run(hindi_run)
+    let enc = PageStreamEncoder.new()
+    enc.tt_end_id = 15u32
+    assert !enc.emit_pool_run_fast(pool, ridx.to_u64(), 200.0, 60.0)
+}
+
+test "tagged streaming table flushes StructElems and ParentTree incrementally and folds leaf Spans" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html lang='en'><head><title>Streamed Table</title></head><body><table>")
+    b.push_str("<thead><tr><th>A</th><th>B</th><th>C</th><th>D</th><th>E</th></tr></thead><tbody>")
+    for i in 0..300u64 {
+        b.push_str("<tr><td>R")
+        b.push_u64(i)
+        b.push_str("</td><td>V1</td><td>V2</td><td>V3</td><td>V4</td></tr>")
+    }
+    b.push_str("</tbody></table><p>End</p></body></html>")
+
+    // 1. Compressed streaming: verify /ObjStm tag objects flush mid-stream BEFORE finish_step!
+    let opts_c = RenderOptions.default()
+    opts_c.tagged = true
+    opts_c.compress = true
+    let sr_c = StreamingRenderer.new(move opts_c)
+    sr_c.push_html_chunk(b.view_of())
+    let mid_chunk = sr_c.take_output_chunk()
+    assert mid_chunk.len() > 0u64
+    assert bytes_contains_ascii(mid_chunk.view_of(), "/Type /ObjStm ")
+    let out_c = std.bytes.Bytes.new()
+    out_c.push_bytes(mid_chunk.view_of())
+    while sr_c.finish_step() {
+        let c = sr_c.take_output_chunk()
+        out_c.push_bytes(c.view_of())
+    }
+    let tail_c = sr_c.take_output_chunk()
+    out_c.push_bytes(tail_c.view_of())
+    let pdf_c = out_c.view_of()
+    assert sr_c.page_count() >= 5u32
+    assert engine_test_count_ascii(pdf_c, "/Type /ObjStm ") >= 10u32
+    assert engine_test_count_ascii(pdf_c, "/Type /XRef ") == 1u32
+    assert engine_test_count_ascii(pdf_c, "/Type /StructElem ") == 0u32
+
+    // 2. Uncompressed streaming: verify exact struct counts, leaf Span folding, indirect ParentTree & xref!
+    let opts_u = RenderOptions.default()
+    opts_u.tagged = true
+    opts_u.compress = false
+    let sr_u = StreamingRenderer.new(move opts_u)
+    sr_u.push_html_chunk(b.view_of())
+    let mid_u = sr_u.take_output_chunk()
+    // Completed /StructElem objects MUST already be emitted mid-stream before finish_step!
+    assert bytes_contains_ascii(mid_u.view_of(), "/Type /StructElem /S /TD ")
+    let out_u = std.bytes.Bytes.new()
+    out_u.push_bytes(mid_u.view_of())
+    while sr_u.finish_step() {
+        let c = sr_u.take_output_chunk()
+        out_u.push_bytes(c.view_of())
+    }
+    let tail_u = sr_u.take_output_chunk()
+    out_u.push_bytes(tail_u.view_of())
+    let pdf_u = out_u.view_of()
+    let _ = verify_all_xref_offsets(pdf_u)
+    assert engine_test_count_ascii(pdf_u, "/S /TH ") == 5u32
+    assert engine_test_count_ascii(pdf_u, "/S /TD ") == 1500u32
+    assert engine_test_count_ascii(pdf_u, "/S /TR ") == 301u32
+    assert engine_test_count_ascii(pdf_u, "/S /P ") == 1u32
+    // Leaf Spans inside 1500 body TDs and trailing P are folded; only the 5 pinned THead Spans remain!
+    assert engine_test_count_ascii(pdf_u, "/S /Span ") == 5u32
+    assert engine_test_count_ascii(pdf_u, "/Type /MCR ") == 1506u32
+    assert bytes_contains_ascii(pdf_u, "/ParentTree << /Nums [ 0 ")
+}
+
+test "tagged streaming block document preserves pinned heading plus flushed and trailing paragraphs" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html lang='en'><head><title>Blocks</title></head><body><h1>Report</h1>")
+    for i in 0..200u64 {
+        b.push_str("<p>Paragraph ")
+        b.push_u64(i)
+        b.push_str("</p>")
+    }
+    b.push_str("</body></html>")
+    let opts = RenderOptions.default()
+    opts.tagged = true
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(b.view_of())
+    let out = std.bytes.Bytes.new()
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    let pdf = out.view_of()
+    let _ = verify_all_xref_offsets(pdf)
+    assert sr.page_count() >= 4u32
+    assert engine_test_count_ascii(pdf, "/S /H1 ") == 1u32
+    assert engine_test_count_ascii(pdf, "/S /P ") == 200u32
+    assert engine_test_count_ascii(pdf, "/Type /MCR ") == 201u32
+}
+
+test "emit_text_run skips zero-width or zero-height color_pictures to prevent singular CTM" {
+    let fonts = FontRegistry.new()
+    let sw = StreamingPdfWriter.new(false)
+    let enc = PageStreamEncoder.new()
+    let page_id = enc.begin_page_direct(mut sw, fonts)
+    let run = TextRun {
+        font_id: 0u32
+        x: 10.0
+        y: 20.0
+        color: Color.black()
+        font_size: 12.0
+        width: 12.0
+        letter_spacing: 0.0
+        word_spacing: 0.0
+        gids: []
+        text: "A"
+        color_pictures: [
+            (0x4000_0001u32, Rect { x: 10.0, y: 10.0, w: 0.0, h: 12.0 }),
+            (0x4000_0002u32, Rect { x: 10.0, y: 10.0, w: 12.0, h: 0.0 }),
+        ]
+    }
+    let cmds: Vec<DrawCommand> = [DrawCommand.DrawText { run: move run }]
+    enc.append_commands_direct(mut sw, 300.0, 200.0, mut cmds, false)
+    let _ = enc.finish_direct_into_sw(
+        mut sw,
+        page_id,
+        300.0,
+        200.0,
+        StreamedPageFlags { compressed: false, reserve_overlay: false, reserve_annots: false },
+    )
+    let font_res = fonts.finalize_resources()
+    let empty_imgs: Vec<DecodedImage> = []
+    let empty_outlines: Vec<OutlineEntry> = []
+    sw.write_trailer_and_eof(
+        DocumentMeta.default(),
+        font_res.view_of(),
+        mut empty_imgs,
+        empty_outlines.view_of(),
+    )
+    let pdf = sw.into_bytes()
+    assert !bytes_contains_ascii(pdf.view_of(), "0 0 0 12 ")
+    assert !bytes_contains_ascii(pdf.view_of(), "12 0 0 0 ")
+    assert !bytes_contains_ascii(pdf.view_of(), " Do\n")
 }

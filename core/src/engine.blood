@@ -27,7 +27,7 @@ priv fn parse_and_resolve_sheets(
             sheets.push(move sh)
             next_order = ord
         }
-        if !options.extra_css.is_empty() {
+        if !str_empty(options.extra_css) {
             let (sh, ord) = parse_stylesheet_with_order_vp(options.extra_css, next_order, init_vw, init_vh)
             sheets.push(move sh)
             next_order = ord
@@ -52,7 +52,7 @@ priv fn parse_and_resolve_sheets(
             vp_sheets.push(move sh)
             vp_ord = ord
         }
-        if !options.extra_css.is_empty() {
+        if !str_empty(options.extra_css) {
             let (sh, ord) = parse_stylesheet_with_order_vp(options.extra_css, vp_ord, media_vw, media_vh)
             vp_sheets.push(move sh)
             vp_ord = ord
@@ -87,7 +87,7 @@ priv fn register_doc_fonts(
             } catch {
                 PdfError { message } => message
             }
-            if !res.is_empty() {
+            if !str_empty(res) {
                 warnings.push("font '$fam': $res")
             }
         }
@@ -111,7 +111,7 @@ priv fn prepare_margin_images(mut sheet: Stylesheet, mut images: Vec<DecodedImag
             let layers = std.mem.take(mut sheet.page_rules[pi].margin_boxes[bi].backgrounds)
             for i in 0..layers.len() {
                 let url = layers[i].image.url.clone()
-                if url.is_empty() { continue }
+                if str_empty(url) { continue }
                 if ids.lookup(url) is .Some(id) {
                     layers[i].image_id = .Some(id)
                     continue
@@ -139,16 +139,16 @@ priv fn prepare_margin_images(mut sheet: Stylesheet, mut images: Vec<DecodedImag
 
 priv fn build_doc_meta(dom: DomTree, options: RenderOptions) -> DocumentMeta {
     let meta = dom.meta.clone()
-    if !options.title.is_empty() {
+    if !str_empty(options.title) {
         meta.title = options.title.clone()
     }
-    if !options.author.is_empty() {
+    if !str_empty(options.author) {
         meta.author = options.author.clone()
     }
-    if meta.creator.is_empty() {
+    if str_empty(meta.creator) && !meta.is_creator_set {
         meta.creator = BLOODPDF_CREATOR
     }
-    if meta.producer.is_empty() {
+    if str_empty(meta.producer) && !meta.is_producer_set {
         meta.producer = BLOODPDF_PRODUCER
     }
     meta
@@ -174,15 +174,8 @@ priv fn warn_if_unembedded_fonts_used(fonts: FontRegistry, standard: PdfStandard
 }
 
 priv fn engine_heading_level(role: str) -> u8 {
-    match role {
-        "H1" => 1u8
-        "H2" => 2u8
-        "H3" => 3u8
-        "H4" => 4u8
-        "H5" => 5u8
-        "H6" => 6u8
-        _ => 0u8
-    }
+    let idx = packed_str_idx(";H1;H2;H3;H4;H5;H6;", role)
+    if idx >= 0 { (idx + 1).to_u8() } else { 0u8 }
 }
 
 priv fn warn_accessibility_issues(
@@ -200,10 +193,10 @@ priv fn warn_accessibility_issues(
         PdfStandard.PdfUa1 => "pdfua-1"
         _ => "tagged"
     }
-    if meta.title.is_empty() {
+    if str_empty(meta.title) {
         warnings.push("pdf_standard ($label): missing document <title> (required by PDF/UA-1 & tagged PDF/A)")
     }
-    if cfg.lang.is_empty() && tags.lang.is_empty() {
+    if str_empty(cfg.lang) && str_empty(tags.lang) {
         warnings.push("pdf_standard ($label): missing document language (<html lang=\"...\"> or --lang)")
     }
     let missing_alt: u64 = 0u64
@@ -211,7 +204,7 @@ priv fn warn_accessibility_issues(
     let skipped_h: bool = false
     for i in 1..tags.nodes.len() {
         let n = tags.nodes[i]
-        if n.role == "Figure" && n.alt.is_empty() {
+        if str_eq(n.role, "Figure") && str_empty(n.alt) {
             missing_alt += 1u64
         }
         let hlvl = engine_heading_level(n.role)
@@ -436,11 +429,13 @@ priv fn render_dom_impl(
     sheet.page_rules = []
     let page_count = paged.pages.len().to_u32()
 
+    fonts.collect_emoji_pictures(mut layout_out.images, mut warnings)
     let font_resources = fonts.finalize_resources_ex(!std_cfg.standard.requires_embedded_fonts())
     warn_if_unembedded_fonts_used(fonts, std_cfg.standard, mut warnings)
     warn_accessibility_issues(tags, meta, std_cfg, mut warnings)
     fonts.collect_missing_glyph_warnings(mut warnings)
     fonts.collect_variable_font_warnings(mut warnings)
+    fonts.collect_unshaped_script_warnings(mut warnings)
     if register_option_fonts {
         fonts = FontRegistry.new()
     }
@@ -698,7 +693,7 @@ priv fn sr_process_batch(
                         eff_mark = HtmlBatchMark {
                             nodes_len: dom_back.nodes.len()
                             attrs_len: dom_back.attrs.len()
-                            text_len: dom_back.text_buf.len()
+                            text_len: str_len(dom_back.text_buf)
                             container_id: mark.container_id
                         }
                         r.parser.set_body_mark(eff_mark)
@@ -760,7 +755,7 @@ priv fn sr_process_batch(
                     container_id,
                     move prev_b,
                     move empty_next,
-                    more_rows == 0u32,
+                    if more_rows == 0u32 { RowBatch.Last } else { RowBatch.Part },
                 )
                 sess.collect_anchor_texts(batch_node_start)
                 swap_streamed_images(mut sess, mut ext_images)
@@ -804,7 +799,7 @@ pub fn StreamingRenderer.push_html_owned_with_registries(
     mut fonts: FontRegistry,
     mut ext_images: ImageCache,
 ) -> () {
-    if html.is_empty() || r.finish_stage != 0u8 {
+    if str_empty(html) || r.finish_stage != 0u8 {
         return
     }
     r.parser.feed_owned_str(move html)
@@ -868,6 +863,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
             r.fallback_page_count = res.page_count
             r.measurements = move res.measurements
             merge_layout_warnings(mut r.warnings, move res.warnings)
+            r.parser.collect_html_warnings(mut r.warnings)
             r.finish_stage = 3u8
             return false
         }
@@ -905,7 +901,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
                     let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
                     let prev_b = std.mem.take(mut r.prev_row_bot)
                     let empty_next: Vec<BorderSide> = []
-                    let _ = sess.load_batch(
+                    let last_bot = sess.load_batch(
                         move dom,
                         move ns,
                         move bs,
@@ -913,24 +909,16 @@ pub fn StreamingRenderer.finish_step_with_registries(
                         r.tbody_id,
                         move prev_b,
                         move empty_next,
-                        true,
+                        RowBatch.Last,
                     )
                     sess.collect_anchor_texts(min_nid)
                     swap_streamed_images(mut sess, mut ext_images)
-                    let (extra_footers, trailing_levels, _) = sess.layout_eof_tail_wrapped(
-                        r.tbody_id,
-                        min_nid,
-                        r.content_w,
-                        r.content_h,
-                        mut r.images,
-                        mut fonts,
-                    )
-                    sess.protect_eof_tail()
-                    sess.stream_loaded_rows(mut fonts, mut r.images)
+                    sess.stream_table_end(r.tbody_id, min_nid, move last_bot, mut r.images, mut fonts)
+                    let trailing_levels = sess.layout_eof_tail(r.tbody_id, min_nid, r.content_w, r.content_h, mut r.images, mut fonts)
                     swap_streamed_images(mut sess, mut ext_images)
                     report_streamed_image_warnings(sess, mut r.warnings)
                     sess.drain_layout_warnings(mut r.warnings)
-                    sess.close_table_and_body_wrapped(move extra_footers, move trailing_levels, mut fonts, mut r.images)
+                    sess.close_table_and_body_wrapped(move trailing_levels, mut fonts, mut r.images)
                 }
                 r.measurements = sess.measurements()
                 r.sess = .Some(move sess)
@@ -957,11 +945,14 @@ pub fn StreamingRenderer.finish_step_with_registries(
 
     // finish_stage == 2u8: finalize fonts, drop raw TTFs on CLI owned path, emit trailer + xref + %%EOF
     let std_cfg = build_standard_config(mut r.options, mut r.warnings)
+    fonts.collect_emoji_pictures(mut r.images, mut r.warnings)
     let font_resources = fonts.finalize_resources_ex(!std_cfg.standard.requires_embedded_fonts())
     warn_if_unembedded_fonts_used(fonts, std_cfg.standard, mut r.warnings)
     warn_accessibility_issues(r.tags, r.meta, std_cfg, mut r.warnings)
     fonts.collect_missing_glyph_warnings(mut r.warnings)
     fonts.collect_variable_font_warnings(mut r.warnings)
+    fonts.collect_unshaped_script_warnings(mut r.warnings)
+    r.parser.collect_html_warnings(mut r.warnings)
     if r.register_option_fonts {
         fonts = FontRegistry.new()
     }

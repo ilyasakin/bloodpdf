@@ -1062,7 +1062,7 @@ test "inline SVG use inherits instance fonts and honors explicit styles inside d
     let styled = compute_styles(dom, sheet, 200.0, 100.0)
     let reg = FontRegistry.new()
     let target = Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }
-    let cmds = render_svg_with_resources(dom, dom.first_child(0u32), target, mut reg, Color.black(), styled, Map.new())
+    let cmds = render_svg_with_resources(dom, dom.first_child(0u32), target, mut reg, Color.black(), styled, [])
     let runs: Vec<TextRun> = []
     for cmd in cmds {
         if cmd is DrawCommand.DrawText { run } { runs.push(run.clone()) }
@@ -1090,8 +1090,7 @@ test "an SVG image without a viewBox is scaled from its own size" {
 test "SVG image opacity group contains the viewBox transform" {
     let dom = parse_html("<svg viewBox='1000 1000 100 100'><image x='1000' y='1000' width='100' height='100' opacity='.5'/></svg>")
     let root = dom.first_child(0u32)
-    let images = Map.new<u32, RasterImageRef>()
-    images.insert(dom.first_child(root), RasterImageRef { id: 1u32, width: 100.0, height: 100.0 })
+    let images: Vec<(u32, RasterImageRef)> = [(dom.first_child(root), RasterImageRef { id: 1u32, width: 100.0, height: 100.0 })]
     let reg = FontRegistry.new()
     let styled = compute_styles(dom, parse_stylesheet(""), 100.0, 100.0)
     let cmds = render_svg_with_resources(dom, root, Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 },
@@ -1141,7 +1140,7 @@ test "SVG-01 css stylesheet cascade var and important on inline svg" {
         if dom.nodes[i].kind == NodeKind.Element && svg_lower_ascii(dom.node_tag(nid)) == "svg" { break nid }
     } else { 0u32 }
     let reg = FontRegistry.new()
-    let cmds = render_svg_with_resources(dom, svg_id, Rect { x: 0.0, y: 0.0, w: 340.0, h: 120.0 }, mut reg, Color.black(), styled, Map.new())
+    let cmds = render_svg_with_resources(dom, svg_id, Rect { x: 0.0, y: 0.0, w: 340.0, h: 120.0 }, mut reg, Color.black(), styled, [])
     // 4 visible paths (.hide is skipped!)
     assert cmds.len() == 4
     match cmds[0] {
@@ -1189,7 +1188,7 @@ test "SVG-02 use href resolves document-wide across hidden svg icon sprite" {
         if dom.nodes[i].kind == NodeKind.Element && (svg_get_attr_ci(dom, nid, "id") ?? "") == "target" { break nid }
     } else { 0u32 }
     let reg = FontRegistry.new()
-    let cmds = render_svg_with_resources(dom, target_svg, Rect { x: 0.0, y: 0.0, w: 75.0, h: 75.0 }, mut reg, Color.black(), styled, Map.new())
+    let cmds = render_svg_with_resources(dom, target_svg, Rect { x: 0.0, y: 0.0, w: 75.0, h: 75.0 }, mut reg, Color.black(), styled, [])
     let found_star = false
     for cmd in cmds {
         if cmd is DrawCommand.DrawPath { path } {
@@ -2414,4 +2413,72 @@ test "test_ghsa2_svg_marker_cycle_and_visit_cap" {
         if cmd is DrawCommand.DrawPath { .. } { dag_paths += 1u32 }
     }
     assert dag_paths > 0u32 && dag_paths <= SVG_MAX_RENDER_VISITS + 16u32
+}
+
+// fill, stroke and the other inherited SVG-only properties set on HTML elements reach an inline
+// <svg> inside them (CSS inheritance); the svg's own attributes and rules still come first.
+test "inline svg inherits fill and stroke set on its HTML ancestors" {
+    let css = ".w { fill: #ffa500; stroke: #000080; stroke-width: 3px } .w span { fill: #0000ff }"
+    let html = """
+    <html><body><div class="w"><span id="s"><svg width="60" height="60" viewBox="0 0 60 60" overflow="visible"><rect width="10" height="10"/><rect width="10" height="10" fill="#ff0000"/></svg></span></div></body></html>
+    """
+    let dom = parse_html(html)
+    let styled = compute_styles(dom, parse_stylesheet(css), 300.0, 200.0)
+    let svg_id = for i in 0..dom.nodes.len() {
+        let nid = i.to_u32()
+        if dom.nodes[i].kind == NodeKind.Element && svg_lower_ascii(dom.node_tag(nid)) == "svg" { break nid }
+    } else { 0u32 }
+    let reg = FontRegistry.new()
+    let cmds = render_svg_with_resources(dom, svg_id, Rect { x: 0.0, y: 0.0, w: 60.0, h: 60.0 }, mut reg, Color.black(), styled, [])
+    assert cmds.len() == 2
+    match cmds[0] {
+        DrawCommand.DrawPath { path } => {
+            assert path.fill_color == .Some(Color.rgb(0x00, 0x00, 0xff))
+            assert path.stroke_color == .Some(Color.rgb(0x00, 0x00, 0x80))
+            assert svg_test_near(path.stroke_width, 3.0)
+        }
+        _ => assert false
+    }
+    match cmds[1] {
+        DrawCommand.DrawPath { path } => assert path.fill_color == .Some(Color.rgb(0xff, 0x00, 0x00))
+        _ => assert false
+    }
+}
+
+// The fill of the first path drawn by the n-th inline <svg> of the page.
+priv fn svg_test_nth_svg_fill(html: str, css: str, n: u64) -> Option<Color> {
+    let dom = parse_html(html)
+    let styled = compute_styles(dom, parse_stylesheet(css), 300.0, 200.0)
+    let seen = 0u64
+    for i in 0..dom.nodes.len() {
+        let nid = i.to_u32()
+        if dom.nodes[i].kind != NodeKind.Element || svg_lower_ascii(dom.node_tag(nid)) != "svg" {
+            continue
+        }
+        if seen == n {
+            let reg = FontRegistry.new()
+            let cmds = render_svg_with_resources(dom, nid, Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, mut reg, Color.black(), styled, [])
+            for c in cmds {
+                if c is DrawCommand.DrawPath { path } { return path.fill_color }
+            }
+            return .None
+        }
+        seen += 1
+    }
+    .None
+}
+
+// `inherit`, `unset` and a var() that does not resolve override an earlier fill on the same
+// element: the svg gets the parent's value again, not the overridden one.
+test "inline svg: fill inherit / unset / unresolved var() on an HTML element override its earlier fill" {
+    let css = ".w { fill: #ffa500 } span { fill: #0000ff } span.i { fill: inherit } span.u { fill: unset } span.v { fill: var(--missing) } em { fill: #0000ff } em.u { fill: unset }"
+    let svg = "<svg width='10' height='10'><rect width='10' height='10'/></svg>"
+    let html = "<html><body><div class='w'><span class='i'>$svg</span><span class='u'>$svg</span><span class='v'>$svg</span><span>$svg</span></div><em class='u'>$svg</em></body></html>"
+    let orange = Color.rgb(0xff, 0xa5, 0x00)
+    assert svg_test_nth_svg_fill(html, css, 0u64) == .Some(orange)
+    assert svg_test_nth_svg_fill(html, css, 1u64) == .Some(orange)
+    assert svg_test_nth_svg_fill(html, css, 2u64) == .Some(orange)
+    assert svg_test_nth_svg_fill(html, css, 3u64) == .Some(Color.rgb(0x00, 0x00, 0xff))
+    // No ancestor sets a fill: unset gives the initial black.
+    assert svg_test_nth_svg_fill(html, css, 4u64) == .Some(Color.black())
 }

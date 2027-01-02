@@ -439,6 +439,28 @@ test "layout display none omitted vs visibility hidden reserves space and skips 
 // 2. Inline & Inline-Block Formatting Tests
 // ============================================================================
 
+test "a missing narrow no-break space takes half a space without separating the word" {
+    let dom = parse_html("<div id='n'>1&#x202F;234</div>")
+    let sheet = parse_stylesheet("body { margin:0 } div { font:10pt Courier }")
+    let styled = compute_styles(dom, sheet, 200.0, 300.0)
+    let state = new_layout_state(move dom, move styled, ImageCache.new(), 200.0, 300.0)
+    let fonts = FontRegistry.new()
+    let node = css_find_id(state.dom, "n")
+    let widths = measure_node_intrinsic(state, fonts, node, 0u32)
+    // Four 6pt digits plus half of Courier's 6pt space.
+    assert lt_approx(widths.min_w, 27.0, 0.01)
+    assert lt_approx(widths.max_w, 27.0, 0.01)
+
+    let lo = lt_run_layout("""
+    <style>body { margin:0 } div { width:20pt; font:10pt Courier; letter-spacing:1pt }</style>
+    <div id="n">1&#x202F;234</div>
+    """, 200.0, 300.0)
+    let line = lt_must_id(lo, "n")
+    assert line.children.len() == 1
+    // One digit, the half-space and two letter-spacing advances.
+    assert lt_approx(lt_ps_run_x(line, lo, "234"), 11.0, 0.01)
+}
+
 test "layout inline mixed text span inline-block before after and line wrapping" {
     let html = """
     <html><head><style>
@@ -2868,7 +2890,7 @@ test "ligature selection inherits and warns once for unsupported variants" {
       <div id="unsupported"><b>Three</b></div>
     </section>
     """, 200.0, 200.0)
-    assert lo.style_pool.get(lt_must_id(lo, "child").style_id).ligatures == FontLigatures.None
+    assert lo.style_pool.get(lt_must_id(lo, "child").style_id).ligatures == FontLigatures.NoCommon
     assert lo.style_pool.get(lt_must_id(lo, "reset").style_id).ligatures == FontLigatures.Normal
     assert lo.warnings.len() == 1 && lo.warnings[0].contains("font-variant-ligatures")
 }
@@ -4430,6 +4452,14 @@ test "background tiles follow the final height of a cell and its absolute inset 
     assert lt_has_bg_img(cover, lo) && lt_has_bg_img(cell, lo)
     assert lt_approx(lo.extras[cover.extra_id.to_u64()].background_tiles[0].height, cover.rect.h, 0.01)
     assert lt_approx(lo.extras[cell.extra_id.to_u64()].background_tiles[0].height, cell.rect.h, 0.01)
+}
+
+test "an image below another background layer covers a stretched item" {
+    let gif = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+    let lo = lt_run_layout("<!DOCTYPE html><div style='display:flex'><div id='a' style='width:40pt;background:linear-gradient(red, blue), url($gif) 0 0 / 100% 100%'>Row</div><div style='height:80pt'></div></div>", 300.0, 800.0)
+    let a = lt_must_id(lo, "a")
+    assert lt_approx(a.rect.h, 80.0, 0.01)
+    assert lt_approx(lo.extras[a.extra_id.to_u64()].background_tiles[0].height, 80.0, 0.01)
 }
 
 test "percentage images can shrink with the flex column that supplies their width" {
@@ -6619,6 +6649,63 @@ test "a grid item with calc-size keeps its height or takes that of its row" {
     for (html, content, want) in cases {
         let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;$html<div style='height:$content'></div></div></div>", 300.0, 800.0)
         assert lt_approx(lt_must_id(lo, "a").rect.h, want, 0.01)
+    }
+}
+
+test "calc-size counts from a row or line that can't grow, and its child from the result" {
+    let item = "<div id='a' style='width:50px;height:calc-size(auto, SIZE)'><div id='b' style='height:100%;overflow:hidden'><div style='height:CONTENTpx'></div></div></div></div>"
+    // The height of the item and of its child in px. Where the row or line can grow, the item fills it.
+    let cases: [(str, str, str, f64)] = [
+        ("display:grid;grid-template-rows:80px", "size * 0.5", "20", 40.0),
+        ("display:grid;grid-template-rows:80px", "size + 10px", "120", 90.0),
+        ("display:grid;grid-template-rows:80px", "30px", "20", 30.0),
+        ("display:grid;grid-template-rows:80px", "30px", "30", 30.0),
+        ("display:grid;grid-template-rows:20px", "size * 0.5", "40", 10.0),
+        ("display:grid;grid-template-rows:minmax(0,80px)", "size * 0.5", "20", 40.0),
+        ("display:grid;grid-template-rows:minmax(auto,80px)", "size * 0.5", "20", 80.0),
+        ("display:grid;grid-template-rows:minmax(0,80px);height:40px", "size * 0.5", "20", 40.0),
+        ("display:grid;grid-template-rows:50%;height:80px", "size * 0.5", "20", 20.0),
+        ("display:flex;height:80px", "size * 0.5", "20", 40.0),
+        ("display:flex;height:80px", "size + 10px", "120", 90.0),
+        ("display:flex;height:80px", "30px", "20", 30.0),
+        ("display:flex;height:80px;flex-wrap:wrap", "size * 0.5", "120", 80.0),
+        ("display:flex;min-height:80px", "size * 0.5", "120", 80.0),
+        ("display:flex;position:absolute;top:0;bottom:0", "size * 0.5", "20", 1066.667),
+    ]
+    for (style, size, content, want) in cases {
+        let html = "<!DOCTYPE html><div style='$style'>$item"
+        let lo = lt_run_layout(html.replace("SIZE", size).replace("CONTENT", content), 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.h, want * 0.75, 0.01)
+        assert lt_approx(lt_must_id(lo, "b").rect.h, want * 0.75, 0.01)
+    }
+    // A percentage of no height is no height of the row, also in a column that gives it one.
+    let col = "<!DOCTYPE html><div style='display:flex;flex-direction:column;min-height:60px'><div style='display:flex;ROW'><div id='a' style='height:calc-size(auto, size * 0.5)'><div style='height:70px'></div></div></div></div>"
+    let rows: [(str, f64)] = [("height:80px", 40.0), ("height:100%", 35.0), ("height:80px;flex:1", 60.0)]
+    for (row, want) in rows {
+        assert lt_approx(lt_must_id(lt_run_layout(col.replace("ROW", row), 300.0, 800.0), "a").rect.h, want * 0.75, 0.01)
+    }
+}
+
+test "calc-size doesn't make a stretched flex or grid container cut off its own items" {
+    let html = "<!DOCTYPE html><div style='ROW'><div id='a' style='display:INNER;height:calc-size(auto, size * 0.5)'><div id='b' style='overflow:hidden;font:14px/20px serif'>Alpha<br>Beta<br>Gamma<br>Delta</div></div></div>"
+    for row in ["display:flex;height:80px", "display:grid;grid-template-rows:80px"] {
+        for inner in ["flex", "grid"] {
+            let lo = lt_run_layout(html.replace("ROW", row).replace("INNER", inner), 300.0, 800.0)
+            assert lt_approx(lt_must_id(lo, "a").rect.h, 60.0, 0.01)
+            assert lt_approx(lt_must_id(lo, "b").rect.h, 60.0, 0.01)
+            assert lt_join_text(lt_must_id(lo, "b"), lo).contains("Delta")
+        }
+    }
+}
+
+test "inherited sizes with min() count from the font size of the parent" {
+    for (outer, inner) in [("flex:0 0 min(100%, 3em)", "flex:inherit"), ("flex-basis:min(100%, 3em)", "flex:0 0 auto;flex-basis:inherit"), ("max-width:min(100%, 3em)", "width:200px;max-width:inherit")] {
+        let lo = lt_run_layout("<!DOCTYPE html><div style='display:flex;width:200px;font-size:20px;min-width:200px;$outer'><div id='a' style='font-size:10px;min-width:0;$inner'></div></div>", 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.w, 45.0, 0.01)
+    }
+    for size in ["10px", "42px"] {
+        let lo = lt_run_layout("<!DOCTYPE html><div style='width:200px;font-size:20px;margin-left:min(100%, 3em)'><div id='a' style='font-size:$size;margin:inherit'>Row</div></div>", 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.x, 90.0, 0.01) && lt_approx(lt_must_id(lo, "a").rect.w, 105.0, 0.01)
     }
 }
 
@@ -9012,6 +9099,27 @@ test "test_reg190_lazy_table_non_streaming_last_batch_true" {
     }
 }
 
+test "counters before the rows of a streamed table are kept only for rows that aren't on a page yet" {
+    // A column with a background keeps the cells of all rows.
+    for col in ["", "<col style='background:#eee'>"] {
+        let rows = ""
+        for i in 0..130 { rows.push("<tr style='counter-reset:n$i'><td>Row</td></tr>") }
+        let fonts = FontRegistry.new()
+        let lo = lt_reg180_run_streaming_layout("<html><head><style>body{margin:0}table{border-collapse:collapse}td{padding:0;height:20pt}</style></head><body><table>$col<tbody>$rows</tbody></table></body></html>", 400.0, 600.0, mut fonts)
+        let .Some(lazy) = std.mem.take(mut lo.lazy_ctx) else { assert false; return }
+        let start: u64 = 0u64
+        for _ in 0..4 {
+            let page = layout_lazy_table_rows_for_page(
+                mut lazy, 0u64, start, 105.0, 0.0, 0.0, 200.0, false,
+                mut lo.style_pool, mut lo.edge_pool, mut lo.run_pool, mut lo.extras, mut lo.images, mut fonts,
+            )
+            assert lazy.sections[0].row_counters.len() <= page.len() + 1u64
+            if !col.is_empty() { assert lazy.sections[0].row_counters[0].0 == start }
+            start += page.len()
+        }
+    }
+}
+
 test "test_reg190_html_top_chrome_does_not_collapse_with_body_child" {
     let opts = RenderOptions.default()
     opts.measure_attr = "data-m"
@@ -9235,6 +9343,21 @@ test "repeated colspan=1000 cells cap cumulative table columns at MAX_TABLE_COLS
     assert out.pdf_bytes.len() > 0
 }
 
+test "a streamed row with many spanning cells takes up at most MAX_TABLE_COLS columns" {
+    let html = "<table><tbody><tr>"
+    for _ in 0..20 { html.push("<td colspan=1000 rowspan=2>x</td>") }
+    html.push("</tr><tr><td>y</td></tr></tbody></table>")
+    let dom = parse_html(html)
+    let styled = compute_styles(dom, parse_stylesheet(""), 400.0, 400.0)
+    let group = 0u32
+    while !dom.node_tag_is(group, "tbody") { group += 1u32 }
+    let occ: Vec<u16> = []
+    let (rows, _) = collect_streaming_tbody_rows(dom, styled.node_style.view_of(), styled.pool, group, mut occ, true)
+    assert occ.len() == MAX_TABLE_COLS
+    assert rows[0].cells.len() == 20u64
+    for c in rows[0].cells { assert c.col.to_u64() + c.colspan.to_u64() <= MAX_TABLE_COLS }
+}
+
 priv fn lt_reg182_run_paged_layout(html: str, cw: f64, ch: f64) -> LayoutOutput {
     let dom = parse_html(html)
     let sheets: Vec<Stylesheet> = []
@@ -9441,4 +9564,475 @@ test "test_reg182_ellipsis_child_span_does_not_rewind_ellipsis_over_text" {
         }
     }
     assert ell_x > 65.0
+}
+
+test "test_pr327_bidi_justify_does_not_stretch_missing_u202f" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font: 12pt Helvetica; }
+      p { width: 160pt; text-align: justify; margin: 0; }
+    </style></head><body>
+      <p id="p">10\u{202F}EUR \u{0645}\u{0631}\u{062D}\u{0628}\u{0627} aaaaaa bbbbbb cccccc</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let p = lt_must_id(lo, "p")
+    let runs: Vec<TextRun> = []
+    lt_collect_all_runs(p, lo, mut runs)
+    let ten_end: f64 = -1.0
+    let eur_x: f64 = -1.0
+    let nnbsp_ws: f64 = 999.0
+    for r in runs {
+        if r.text == "10" {
+            ten_end = r.x + r.width
+        } else if r.text == " " && ten_end > 0.0 && eur_x < 0.0 {
+            nnbsp_ws = r.word_spacing
+        } else if r.text.starts_with("EUR") {
+            eur_x = r.x
+        }
+    }
+    assert ten_end > 0.0 && eur_x > ten_end
+    // U+202F run between "10" and "EUR" must keep negative word_spacing (-half) and not justify-stretch.
+    assert nnbsp_ws < 0.0
+    assert (eur_x - ten_end) < 2.5
+}
+
+test "gh314 outside list markers anchor to li border box regardless of padding and border" {
+    let png = lt_make_rgb_png_data_uri(8u32, 8u32)
+    let html = """
+    <html><head><style>
+      body { margin: 0; font: 12pt Helvetica; }
+      ol, ul { margin: 0; padding: 0 40pt; }
+      .pad-l { padding-left: 30px; border-left: 4px solid #000; }
+      .pad-r { padding-right: 30px; border-right: 4px solid #000; }
+      .img-ul { list-style-image: url("$png"); }
+    </style></head><body>
+      <ol>
+        <li id="ol_ref">Ref</li>
+        <li id="ol_pad" class="pad-l">Padded</li>
+      </ol>
+      <ul>
+        <li id="ul_ref">Ref</li>
+        <li id="ul_pad" class="pad-l">Padded</li>
+      </ul>
+      <ul class="img-ul">
+        <li id="img_ref">Ref</li>
+        <li id="img_pad" class="pad-l">Padded</li>
+      </ul>
+      <ol dir="rtl">
+        <li id="rtl_ol_ref">Ref</li>
+        <li id="rtl_ol_pad" class="pad-r">Padded</li>
+      </ol>
+      <ul dir="rtl">
+        <li id="rtl_ul_ref">Ref</li>
+        <li id="rtl_ul_pad" class="pad-r">Padded</li>
+      </ul>
+      <ol style="list-style-position: inside">
+        <li id="in_ref">Ref</li>
+        <li id="in_pad" style="padding-left: 30px">Padded</li>
+      </ol>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+
+    // 1. LTR ordered text marker stays anchored to border-box left edge
+    let ol_ref = lt_must_id(lo, "ol_ref")
+    let ol_pad = lt_must_id(lo, "ol_pad")
+    let m_ol_ref = lt_runs(ol_ref, lo)
+    let m_ol_pad = lt_runs(ol_pad, lo)
+    assert !m_ol_ref.is_empty() && !m_ol_pad.is_empty()
+    let mr_ref = m_ol_ref[m_ol_ref.len() - 1u64]
+    let mr_pad = m_ol_pad[m_ol_pad.len() - 1u64]
+    assert mr_ref.text.contains("1.") && mr_pad.text.contains("2.")
+    assert lt_approx(mr_pad.x + mr_pad.width, mr_ref.x + mr_ref.width, 0.2)
+
+    // 2. LTR unordered bullet stays at same document X (cr.x + local bullet X)
+    let ul_ref = lt_must_id(lo, "ul_ref")
+    let ul_pad = lt_must_id(lo, "ul_pad")
+    let cr_ur = box_content_rect(ul_ref, lo.edge_pool, lo.extras.view_of())
+    let cr_up = box_content_rect(ul_pad, lo.edge_pool, lo.extras.view_of())
+    let bx_ur = -999.0
+    let bx_up = -999.0
+    if lo.extras[ul_ref.extra_id.to_u64()].svg_commands[0] is DrawCommand.DrawPath { path } {
+        if path.ops[0] is PathOp.MoveTo { x, .. } { bx_ur = cr_ur.x + x }
+    }
+    if lo.extras[ul_pad.extra_id.to_u64()].svg_commands[0] is DrawCommand.DrawPath { path } {
+        if path.ops[0] is PathOp.MoveTo { x, .. } { bx_up = cr_up.x + x }
+    }
+    assert bx_ur > 0.0 && lt_approx(bx_up, bx_ur, 0.2)
+
+    // 3. LTR list-style-image stays at same document X
+    let img_ref = lt_must_id(lo, "img_ref")
+    let img_pad = lt_must_id(lo, "img_pad")
+    let cr_ir = box_content_rect(img_ref, lo.edge_pool, lo.extras.view_of())
+    let cr_ip = box_content_rect(img_pad, lo.edge_pool, lo.extras.view_of())
+    let ix_ir = -999.0
+    let ix_ip = -999.0
+    if lo.extras[img_ref.extra_id.to_u64()].svg_commands[0] is DrawCommand.DrawImage { rect, .. } {
+        ix_ir = cr_ir.x + rect.x
+    }
+    if lo.extras[img_pad.extra_id.to_u64()].svg_commands[0] is DrawCommand.DrawImage { rect, .. } {
+        ix_ip = cr_ip.x + rect.x
+    }
+    assert ix_ir > 0.0 && lt_approx(ix_ip, ix_ir, 0.2)
+
+    // 4. RTL ordered text marker stays anchored to border-box right edge
+    let rtl_ol_ref = lt_must_id(lo, "rtl_ol_ref")
+    let rtl_ol_pad = lt_must_id(lo, "rtl_ol_pad")
+    let m_rr = lt_runs(rtl_ol_ref, lo)
+    let m_rp = lt_runs(rtl_ol_pad, lo)
+    assert !m_rr.is_empty() && !m_rp.is_empty()
+    let r_ref = m_rr[m_rr.len() - 1u64]
+    let r_pad = m_rp[m_rp.len() - 1u64]
+    assert r_ref.text.contains("1") && r_pad.text.contains("2")
+    assert lt_approx(r_pad.x, r_ref.x, 0.2)
+
+    // 5. RTL unordered bullet stays at same document X
+    let rtl_ul_ref = lt_must_id(lo, "rtl_ul_ref")
+    let rtl_ul_pad = lt_must_id(lo, "rtl_ul_pad")
+    let cr_rur = box_content_rect(rtl_ul_ref, lo.edge_pool, lo.extras.view_of())
+    let cr_rup = box_content_rect(rtl_ul_pad, lo.edge_pool, lo.extras.view_of())
+    let bx_rur = -999.0
+    let bx_rup = -999.0
+    if lo.extras[rtl_ul_ref.extra_id.to_u64()].svg_commands[0] is DrawCommand.DrawPath { path } {
+        if path.ops[0] is PathOp.MoveTo { x, .. } { bx_rur = cr_rur.x + x }
+    }
+    if lo.extras[rtl_ul_pad.extra_id.to_u64()].svg_commands[0] is DrawCommand.DrawPath { path } {
+        if path.ops[0] is PathOp.MoveTo { x, .. } { bx_rup = cr_rup.x + x }
+    }
+    assert bx_rur > 0.0 && lt_approx(bx_rup, bx_rur, 0.2)
+
+    // 6. list-style-position: inside still moves with padding-left
+    let in_ref = lt_must_id(lo, "in_ref")
+    let in_pad = lt_must_id(lo, "in_pad")
+    let in_r0 = lt_runs(in_ref.children[0], lo)[0]
+    let in_p0 = lt_runs(in_pad.children[0], lo)[0]
+    assert lt_approx(in_p0.x - in_r0.x, 22.5, 0.5)
+}
+
+test "gh315 shrink-to-fit width preserves spaces across inline element boundaries" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font: 16px Helvetica, sans-serif; }
+      .row { display: flex; }
+      .ib { display: inline-block; }
+    </style></head><body>
+      <div class="row"><div id="flx"><b>Reference: </b>REF000123</div></div>
+      <div id="ib" class="ib"><b>Reference: </b>REF000123</div>
+      <div id="lead" class="ib"><b>Alpha</b><span> Beta</span></div>
+      <div id="ws_mid" class="ib"><b>Alpha</b><span> </span><b>Beta</b></div>
+      <div id="col_a" class="ib"><b>Alpha </b> Beta</div>
+      <div id="col_b" class="ib"><b>Alpha </b>Beta</div>
+      <div id="nest" class="ib"><b><span>Ref: </span></b>123</div>
+      <div id="nw" style="width: min-content; white-space: nowrap"><b>Ref: </b>123</div>
+      <div id="nw_ref" class="ib" style="white-space: nowrap"><b>Ref: </b>123</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 500.0)
+
+    // 1. Exact #315 repro: flex item and inline-block keep `<b>Reference: </b>REF000123` on ONE line
+    let flx = lt_must_id(lo, "flx")
+    let ib = lt_must_id(lo, "ib")
+    assert flx.children.len() == 1u64
+    assert ib.children.len() == 1u64
+    assert lt_approx(flx.rect.w, ib.rect.w, 0.2)
+
+    // 2. Leading space in second inline, whitespace-only inline, and nested trailing space stay on ONE line
+    assert lt_must_id(lo, "lead").children.len() == 1u64
+    assert lt_must_id(lo, "ws_mid").children.len() == 1u64
+    assert lt_must_id(lo, "nest").children.len() == 1u64
+
+    // 3. Adjacent spaces across inline boundary collapse to a single space width
+    let col_a = lt_must_id(lo, "col_a")
+    let col_b = lt_must_id(lo, "col_b")
+    assert col_a.children.len() == 1u64 && col_b.children.len() == 1u64
+    assert lt_approx(col_a.rect.w, col_b.rect.w, 0.1)
+
+    // 4. white-space: nowrap + width: min-content keeps trailing bold space and does not break
+    let nw = lt_must_id(lo, "nw")
+    let nw_ref = lt_must_id(lo, "nw_ref")
+    assert nw.children.len() == 1u64
+    assert lt_approx(nw.rect.w, nw_ref.rect.w, 0.1)
+}
+
+test "gh317 colspan-only table column gets zero width in auto table layout" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font: 12pt Helvetica; }
+      table { border-collapse: collapse; }
+      td { padding: 0; }
+    </style></head><body>
+      <table id="t1" style="width: 100%">
+        <tr><td colspan="2"></td></tr>
+        <tr><td id="c1" style="width: 64px">$9.00</td></tr>
+      </table>
+      <table id="t2" style="width: 100%">
+        <tr><td colspan="2">Spanning header wider than sixty four pixels</td></tr>
+        <tr><td id="c2" style="width: 64px">$9.00</td></tr>
+      </table>
+      <table id="t3" style="width: 400px; border-collapse: separate; border-spacing: 10px">
+        <tr><td colspan="2"></td></tr>
+        <tr><td id="c3" style="width: 64px">$9.00</td></tr>
+      </table>
+      <table id="t4" style="width: 400px">
+        <colgroup><col><col style="width: 100px"></colgroup>
+        <tr><td colspan="2"></td></tr>
+        <tr><td id="c4" style="width: 64px">$9.00</td></tr>
+      </table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+
+    // 1. Exact #317 repro: mergeable col 1 gets 0, col 0 expands to full table width (400pt)
+    let t1 = lt_must_id(lo, "t1")
+    let c1 = lt_must_id(lo, "c1")
+    assert lt_approx(c1.rect.w, t1.rect.w, 0.5)
+
+    // 2. Non-empty colspan header still assigns all width to col 0 when col 1 has no originating cell
+    let t2 = lt_must_id(lo, "t2")
+    let c2 = lt_must_id(lo, "c2")
+    assert lt_approx(c2.rect.w, t2.rect.w, 0.5)
+
+    // 3. Separate border-spacing omits spacing for the mergeable column: 300pt - 2 * 7.5pt = 285pt
+    let c3 = lt_must_id(lo, "c3")
+    assert lt_approx(c3.rect.w, 285.0, 0.5)
+
+    // 4. Explicit <col style="width: 100px"> prevents col 1 from being merged
+    let c4 = lt_must_id(lo, "c4")
+    assert c4.rect.w < 250.0
+}
+
+test "gh318 max-width and min-width on colspan td clamp auto table sizing" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font: 16px Helvetica, sans-serif; }
+      table { border-collapse: collapse; }
+      td { border: 1px solid #000; padding: 0; }
+    </style></head><body>
+      <table id="t1">
+        <tr><td id="c1" colspan="2" style="max-width: 350px">This is a long sentence that should wrap inside a 350px wide spanning cell just like Chrome renders it in auto table layout.</td></tr>
+        <tr><td>A</td><td>B</td></tr>
+      </table>
+      <table id="t2">
+        <tr><td id="c2" colspan="2" style="box-sizing: border-box; padding: 20px; max-width: 200px">Another long sentence inside a border-box padded spanning cell that wraps to 200px total width.</td></tr>
+        <tr><td>A</td><td>B</td></tr>
+      </table>
+      <table id="t3">
+        <tr><td id="c3" colspan="2" style="min-width: 300px">Hi</td></tr>
+        <tr><td>A</td><td>B</td></tr>
+      </table>
+      <table id="t4">
+        <tr><td id="c4" colspan="2" style="max-width: 100px">x</td></tr>
+        <tr><td style="width: 120px">A</td><td style="width: 120px">B</td></tr>
+      </table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 600.0, 800.0)
+
+    // 1. Exact #318 repro: 350px = 262.5pt content + 1.5pt border -> ~264pt, wrapped into multiple lines
+    let c1 = lt_must_id(lo, "c1")
+    assert c1.rect.w <= 265.0 && c1.rect.w >= 258.0
+    assert c1.children.len() >= 3u64
+
+    // 2. border-box + padding: 200px = 150pt total border-box width
+    let c2 = lt_must_id(lo, "c2")
+    assert c2.rect.w <= 152.0 && c2.rect.w >= 148.0
+    assert c2.children.len() >= 3u64
+
+    // 3. min-width: 300px = 225pt minimum on colspan cell
+    let c3 = lt_must_id(lo, "c3")
+    assert c3.rect.w >= 224.0
+
+    // 4. max-width on colspan cell does not shrink wider sibling row (120px + 120px = 180pt)
+    let c4 = lt_must_id(lo, "c4")
+    assert c4.rect.w >= 178.0
+}
+
+test "gh319 table with margin auto and intrinsic width keywords centers like chrome" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font: 16px Helvetica, sans-serif; }
+      table { border-collapse: collapse; margin: 0 auto; }
+      td { padding: 4px 8px; }
+    </style></head><body>
+      <table id="t_fit" style="width: fit-content"><tr><td>Cell 1</td><td>Cell 2</td></tr></table>
+      <table id="t_max" style="width: max-content"><tr><td>Cell 1</td><td>Cell 2</td></tr></table>
+      <table id="t_min" style="width: min-content"><tr><td>Cell 1</td><td>Cell 2</td></tr></table>
+      <table id="t_auto"><tr><td>Cell 1</td><td>Cell 2</td></tr></table>
+      <table id="t_fix" style="table-layout: fixed; width: fit-content"><tr><td>Cell 1</td><td>Cell 2</td></tr></table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+
+    let t_fit = lt_must_id(lo, "t_fit")
+    let t_max = lt_must_id(lo, "t_max")
+    let t_min = lt_must_id(lo, "t_min")
+    let t_auto = lt_must_id(lo, "t_auto")
+    let t_fix = lt_must_id(lo, "t_fix")
+
+    // fit-content & max-content shrink to content width (~105pt, same as auto) and center inside 400pt
+    assert t_fit.rect.w < 200.0
+    assert lt_approx(t_fit.rect.w, t_auto.rect.w, 0.5)
+    assert lt_approx(t_fit.rect.x, (400.0 - t_fit.rect.w) * 0.5, 0.5)
+
+    assert lt_approx(t_max.rect.w, t_auto.rect.w, 0.5)
+    assert lt_approx(t_max.rect.x, (400.0 - t_max.rect.w) * 0.5, 0.5)
+
+    // min-content wraps words tighter than max-content and centers inside 400pt
+    assert t_min.rect.w < t_max.rect.w - 10.0
+    assert lt_approx(t_min.rect.x, (400.0 - t_min.rect.w) * 0.5, 0.5)
+
+    // table-layout: fixed + width: fit-content stays auto-sized & centered like Chrome
+    assert lt_approx(t_fix.rect.w, t_fit.rect.w, 0.5)
+    assert lt_approx(t_fix.rect.x, (400.0 - t_fix.rect.w) * 0.5, 0.5)
+}
+
+test "reg182 empty padded inline spans preserve shrink-to-fit whitespace collapsing" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font: 12pt Helvetica; }
+      .ib { display: inline-block; }
+    </style></head><body>
+      <div id="a" class="ib"><b>A </b><span style="padding-left:10pt"></span></div>
+      <div id="a_ref" class="ib"><b>A</b><span style="padding-left:10pt"></span></div>
+      <div id="b" class="ib"><b>A</b><span style="padding:0 10pt"> </span></div>
+      <div id="b_ref" class="ib"><b>A</b><span style="padding:0 10pt"></span></div>
+      <div id="c" class="ib"><span style="padding:0 10pt"></span><b> A</b></div>
+      <div id="c_ref" class="ib"><span style="padding:0 10pt"></span><b>A</b></div>
+      <div id="d" class="ib"><b>A </b><span style="padding:0 10pt"></span><b> B</b></div>
+      <div id="d_ref" class="ib"><b>A </b><span style="padding:0 10pt"></span><b>B</b></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "a").rect.w, lt_must_id(lo, "a_ref").rect.w, 0.1)
+    assert lt_approx(lt_must_id(lo, "b").rect.w, lt_must_id(lo, "b_ref").rect.w, 0.1)
+    assert lt_approx(lt_must_id(lo, "c").rect.w, lt_must_id(lo, "c_ref").rect.w, 0.1)
+    assert lt_approx(lt_must_id(lo, "d").rect.w, lt_must_id(lo, "d_ref").rect.w, 0.1)
+}
+
+test "reg182 breakable trailing space in right-padded inline does not inflate min-content" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font: 12pt Helvetica; }
+      .min { width: min-content; }
+    </style></head><body>
+      <div id="p1" class="min"><span style="padding-right: 20pt">A </span><span>BBBBBBBB</span></div>
+      <div id="ref" class="min"><span>BBBBBBBB</span></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "p1").rect.w, lt_must_id(lo, "ref").rect.w, 0.2)
+}
+
+test "reg182 colspan cell with width and min-width does not explode table width" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font: 12pt Helvetica; }
+      table { border-collapse: collapse; }
+      td { padding: 0; }
+    </style></head><body>
+      <table id="t1">
+        <tr><td colspan="2" style="width: 200px; min-width: 100px">Hi</td></tr>
+        <tr><td>A</td><td>B</td></tr>
+      </table>
+      <table id="t2">
+        <tr><td colspan="2" style="width: 200px; min-width: 150px">Hi</td></tr>
+        <tr><td style="width: 30px">A</td><td style="width: 30px">B</td></tr>
+      </table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 600.0, 600.0)
+    // 200px = 150pt (Chrome & v1.8.2); HEAD exploded t1 to 600pt and t2 to 307.5pt!
+    assert lt_approx(lt_must_id(lo, "t1").rect.w, 150.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "t2").rect.w, 150.0, 0.5)
+}
+
+test "reg182 rtl colspan over mergeable column keeps border-spacing gap" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font: 12pt Helvetica; }
+      table { border-collapse: separate; border-spacing: 20px; border: 2px solid black; }
+      td { padding: 0; }
+    </style></head><body>
+      <table dir="rtl">
+        <tr>
+          <td id="span" colspan="2">SPAN</td>
+          <td id="c">C</td>
+        </tr>
+      </table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let span = lt_must_id(lo, "span")
+    let c = lt_must_id(lo, "c")
+    // 20px = 15pt gap between right edge of C and left edge of SPAN
+    assert lt_approx(span.rect.x - (c.rect.x + c.rect.w), 15.0, 0.5)
+}
+
+test "reg182 long table tfoot colspan over mergeable column honors col_collapsed" {
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<html><head><style>@page { size: 400pt 600pt; margin: 10pt; } body { margin: 0; font: 10pt Helvetica; } table { border-collapse: separate; border-spacing: 20px; border: 2px solid black; } td { padding: 0; }</style></head><body><table><tbody>")
+    for _ in 0..135u64 {
+        sb.push_str("<tr><td colspan=\"2\" style=\"background:#00ff00\">R0</td><td>X</td></tr>")
+    }
+    sb.push_str("</tbody><tfoot><tr><td id=\"tot\" colspan=\"2\" style=\"background:#ff0000\">TOT</td><td id=\"n99\">99</td></tr></tfoot></table></body></html>")
+    let html = sb.to_str()?
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    // Compare rendered red rect width of TOT vs green rect width of R0 (must be identical, not +15pt wider!)
+    let pdf = res.pdf_bytes.view_of()
+    let s = std.text.from_utf8_lossy(pdf)
+    // Find green fill ("0 1 0 rg") and red fill ("1 0 0 rg") preceding `re` operators
+    let g_idx = std.text.find(s, "0 1 0 rg")?
+    let r_idx = std.text.find(s, "1 0 0 rg")?
+    let g_rest = s[g_idx..s.len()]
+    let r_rest = s[r_idx..s.len()]
+    let g_nl = std.text.find(g_rest, "\n")?
+    let r_nl = std.text.find(r_rest, "\n")?
+    let g_line_all = g_rest[g_nl + 1u64..g_rest.len()]
+    let r_line_all = r_rest[r_nl + 1u64..r_rest.len()]
+    let g_re = std.text.find(g_line_all, " re")?
+    let r_re = std.text.find(r_line_all, " re")?
+    let g_line = g_line_all[0..g_re].clone()
+    let r_line = r_line_all[0..r_re].clone()
+    let g_parts = g_line.split(" ")
+    let r_parts = r_line.split(" ")
+    assert g_parts.len() == 4u64 && r_parts.len() == 4u64
+    // Both TOT (red) and R0 (green) must have the exact same rect width!
+    assert g_parts[2] == r_parts[2]
+}
+
+test "reg182 max-content and fit-content-bound table with percent col matches chrome" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font: 16px Helvetica, sans-serif; }
+      table { border-spacing: 0; }
+      td { padding: 0; }
+    </style></head><body>
+      <table id="ta" style="width: max-content; max-width: 200px">
+        <tr>
+          <td id="ta1" style="width: 50%">Short</td>
+          <td id="ta2">Word1 Word2 Word3 Word4 Word5 Word6 Word7 Word8</td>
+        </tr>
+      </table>
+      <table id="tb" style="width: max-content">
+        <tr>
+          <td id="tb1" style="width: 50%">Short</td>
+          <td id="tb2">Word1 Word2 Word3 Word4 Word5 Word6 Word7 Word8 Word9 Word10 Word11 Word12</td>
+        </tr>
+      </table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 600.0, 600.0)
+    // Case A: max-width: 200px (150pt) -> 50% col gets 75pt (not 76.5%!)
+    let ta = lt_must_id(lo, "ta")
+    let ta1 = lt_must_id(lo, "ta1")
+    let ta2 = lt_must_id(lo, "ta2")
+    assert lt_approx(ta.rect.w, 150.0, 0.5)
+    assert lt_approx(ta1.rect.w, 75.0, 1.0)
+    assert lt_approx(ta2.rect.w, 75.0, 1.0)
+    // Case B: width: max-content without max-width -> Chrome sizes to sum_max (~506pt), NOT 2x grid_max (~966pt)!
+    let tb = lt_must_id(lo, "tb")
+    assert tb.rect.w < 600.0 && tb.rect.w > 450.0
 }

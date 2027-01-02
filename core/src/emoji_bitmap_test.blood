@@ -1,0 +1,380 @@
+namespace bloodpdf
+
+// The tables of Noto Color Emoji (SIL Open Font License 1.1) for five characters and the keycap 1,
+// with a 4 x 4 pixel picture in place of each of its 136 x 128 ones.
+priv const EMOJI_TTF: str = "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f86BfA0pxs6BjEOS3y+QVHv29XAxwFi+GP9yGr4YtXJ6Xt3NthYv5jv1dmmjb2A/tGNSJwJiLQRdCQFJMVnmaWU/YNYx40WGgMCrCV5g60RQrY2gK9OzX1nXKthS7dJp4h93jDCIa3gTyC5i9nBNupKWZQAontpOSm4gamOr2EM1adhDNanZQzVhD9eEPVyTrmQP04Q9ZBP2cE2qLB6nJsvsHhnmTsVvFKsmTZy3eUzWvgewHu6xyukxaI+t436ak/kwj1nIznQxwGMaGKe19aftYxQUCi7jGtqYXcY9lK1dPDV83GEXT8/loka2K/kjHjOyXclTzoxsV3JMzaB0JXR1h9EienA8zKCUHA+1o1Qw9FXmi7Zyuwdv1TDkfCbhk08++eTlOQIaO2RVdjdWkgAAAABJRU5ErkJggoCIAGWIAAAM4IlQTkcNChoKAAAADUlIRFIAAACIAAAAgAgDAAAA5zfRDQAAAVxQTFRFR3BM8ZwY8JgR8JkT9KMi9aMj9akl9awl9aMj8ZwX8p0Z8ZwZ9a4m9rEn9rMn9KIi9KIi9rUo9rYo9rgp9aYk9rop97wq98Ar98Er98Ir+MMr9KMj+MQs+MUs+Mcs+Mgs+cks9KIi+cot75YO+cwt+s4t+s8t+tAt+tAu+tIu+9Qu+9Yu+9cv/Ngv/Nkv/Nov8Z0U/Nwv75YN/N0v/d4w7JED/d8w/eAw7I8A7pkL7JED7ZUG648AzrEn3rwp5sksuJwjYkkaQisNiG4ZTjURlHgb8NEtcVYW8dUuXD0VfVkeiV8kbkUcn4IerpAg7JAB+s0l9LUb+9cq9r8f8qkY8aMP87lg+NOa9rhE8KtC////++bE9cZ+oZWG+PTujX9t4d3Ysaebl14Hc2JM0MrDZVM6wXYD3IoE78Qr2LAn648ApldHy2hc7Xdw4HFp78UrzKYl8plX74Fp+MM4MlN6sAAAAGt0Uk5TACBAgL/v///Wr2QQ////mjD///////////////////////9Q///////////////////v//+Y//+//9n//////////////////////////+///////////////////////////////////zAurr0iAAAKyElEQVR4AezUBZbbMBSF4SZmZg8Eh5mz/7X1PV0pkl0Kl+aW3EP9zi+pXz73uc/9bxsMLcu2HdeTc13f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"
+
+priv fn emoji_test_render(html: str) -> RenderResult {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    // This font has an outline of its own for U+1F600, and none for the other emoji.
+    add_font_option(mut opts, "Text", 400, FontStyle.Normal, font_test_build_synthetic_ttf())
+    let data = try { decode_base64(EMOJI_TTF)? } catch { PdfError { .. } => [] }
+    add_font_option(mut opts, "Emoji", 400, FontStyle.Normal, data)
+    render_html_to_pdf(html, opts)
+}
+
+test "bitmap emoji are drawn as pictures and stay searchable" {
+    let res = emoji_test_render("<p style='font-family:Text;font-size:16px'>A😀✅A❤️1️⃣😀</p>")
+    let pdf = res.pdf_bytes.view_of()
+    assert res.warnings.is_empty()
+    assert engine_test_count_ascii(pdf, " Do\n") == 5
+    // One picture with its transparency per emoji, however often it is used.
+    assert engine_test_count_ascii(pdf, "/Subtype /Image") == 8
+    // 136 x 128 pixels at 109 pixels per em, for a size of 12 points.
+    assert engine_test_count_ascii(pdf, "14.972477 0 0 14.091743 ") == 5
+    assert engine_test_bytes_contains_ascii(pdf, "D83DDE00")
+    assert engine_test_bytes_contains_ascii(pdf, "2705")
+}
+
+test "only characters with a colour presentation are emoji without a variation selector" {
+    for cp in [0x231Au32, 0x2705u32, 0x2B55u32, 0x1F600u32, 0x1FAF8u32] { assert is_emoji_by_default(cp) }
+    for cp in [0x31u32, 0xA9u32, 0x2122u32, 0x260Eu32, 0x2764u32, 0x2319u32, 0x738Bu32, 0x1F321u32, 0x1FAF9u32] { assert !is_emoji_by_default(cp) }
+}
+
+test "bold text draws the same emoji pictures" {
+    let res = emoji_test_render("<p style='font-family:Text;font-weight:700'>A✅</p>")
+    assert res.warnings.is_empty()
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), " Do\n") == 1
+}
+
+test "bitmap emoji survive streamed pages" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let data = try { decode_base64(EMOJI_TTF)? } catch { PdfError { .. } => { assert false; return } }
+    add_font_option(mut opts, "Text", 400, FontStyle.Normal, font_test_build_synthetic_ttf())
+    add_font_option(mut opts, "Emoji", 400, FontStyle.Normal, data)
+    let sr = StreamingRenderer.new(move opts)
+    let html = std.bytes.Bytes.new()
+    html.push_str("<table style='font-family:Text'><tbody>")
+    for _ in 0..300u64 { html.push_str("<tr><td>A✅V</td></tr>") }
+    html.push_str("</tbody></table>")
+    sr.push_html_chunk(html.view_of())
+    let out = std.bytes.Bytes.new()
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    assert sr.page_count() > 1
+    assert engine_test_count_ascii(out.view_of(), " Do\n") == 300
+    assert engine_test_count_ascii(out.view_of(), "/Subtype /Image") == 2
+}
+
+test "a scrambled bitmap font never traps, and a lost picture is reported" {
+    let bytes = try { decode_base64(EMOJI_TTF)? } catch { PdfError { .. } => { assert false; return } }
+    let whole = try { parse_truetype(bytes)? } catch { PdfError { .. } => { assert false; return } }
+    let .Some(index) = font_find_table(whole.tables.view_of(), 0x43424C43u32) else { assert false; return }
+    let .Some(data) = font_find_table(whole.tables.view_of(), 0x43424454u32) else { assert false; return }
+    let lost = false
+    for rec in [index, data] {
+        for i in 0..rec.length.to_u64() {
+            for junk in [0u8, 127u8, 255u8] {
+                let bad = bytes.clone()
+                bad[rec.offset.to_u64() + i] = junk
+                let ttf = try { parse_truetype(bad)? } catch { PdfError { .. } => continue }
+                let .Some(face) = color_face(ttf, 0) else {
+                    lost = true
+                    continue
+                }
+                for gid in 0u16..7u16 {
+                    if emoji_picture(ttf, face, gid).is_none() { lost = true }
+                }
+            }
+        }
+    }
+    assert lost
+}
+
+test "text after an emoji starts where its picture's own advance ends" {
+    // The font's metrics table says 2550 units; its pictures say 136 pixels at 109 pixels per em, which Chrome uses.
+    let reg = FontRegistry.new()
+    let data = try { decode_base64(EMOJI_TTF)? } catch { PdfError { .. } => { assert false; return } }
+    let id = try { reg.register_ttf(FontInput { family: "Emoji", weight: 400, style: FontStyle.Normal, data })? } catch { PdfError { .. } => { assert false; return } }
+    let ttf = reg.ttfs[(id - 14).to_u64()].ttf
+    for cp in [0x1F600u32, 0x2705u32] {
+        assert ttf_raw_advance_width(ttf, ttf_cmap_lookup(ttf, cp)) == 2555
+        assert ttf_glyph_advance_raw(ttf, ttf_cmap_lookup(ttf, cp)) == 2555
+    }
+}
+
+test "a space in the emoji font needs no picture, but another character without one is reported" {
+    let bytes = try { decode_base64(EMOJI_TTF)? } catch { PdfError { .. } => { assert false; return } }
+    let whole = try { parse_truetype(bytes)? } catch { PdfError { .. } => { assert false; return } }
+    for (cp, warnings) in [(0x31u8, 1u64), (0x20u8, 0u64)] {
+        let data = bytes.clone()
+        // Take the picture of the 1 out of the font's index.
+        let .Some(table) = font_find_table(whole.tables.view_of(), 0x43424C43u32) else { assert false; return }
+        let index = table.offset.to_u64()
+        let list = index + font_u32_be(data.view_of(), index + 8).to_u64()
+        assert font_u32_be(data.view_of(), list) == 0x0001_0001u32
+        data[list + 1] = 0u8
+        data[list + 3] = 0u8
+        for at in 0..data.len() - 12 {
+            // From 1 to 1, glyph 1.
+            if font_u32_be(data.view_of(), at) == 0x31u32 && font_u32_be(data.view_of(), at + 4) == 0x31u32 && font_u32_be(data.view_of(), at + 8) == 1u32 {
+                data[at + 3] = cp
+                data[at + 7] = cp
+            }
+        }
+        let opts = RenderOptions.default()
+        add_font_option(mut opts, "Emoji", 400, FontStyle.Normal, data)
+        let text = if cp == 0x20u8 { "✅ ✅" } else { "✅1✅" }
+        let res = render_html_to_pdf("<p style='font-family:Emoji'>${text}</p>", opts)
+        assert res.warnings.len() == warnings
+    }
+}
+
+test "CBDT emoji inside Form XObject opacity group does not OOM reserved_img_ids" {
+    let data = try { decode_base64(EMOJI_TTF)? } catch { PdfError { .. } => { assert false; return } }
+
+    // 1. Direct StreamingPdfWriter + PageStreamEncoder opacity group with CBDT emoji:
+    //    sub_tr.shared_font_dict_id != 0 triggers pdf_get_or_alloc_img_id(0x4000_xxxx).
+    let fonts = FontRegistry.new()
+    let eid = try {
+        fonts.register_ttf(FontInput { family: "Emoji", weight: 400u16, style: FontStyle.Normal, data: data.clone() })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let run = fonts.shape_run(eid, "😀", 16.0, Color.black(), 20.0, 40.0, 0.0, 0.0)
+    paint_color_glyphs(fonts, mut run)
+    assert run.color_pictures.len() == 1u64
+    let sw = StreamingPdfWriter.new(false)
+    let enc = PageStreamEncoder.new()
+    let page_id = enc.begin_page_direct(mut sw, fonts)
+    let cmds: Vec<DrawCommand> = [
+        DrawCommand.BeginOpacityGroup { alpha: 0.5 }
+        DrawCommand.DrawText { run: move run }
+        DrawCommand.EndOpacityGroup
+    ]
+    enc.append_commands_direct(mut sw, 300.0, 200.0, mut cmds, false)
+    let _ = enc.finish_direct_into_sw(
+        mut sw,
+        page_id,
+        300.0,
+        200.0,
+        StreamedPageFlags { compressed: false, reserve_overlay: false, reserve_annots: false },
+    )
+    let imgs: Vec<DecodedImage> = []
+    let warns: Vec<str> = []
+    fonts.collect_emoji_pictures(mut imgs, mut warns)
+    assert warns.is_empty() && imgs.len() == 1u64
+    let font_res = fonts.finalize_resources()
+    let empty_outlines: Vec<OutlineEntry> = []
+    sw.write_trailer_and_eof(
+        DocumentMeta.default(),
+        font_res.view_of(),
+        mut imgs,
+        empty_outlines.view_of(),
+    )
+    let spdf = sw.into_bytes()
+    let _ = verify_all_xref_offsets(spdf.view_of())
+    assert reg180_pdf_has_defined_res(spdf.view_of(), "/Im1073741829 ") // 0x4000_0000 | 5
+    assert engine_test_count_ascii(spdf.view_of(), "/Subtype /Image") == 2
+
+    // 2. End-to-end HTML render with opacity:0.5 renders cleanly to valid PDF.
+    let res = emoji_test_render("<div style='font-family:Text;opacity:0.5'>😀</div>")
+    assert res.warnings.is_empty()
+    let _ = verify_all_xref_offsets(res.pdf_bytes.view_of())
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), " Do\n") >= 2
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "/Subtype /Image") == 2
+}
+
+test "corrupt or zero-size CBDT glyph emits no dangling XObject or singular CTM" {
+    let bytes = try { decode_base64(EMOJI_TTF)? } catch { PdfError { .. } => { assert false; return } }
+    let whole = try { parse_truetype(bytes)? } catch { PdfError { .. } => { assert false; return } }
+    let .Some(face) = color_face(whole, 0) else { assert false; return }
+    let gid = ttf_cmap_lookup(whole, 0x1F600u32)
+    let .Some(pic) = emoji_picture(whole, face, gid) else { assert false; return }
+
+    // 1. Corrupt PNG bytes inside CBDT: must NOT emit 3 Tr or /Im... Do, and must warn.
+    let bad_png = bytes.clone()
+    bad_png[pic.start] = 0u8
+    bad_png[pic.start + 1u64] = 0u8
+    let opts1 = RenderOptions.default()
+    opts1.compress = false
+    add_font_option(mut opts1, "Emoji", 400, FontStyle.Normal, bad_png)
+    let res1 = render_html_to_pdf("<p style='font-family:Emoji'>😀</p>", opts1)
+    let pdf1 = res1.pdf_bytes.view_of()
+    assert engine_test_count_ascii(pdf1, " Do\n") == 0
+    assert engine_test_count_ascii(pdf1, "3 Tr\n") == 0
+    assert !res1.warnings.is_empty()
+
+    // 2. Zero width/height in CBDT small metrics (width at pic.start - 8, height at pic.start - 9):
+    //    must NOT emit singular 0 0 0 0 CTM or dangling /Im... Do.
+    let zero_dim = bytes.clone()
+    zero_dim[pic.start - 9u64] = 0u8 // height = 0
+    zero_dim[pic.start - 8u64] = 0u8 // width = 0
+    let opts2 = RenderOptions.default()
+    opts2.compress = false
+    add_font_option(mut opts2, "Emoji", 400, FontStyle.Normal, zero_dim)
+    let res2 = render_html_to_pdf("<p style='font-family:Emoji'>😀</p>", opts2)
+    let pdf2 = res2.pdf_bytes.view_of()
+    assert engine_test_count_ascii(pdf2, " Do\n") == 0
+    assert !engine_test_bytes_contains_ascii(pdf2, "0 0 0 0 ")
+}
+
+test "CBDT subset hmtx matches PDF /W when number_of_hmetrics < num_glyphs and emits 32-byte maxp v1.0" {
+    let bytes = try { decode_base64(EMOJI_TTF)? } catch { PdfError { .. } => { assert false; return } }
+    let whole = try { parse_truetype(bytes)? } catch { PdfError { .. } => { assert false; return } }
+    let .Some(face0) = color_face(whole, 0) else { assert false; return }
+    let g_grin = ttf_cmap_lookup(whole, 0x1F600u32)
+    let g_check = ttf_cmap_lookup(whole, 0x2705u32)
+    let .Some(p_grin) = emoji_picture(whole, face0, g_grin) else { assert false; return }
+    let .Some(p_check) = emoji_picture(whole, face0, g_check) else { assert false; return }
+    assert g_grin > 0 && g_check > 0 && g_grin != g_check
+
+    // Give the two emoji distinct picture advances (136 vs 90), shrink hhea.numberOfHMetrics to 1
+    // (so all glyphs share hmtx[0]), and replace maxp with 6-byte v0.5.
+    let raw = bytes.clone()
+    raw[p_grin.start - 5u64] = 136u8
+    raw[p_check.start - 5u64] = 90u8
+    let tables: Vec<FontOutTable> = []
+    for rec in whole.tables {
+        let start = rec.offset.to_u64()
+        let len = rec.length.to_u64()
+        if rec.tag == 0x6D617870u32 {
+            // 6-byte maxp v0.5: 00005000 + numGlyphs
+            let mb = std.bytes.Bytes.with_capacity(6u64)
+            mb.push_u32_be(0x0000_5000u32)
+            mb.push_u16_be(whole.num_glyphs)
+            tables.push(FontOutTable { tag: rec.tag, data: mb.into_vec() })
+        } else if rec.tag == 0x68686561u32 {
+            let hb = std.bytes.Bytes.with_capacity(len)
+            hb.push_bytes(raw.view_of()[start..start + len])
+            hb.put_u16_be(34u64, 1u16) // numberOfHMetrics = 1
+            tables.push(FontOutTable { tag: rec.tag, data: hb.into_vec() })
+        } else {
+            let tb = std.bytes.Bytes.with_capacity(len)
+            tb.push_bytes(raw.view_of()[start..start + len])
+            tables.push(FontOutTable { tag: rec.tag, data: tb.into_vec() })
+        }
+    }
+    let crafted = font_assemble_sfnt(mut tables)
+    let reg = FontRegistry.new()
+    let id = try { reg.register_ttf(FontInput { family: "Emoji", weight: 400u16, style: FontStyle.Normal, data: crafted })? } catch { PdfError { .. } => { assert false; return } }
+    let ttf = reg.ttfs[(id - 14u32).to_u64()].ttf
+
+    let sub = try { subset_truetype(ttf, [0x1F600u32, 0x2705u32])? } catch { PdfError { .. } => { assert false; return } }
+    let back = try { parse_truetype(sub.ttf_bytes)? } catch { PdfError { .. } => { assert false; return } }
+
+    // 1. Subset maxp must be 32-byte v1.0 (0x00010000).
+    let .Some(maxp_rec) = font_find_table(back.tables.view_of(), 0x6D617870u32) else { assert false; return }
+    assert maxp_rec.length == 32u32
+    assert font_u32_be(sub.ttf_bytes.view_of(), maxp_rec.offset.to_u64()) == 0x0001_0000u32
+
+    // 2. Subset hmtx advance (scaled to 1000 em) must match PDF /W for BOTH glyphs (and differ!).
+    let ng_grin = ttf_cmap_lookup(back, 0x1F600u32)
+    let ng_check = ttf_cmap_lookup(back, 0x2705u32)
+    assert ng_grin != 0 && ng_check != 0
+    let w_grin = font_scale_width_1000(ttf_raw_advance_width(back, ng_grin), back.units_per_em)
+    let w_check = font_scale_width_1000(ttf_raw_advance_width(back, ng_check), back.units_per_em)
+    assert w_grin != w_check
+    assert w_grin == sub.widths[ng_grin.to_u64()].width
+    assert w_check == sub.widths[ng_check.to_u64()].width
+}
+
+test "CBLC subtable cap and single-pass emoji_use_picture_advances bound multi-subtable fonts" {
+    let bytes = try { decode_base64(EMOJI_TTF)? } catch { PdfError { .. } => { assert false; return } }
+    let whole = try { parse_truetype(bytes)? } catch { PdfError { .. } => { assert false; return } }
+    let .Some(cbdt) = font_find_table(whole.tables.view_of(), 0x43424454u32) else { assert false; return }
+    let .Some(face0) = color_face(whole, 0) else { assert false; return }
+    let g_grin = ttf_cmap_lookup(whole, 0x1F600u32)
+    let .Some(p_grin) = emoji_picture(whole, face0, g_grin) else { assert false; return }
+
+    // Helper: build a CBLC with `n_subs` entries where entries 0..n_subs-1 are overlapping dummy ranges
+    // and entry n_subs-1 points to a valid format-1 subtable for g_grin.
+    let img_rel = (p_grin.start - 9u64 - cbdt.offset.to_u64()).to_u32()
+    let img_size = (p_grin.end - (p_grin.start - 9u64)).to_u32()
+    for (n_subs, expect_found) in [(4097u64, false), (4000u64, true)] {
+        let cblc = std.bytes.Bytes.new()
+        cblc.push_u32_be(0x0003_0000u32) // version 3.0
+        cblc.push_u32_be(1u32)          // numSizes = 1
+        // BitmapSize record (48 bytes at offset 8..56):
+        //   +0: indexSubTableArrayOffset = 56
+        //   +4: indexTablesSize
+        //   +8: numberOfIndexSubTables = n_subs
+        //   +45: ppemY = 109
+        let array_off = 56u32
+        let sub_rel = (n_subs * 8u64).to_u32()
+        let sub_size = 16u32 // format 1, imageFormat 17, imageDataOffset, 2 u32 offsets
+        cblc.push_u32_be(array_off)
+        cblc.push_u32_be(sub_rel + sub_size)
+        cblc.push_u32_be(n_subs.to_u32())
+        for _ in 0..33u64 { cblc.push_byte(0u8) } // bytes 12..45
+        cblc.push_byte(109u8) // ppemY at +45
+        cblc.push_byte(32u8)  // bitDepth at +46
+        cblc.push_byte(1u8)   // flags at +47
+        // indexSubTableArray (n_subs * 8 bytes):
+        for _ in 0..(n_subs - 1u64) {
+            cblc.push_u16_be(0xFFFEu16); cblc.push_u16_be(0xFFFEu16); cblc.push_u32_be(sub_rel)
+        }
+        cblc.push_u16_be(g_grin); cblc.push_u16_be(g_grin); cblc.push_u32_be(sub_rel)
+        // Format-1 IndexSubTable at array_off + sub_rel (16 bytes):
+        cblc.push_u16_be(1u16)     // indexFormat = 1
+        cblc.push_u16_be(17u16)    // imageFormat = 17
+        cblc.push_u32_be(img_rel)  // imageDataOffset
+        cblc.push_u32_be(0u32)     // sbitOffsets[0]
+        cblc.push_u32_be(img_size) // sbitOffsets[1]
+        let cblc_vec = cblc.into_vec()
+
+        let tables: Vec<FontOutTable> = []
+        for rec in whole.tables {
+            if rec.tag == 0x43424C43u32 {
+                tables.push(FontOutTable { tag: rec.tag, data: cblc_vec.clone() })
+            } else {
+                let st = rec.offset.to_u64()
+                let tb = std.bytes.Bytes.with_capacity(rec.length.to_u64())
+                tb.push_bytes(bytes.view_of()[st..st + rec.length.to_u64()])
+                tables.push(FontOutTable { tag: rec.tag, data: tb.into_vec() })
+            }
+        }
+        let crafted = font_assemble_sfnt(mut tables)
+        let ttf = try { parse_truetype(crafted)? } catch { PdfError { .. } => { assert false; return } }
+        let .Some(face) = color_face(ttf, 0) else { assert false; return }
+        assert emoji_picture(ttf, face, g_grin).is_some() == expect_found
+        emoji_use_picture_advances(mut ttf, face)
+        if expect_found {
+            assert ttf_raw_advance_width(ttf, g_grin) == 2555u16
+        }
+    }
+}
+
+test "CBDT does not override COLR primary font or U+FE0E text presentation" {
+    let emoji_data = try { decode_base64(EMOJI_TTF)? } catch { PdfError { .. } => { assert false; return } }
+    let colr_data = test_color_font(255u8)
+    let text_data = font_test_build_synthetic_ttf()
+
+    // 1. Explicit COLR primary font must NOT be overridden by a registered CBDT emoji font.
+    let reg = FontRegistry.new()
+    let colr_id = try { reg.register_ttf(FontInput { family: "Color", weight: 400u16, style: FontStyle.Normal, data: colr_data.clone() })? } catch { PdfError { .. } => { assert false; return } }
+    let _ = try { reg.register_ttf(FontInput { family: "Emoji", weight: 400u16, style: FontStyle.Normal, data: emoji_data.clone() })? } catch { PdfError { .. } => { assert false; return } }
+    assert reg.resolve_for_codepoint_with_primary(colr_id, ["Color"], 400u16, FontStyle.Normal, 0x1F600u32) == colr_id
+
+    let opts_colr = RenderOptions.default()
+    opts_colr.compress = false
+    add_font_option(mut opts_colr, "Color", 400, FontStyle.Normal, colr_data)
+    add_font_option(mut opts_colr, "Emoji", 400, FontStyle.Normal, emoji_data)
+    let res_colr = render_html_to_pdf("<p style='font-family:Color'>😀</p>", opts_colr)
+    let pdf_colr = res_colr.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(pdf_colr, "1 0 0 rg")
+    assert engine_test_count_ascii(pdf_colr, "/Subtype /Image") == 0
+    assert engine_test_count_ascii(pdf_colr, " Do\n") == 0
+
+    // 2. U+FE0E text presentation must suppress CBDT bitmap color emoji when text font has glyph.
+    let opts_fe0e = RenderOptions.default()
+    opts_fe0e.compress = false
+    add_font_option(mut opts_fe0e, "Text", 400, FontStyle.Normal, text_data)
+    add_font_option(mut opts_fe0e, "Emoji", 400, FontStyle.Normal, emoji_data)
+    let res_fe0e = render_html_to_pdf("<p style='font-family:Text'>😀&#xFE0E;</p>", opts_fe0e)
+    let pdf_fe0e = res_fe0e.pdf_bytes.view_of()
+    assert engine_test_count_ascii(pdf_fe0e, " Do\n") == 0
+    assert engine_test_count_ascii(pdf_fe0e, "/Subtype /Image") == 0
+
+    // Without U+FE0E, default Emoji_Presentation still renders the CBDT bitmap picture.
+    let opts_def = RenderOptions.default()
+    opts_def.compress = false
+    add_font_option(mut opts_def, "Text", 400, FontStyle.Normal, text_data)
+    add_font_option(mut opts_def, "Emoji", 400, FontStyle.Normal, emoji_data)
+    let res_def = render_html_to_pdf("<p style='font-family:Text'>😀</p>", opts_def)
+    assert engine_test_count_ascii(res_def.pdf_bytes.view_of(), " Do\n") == 1
+}

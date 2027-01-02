@@ -51,9 +51,10 @@ pub struct PageTemplates {
 }
 
 pub fn RenderOptions.has_page_templates(options: RenderOptions) -> bool {
-    !options.header_template.is_empty() || !options.footer_template.is_empty()
+    !str_empty(options.header_template) || !str_empty(options.footer_template)
 }
 
+@inline(never)
 priv fn empty_styled_tree() -> StyledTree {
     StyledTree {
         pool: StylePool.empty()
@@ -67,7 +68,7 @@ priv fn empty_styled_tree() -> StyledTree {
 // Copies the children of `src`'s body under `host`, as `host.innerHTML = template` would:
 // <html>, <head> and <body> themselves are dropped, and an unclosed tag ends with its template.
 priv fn graft_template_body(mut dst: DomTree, src: DomTree, host: u32) -> () {
-    let text_off = dst.text_buf.len().to_u32()
+    let text_off = str_len(dst.text_buf).to_u32()
     dst.text_buf.push(src.text_buf)
 
     let names: Vec<u32> = Vec.with_capacity<u32>(src.tag_pool.len())
@@ -143,7 +144,7 @@ priv fn dom_find_id(dom: DomTree, id: str) -> u32 {
 
 priv fn class_list_has(value: str, name: str) -> bool {
     let start: u64 = 0
-    let n = value.len()
+    let n = str_len(value)
     for i in 0..(n + 1u64) {
         if i == n || value.byte(i) == 32u8 || value.byte(i) == 9u8 || value.byte(i) == 10u8 || value.byte(i) == 13u8 {
             if i > start {
@@ -163,8 +164,8 @@ priv fn dom_set_text(mut dom: DomTree, element: u32, text: str) -> u32 {
         parent: element
         first_child: DOM_NONE
         next_sibling: DOM_NONE
-        data_start: dom.text_buf.len().to_u32()
-        data_len: text.len().to_u32()
+        data_start: str_len(dom.text_buf).to_u32()
+        data_len: str_len(text).to_u32()
         tag_id: 0u16
         kind: NodeKind.Text
         is_svg: false
@@ -392,7 +393,7 @@ pub fn PageTemplates.paint(
     mut cmds: Vec<DrawCommand>,
     mut links: Vec<RawLink>,
 ) -> () {
-    if t.header.is_empty() && t.footer.is_empty() {
+    if str_empty(t.header) && str_empty(t.footer) {
         return
     }
     let ignored: Vec<str> = []
@@ -401,7 +402,7 @@ pub fn PageTemplates.paint(
     }
     if t.numbers.len() != total_pages.to_u64() {
         t.numbers = Vec.with_capacity<(u32, u32)>(total_pages.to_u64())
-        let base = t.dom.text_buf.len()
+        let base = str_len(t.dom.text_buf)
         let digits = std.bytes.Bytes.new()
         for i in 0..total_pages.to_u64() {
             let start = digits.len()

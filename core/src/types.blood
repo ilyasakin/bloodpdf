@@ -17,6 +17,16 @@ pub fn b_str(mut b: std.bytes.Bytes, s: view str) -> () { b.push_str(s) }
 @inline(never)
 pub fn b_byte(mut b: std.bytes.Bytes, v: u8) -> () { b.push_byte(v) }
 
+@inline(never)
+pub fn str_eq(a: str, b: str) -> bool { a == b }
+
+pub fn str_empty(s: str) -> bool { s.is_empty() }
+
+pub fn str_len(s: str) -> u64 { s.len() }
+
+@inline(never)
+pub fn str_byte(s: str, i: u64) -> u8 { s.byte(i) }
+
 // ============================================================================
 // bloodpdf v1.0.0 — Canonical Shared Types & Interfaces (caps: [], zero unsafe)
 // Coordinate convention:
@@ -175,6 +185,7 @@ pub fn CornerRadii.uniform(r: f64) -> CornerRadii {
     CornerRadii { tl: r, tr: r, br: r, bl: r }
 }
 
+@inline(never)
 pub fn CornerRadii.elliptical(
     tl_x: f64, tr_x: f64, br_x: f64, bl_x: f64,
     tl_y: f64, tr_y: f64, br_y: f64, bl_y: f64
@@ -218,6 +229,7 @@ pub fn CornerRadii.with_pct(
     }
 }
 
+@inline(never)
 pub fn CornerRadii.is_zero(c: CornerRadii) -> bool {
     let tl_z = (c.tl <= 0.0 && c.tl_pct <= 0i16) || (c.tl_y == 0.0f32 && c.tl_y_pct <= 0i16)
     let tr_z = (c.tr <= 0.0 && c.tr_pct <= 0i16) || (c.tr_y == 0.0f32 && c.tr_y_pct <= 0i16)
@@ -226,11 +238,13 @@ pub fn CornerRadii.is_zero(c: CornerRadii) -> bool {
     tl_z && tr_z && br_z && bl_z
 }
 
+@inline(never)
 pub fn CornerRadii.has_pct(c: CornerRadii) -> bool {
     c.tl_pct != 0i16 || c.tr_pct != 0i16 || c.br_pct != 0i16 || c.bl_pct != 0i16
         || c.tl_y_pct != 0i16 || c.tr_y_pct != 0i16 || c.br_y_pct != 0i16 || c.bl_y_pct != 0i16
 }
 
+@inline(never)
 pub fn CornerRadii.resolve(c: CornerRadii, w: f64, h: f64) -> CornerRadii {
     let rx_tl = c.tl + (c.tl_pct.to_f64() / 10000.0) * w
     let rx_tr = c.tr + (c.tr_pct.to_f64() / 10000.0) * w
@@ -282,6 +296,7 @@ pub fn Matrix2D.scale(sx: f64, sy: f64) -> Matrix2D {
     Matrix2D { a: sx, b: 0.0, c: 0.0, d: sy, e: 0.0, f: 0.0 }
 }
 
+@inline(never)
 pub fn Matrix2D.mul(m1: Matrix2D, m2: Matrix2D) -> Matrix2D {
     Matrix2D {
         a: m1.a * m2.a + m1.c * m2.b
@@ -348,6 +363,10 @@ pub struct DocumentMeta {
     pub keywords: str = ""
     pub creator: str
     pub producer: str
+    // True once the document named its own creator or producer (`<meta name="creator">` /
+    // `<meta name="producer">`), so an empty value leaves the entry out instead of falling back to the engine default.
+    pub is_creator_set: bool = false
+    pub is_producer_set: bool = false
 }
 
 pub fn DocumentMeta.default() -> DocumentMeta {
@@ -373,6 +392,7 @@ pub struct DomTree {
     pub root_font_size: f64 = 16.0
     // The root element when this is an SVG document, whose font size `rem` counts from.
     pub svg_root: u32 = DOM_NONE
+    pub unsupported_html_flags: u8 = 0u8
 }
 
 pub fn DomTree.node_tag(tree: DomTree, node_id: u32) -> str {
@@ -388,6 +408,7 @@ pub fn DomTree.node_tag(tree: DomTree, node_id: u32) -> str {
     }
 }
 
+@inline(never)
 pub fn DomTree.node_tag_is(tree: DomTree, node_id: u32, name: str) -> bool {
     let idx = node_id.to_u64()
     if idx >= tree.nodes.len() {
@@ -481,6 +502,7 @@ pub fn DomTree.node_get_attr(tree: DomTree, node_id: u32, name: str) -> Option<s
     .None
 }
 
+@inline(never)
 pub fn DomTree.node_has_attr(tree: DomTree, node_id: u32, name: str) -> bool {
     let idx = node_id.to_u64()
     if idx >= tree.nodes.len() || tree.nodes[idx].kind != NodeKind.Element || tree.nodes[idx].data_len == 0 {
@@ -508,11 +530,13 @@ pub fn DomTree.node_parent(tree: DomTree, node_id: u32) -> Option<u32> {
     if p == DOM_NONE { .None } else { .Some(p) }
 }
 
+@inline(never)
 pub fn DomTree.first_child(tree: DomTree, node_id: u32) -> u32 {
     let idx = node_id.to_u64()
     if idx < tree.nodes.len() { tree.nodes[idx].first_child } else { DOM_NONE }
 }
 
+@inline(never)
 pub fn DomTree.next_sibling(tree: DomTree, node_id: u32) -> u32 {
     let idx = node_id.to_u64()
     if idx < tree.nodes.len() { tree.nodes[idx].next_sibling } else { DOM_NONE }
@@ -625,6 +649,7 @@ pub fn Length.is_none(l: Length) -> bool {
     l.kind == LengthKind.None
 }
 
+@inline(never)
 pub fn Length.is_intrinsic(l: Length) -> bool {
     l.kind == LengthKind.MinContent
         || l.kind == LengthKind.MaxContent
@@ -654,6 +679,7 @@ pub fn Length.resolve(l: Length, base: f64) -> f64 {
     }
 }
 
+@inline(never)
 pub fn Length.resolve_signed(l: Length, base: f64) -> f64 {
     match l.kind {
         LengthKind.Pt => l.value
@@ -941,11 +967,47 @@ pub enum FontVariant {
 pub enum FontLigatures {
     Normal
     None
+    NoCommon
+    NoContextual
     Unsupported
 }
 
 pub fn FontLigatures.enabled(ligatures: FontLigatures, letter_spacing: f64) -> bool {
-    ligatures != FontLigatures.None && letter_spacing == 0.0
+    ligatures != FontLigatures.None && ligatures != FontLigatures.NoCommon && letter_spacing == 0.0
+}
+
+pub fn FontLigatures.calt_enabled(ligatures: FontLigatures, letter_spacing: f64) -> bool {
+    ligatures != FontLigatures.None && ligatures != FontLigatures.NoContextual && letter_spacing == 0.0
+}
+
+pub fn FontLigatures.with_liga(ligatures: FontLigatures, enable: bool) -> FontLigatures {
+    if enable {
+        match ligatures {
+            FontLigatures.None => FontLigatures.NoContextual
+            FontLigatures.NoCommon => FontLigatures.Normal
+            _ => ligatures
+        }
+    } else {
+        match ligatures {
+            FontLigatures.NoContextual | FontLigatures.None => FontLigatures.None
+            _ => FontLigatures.NoCommon
+        }
+    }
+}
+
+pub fn FontLigatures.with_calt(ligatures: FontLigatures, enable: bool) -> FontLigatures {
+    if enable {
+        match ligatures {
+            FontLigatures.None => FontLigatures.NoCommon
+            FontLigatures.NoContextual => FontLigatures.Normal
+            _ => ligatures
+        }
+    } else {
+        match ligatures {
+            FontLigatures.NoCommon | FontLigatures.None => FontLigatures.None
+            _ => FontLigatures.NoContextual
+        }
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -1866,6 +1928,8 @@ pub struct CalcSize {
 pub struct PositionExpr {
     pub property: str
     pub value: str
+    // The font size of the box that it is inherited from, else that of its own box counts.
+    pub em_pt: Option<f64> = .None
     pub rem_pt: f64
     pub ch_pt: f64
     pub lh_pt: f64 = 15.6
@@ -2048,6 +2112,9 @@ pub struct ComputedStyle {
     pub numeric: FontNumeric = FontNumeric.Normal
     // Explicit SVG text declarations, in CSS_SVG_TEXT_ATTRS order.
     pub svg_text_props: u8 = 0u8
+    // The inherited SVG-only properties (fill, stroke, ...) that HTML elements set, as
+    // "prop:value;" with one value per property: an inline <svg> takes them from the HTML around it.
+    pub svg_inherited: str = ""
     pub direction: Direction
     pub dir_auto: bool
     pub unicode_bidi: UnicodeBidi
@@ -2105,6 +2172,7 @@ pub fn ComputedStyle.has_any_transform(s: ComputedStyle) -> bool {
         || s.scale_prop.is_some()
 }
 
+@inline(never)
 pub fn ComputedStyle.default() -> ComputedStyle {
     ComputedStyle {
         display: Display.Inline
@@ -2263,6 +2331,7 @@ pub fn ComputedStyle.has_decoration(s: ComputedStyle) -> bool {
     s.decoration_parent != STYLE_NONE || s.has_own_decoration()
 }
 
+@inline(never)
 pub fn ComputedStyle.resolved_line_height(s: ComputedStyle) -> f64 {
     if s.line_height_is_mult {
         s.font_size * s.line_height
@@ -2283,18 +2352,21 @@ priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
 }
 
 @overflow(wrap)
+@inline(never)
 priv fn fnv_mix_f64(h: u64, v: f64) -> u64 {
     let clamped = if std.f64.is_nan(v) || std.f64.is_infinite(v) { 0.0 } else { f64_clamp(v, -1.0e9, 1.0e9) }
     let q = (clamped * 1024.0).to_i64().to_u64()
     fnv_mix_u64(h, q)
 }
 
+@inline(never)
 @overflow(wrap)
 priv fn fnv_mix_color(h: u64, c: Color) -> u64 {
     let packed = (c.r.to_u64() << 24) | (c.g.to_u64() << 16) | (c.b.to_u64() << 8) | c.a.to_u64()
     fnv_mix_u64(h, packed)
 }
 
+@inline(never)
 priv fn fnv_mix_len(h: u64, l: Length) -> u64 {
     let k: u64 = match l.kind {
         LengthKind.Auto => 0
@@ -2314,12 +2386,13 @@ priv fn fnv_mix_len(h: u64, l: Length) -> u64 {
     fnv_mix_f64(h2, l.pct)
 }
 
+@inline(never)
 @overflow(wrap)
 priv fn fnv_mix_str(h: u64, s: str) -> u64 {
     let out = fnv_mix_u64(h, s.len())
     let limit = if s.len() < 32 { s.len() } else { 32 }
     for i in 0..limit {
-        out = fnv_mix_u64(out, s.byte(i).to_u64())
+        out = fnv_mix_u64(out, str_byte(s, i).to_u64())
     }
     out
 }
@@ -2474,7 +2547,7 @@ priv fn transforms_eq(a: [TransformOp], b: [TransformOp]) -> bool {
 priv fn str_vec_eq(a: [str], b: [str]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
-        if a[i] != b[i] { return false }
+        if !str_eq(a[i], b[i]) { return false }
     }
     true
 }
@@ -2501,26 +2574,26 @@ priv fn grid_tracks_eq(a: [GridTrackSize], b: [GridTrackSize]) -> bool {
 priv fn content_tok_eq(a: ContentToken, b: ContentToken) -> bool {
     match a {
         ContentToken.Text { value } => match b {
-            ContentToken.Text { value: bv } => value == bv
+            ContentToken.Text { value: bv } => str_eq(value, bv)
             _ => false
         }
         ContentToken.CounterPage => match b { ContentToken.CounterPage => true, _ => false }
         ContentToken.CounterPages => match b { ContentToken.CounterPages => true, _ => false }
         ContentToken.Attr { name } => match b {
-            ContentToken.Attr { name: bn } => name == bn
+            ContentToken.Attr { name: bn } => str_eq(name, bn)
             _ => false
         }
         ContentToken.StringRef { name, policy } => match b {
-            ContentToken.StringRef { name: bn, policy: bp } => name == bn && policy == bp
+            ContentToken.StringRef { name: bn, policy: bp } => str_eq(name, bn) && policy == bp
             _ => false
         }
         ContentToken.Counter { name, style } => match b {
-            ContentToken.Counter { name: bn, style: bs } => name == bn && style == bs
+            ContentToken.Counter { name: bn, style: bs } => str_eq(name, bn) && style == bs
             _ => false
         }
         ContentToken.Counters { name, separator, style } => match b {
             ContentToken.Counters { name: bn, separator: bsep, style: bs } =>
-                name == bn && separator == bsep && style == bs
+                str_eq(name, bn) && str_eq(separator, bsep) && style == bs
             _ => false
         }
         ContentToken.OpenQuote => match b { ContentToken.OpenQuote => true, _ => false }
@@ -2528,26 +2601,26 @@ priv fn content_tok_eq(a: ContentToken, b: ContentToken) -> bool {
         ContentToken.NoOpenQuote => match b { ContentToken.NoOpenQuote => true, _ => false }
         ContentToken.NoCloseQuote => match b { ContentToken.NoCloseQuote => true, _ => false }
         ContentToken.Element { name, policy } => match b {
-            ContentToken.Element { name: bn, policy: bp } => name == bn && policy == bp
+            ContentToken.Element { name: bn, policy: bp } => str_eq(name, bn) && policy == bp
             _ => false
         }
         ContentToken.TargetCounter { href_attr, literal_url, counter, style } => match b {
             ContentToken.TargetCounter { href_attr: bh, literal_url: bl, counter: bc, style: bs } =>
-                href_attr == bh && literal_url == bl && counter == bc && style == bs
+                str_eq(href_attr, bh) && str_eq(literal_url, bl) && str_eq(counter, bc) && style == bs
             _ => false
         }
         ContentToken.TargetCounters { href_attr, literal_url, counter, separator, style } => match b {
             ContentToken.TargetCounters { href_attr: bh, literal_url: bl, counter: bc, separator: bsep, style: bs } =>
-                href_attr == bh && literal_url == bl && counter == bc && separator == bsep && style == bs
+                str_eq(href_attr, bh) && str_eq(literal_url, bl) && str_eq(counter, bc) && str_eq(separator, bsep) && style == bs
             _ => false
         }
         ContentToken.TargetText { href_attr, literal_url, mode } => match b {
             ContentToken.TargetText { href_attr: bh, literal_url: bl, mode: bm } =>
-                href_attr == bh && literal_url == bl && mode == bm
+                str_eq(href_attr, bh) && str_eq(literal_url, bl) && mode == bm
             _ => false
         }
         ContentToken.Leader { pattern } => match b {
-            ContentToken.Leader { pattern: bp } => pattern == bp
+            ContentToken.Leader { pattern: bp } => str_eq(pattern, bp)
             _ => false
         }
     }
@@ -2643,7 +2716,7 @@ priv fn clip_path_eq(a: ClipPathSpec, b: ClipPathSpec) -> bool {
         }
         ClipPathSpec.Path { data, fill_rule, ref_box } => match b {
             ClipPathSpec.Path { data: bd, fill_rule: bf, ref_box: brb } =>
-                ref_box == brb && fill_rule == bf && data == bd
+                ref_box == brb && fill_rule == bf && str_eq(data, bd)
             _ => false
         }
     }
@@ -2652,7 +2725,7 @@ priv fn clip_path_eq(a: ClipPathSpec, b: ClipPathSpec) -> bool {
 priv fn font_features_eq(a: [(str, i32)], b: [(str, i32)]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
-        if a[i].0 != b[i].0 || a[i].1 != b[i].1 { return false }
+        if !str_eq(a[i].0, b[i].0) || a[i].1 != b[i].1 { return false }
     }
     true
 }
@@ -2660,7 +2733,7 @@ priv fn font_features_eq(a: [(str, i32)], b: [(str, i32)]) -> bool {
 priv fn counter_ops_eq(a: [CounterOp], b: [CounterOp]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
-        if a[i].name != b[i].name || a[i].value != b[i].value { return false }
+        if !str_eq(a[i].name, b[i].name) || a[i].value != b[i].value { return false }
     }
     true
 }
@@ -2668,7 +2741,7 @@ priv fn counter_ops_eq(a: [CounterOp], b: [CounterOp]) -> bool {
 priv fn string_sets_eq(a: [StringSetOp], b: [StringSetOp]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
-        if a[i].name != b[i].name || !content_vec_eq(a[i].content.view_of(), b[i].content.view_of()) {
+        if !str_eq(a[i].name, b[i].name) || !content_vec_eq(a[i].content.view_of(), b[i].content.view_of()) {
             return false
         }
     }
@@ -2688,8 +2761,8 @@ priv fn exprs_eq(a: [PositionExpr], b: [PositionExpr]) -> bool {
     for i in 0..a.len() {
         let x = a[i]
         let y = b[i]
-        if x.property != y.property || x.value != y.value || x.rem_pt != y.rem_pt || x.ch_pt != y.ch_pt
-            || x.lh_pt != y.lh_pt || x.rlh_pt != y.rlh_pt
+        if !str_eq(x.property, y.property) || !str_eq(x.value, y.value) || x.rem_pt != y.rem_pt || x.ch_pt != y.ch_pt
+            || x.lh_pt != y.lh_pt || x.rlh_pt != y.rlh_pt || x.em_pt != y.em_pt
         {
             return false
         }
@@ -2698,7 +2771,7 @@ priv fn exprs_eq(a: [PositionExpr], b: [PositionExpr]) -> bool {
 }
 
 pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
-    if a.unsupported_function != b.unsupported_function { return false }
+    if !str_eq(a.unsupported_function, b.unsupported_function) { return false }
     if a.display != b.display || a.position != b.position || a.box_sizing != b.box_sizing
         || a.overflow != b.overflow || a.visibility != b.visibility
         || a.z_index != b.z_index || a.opacity != b.opacity
@@ -2708,7 +2781,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
     {
         return false
     }
-    if a.anchor_name != b.anchor_name || !exprs_eq(a.position_exprs.view_of(), b.position_exprs.view_of())
+    if !str_eq(a.anchor_name, b.anchor_name) || !exprs_eq(a.position_exprs.view_of(), b.position_exprs.view_of())
         || !exprs_eq(a.resolved_exprs.view_of(), b.resolved_exprs.view_of())
     {
         return false
@@ -2749,10 +2822,10 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.overflow_wrap_break != b.overflow_wrap_break
         || a.overflow_wrap_anywhere != b.overflow_wrap_anywhere
         || a.list_style_type != b.list_style_type || a.list_style_inside != b.list_style_inside
-        || a.list_style_image_url != b.list_style_image_url
+        || !str_eq(a.list_style_image_url, b.list_style_image_url)
         || a.accent_color != b.accent_color
-        || a.list_style_custom != b.list_style_custom
-        || a.list_style_custom_rule != b.list_style_custom_rule
+        || !str_eq(a.list_style_custom, b.list_style_custom)
+        || !str_eq(a.list_style_custom_rule, b.list_style_custom_rule)
         || a.color_scheme_dark != b.color_scheme_dark
     {
         return false
@@ -2809,8 +2882,8 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
     {
         return false
     }
-    if a.grid_area != b.grid_area || a.lang != b.lang || a.page_name != b.page_name
-        || a.background_image_url != b.background_image_url
+    if !str_eq(a.grid_area, b.grid_area) || !str_eq(a.lang, b.lang) || !str_eq(a.page_name, b.page_name)
+        || !str_eq(a.background_image_url, b.background_image_url) || !str_eq(a.svg_inherited, b.svg_inherited)
     {
         return false
     }
@@ -2822,7 +2895,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
     for i in 0..a.additional_backgrounds.len() {
         let x = a.additional_backgrounds[i]
         let y = b.additional_backgrounds[i]
-        if x.url != y.url || x.repeat != y.repeat || x.origin != y.origin || x.clip != y.clip
+        if !str_eq(x.url, y.url) || x.repeat != y.repeat || x.origin != y.origin || x.clip != y.clip
             || x.size.kind != y.size.kind
             || !len_eq(x.size.width, y.size.width) || !len_eq(x.size.height, y.size.height)
             || !len_eq(x.position.x, y.position.x) || !len_eq(x.position.y, y.position.y)
@@ -2866,7 +2939,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         && a.quotes_none == b.quotes_none
         && str_vec_eq(a.quotes.view_of(), b.quotes.view_of())
         && a.container_type == b.container_type
-        && a.container_name == b.container_name
+        && str_eq(a.container_name, b.container_name)
         && a.line_clamp == b.line_clamp
         && a.line_clamp_standard == b.line_clamp_standard
         && a.webkit_box == b.webkit_box
@@ -2874,7 +2947,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         && a.is_footnote == b.is_footnote
         && a.footnote_display == b.footnote_display
         && a.footnote_policy == b.footnote_policy
-        && a.running_name == b.running_name
+        && str_eq(a.running_name, b.running_name)
         && a.bookmark_level == b.bookmark_level
         && a.bookmark_state_closed == b.bookmark_state_closed
         && content_vec_eq(a.bookmark_label.view_of(), b.bookmark_label.view_of())
@@ -2946,6 +3019,7 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
     }
     h = fnv_mix_u64(h, s.grid_template_columns.len() + (if s.subgrid_cols { 1024u64 } else { 0u64 }) + (if s.subgrid_rows { 2048u64 } else { 0u64 }) + s.grid_col_line_names.len() * 17u64)
     h = fnv_mix_str(h, s.page_name)
+    h = fnv_mix_str(h, s.svg_inherited)
     h = fnv_mix_u64(h, (if s.column_span_all { 1u64 } else { 0u64 }) | (if s.column_fill_auto { 2u64 } else { 0u64 }) | (if s.quotes_none { 4u64 } else { 0u64 }))
     h = fnv_mix_u64(h, s.counter_set.len() * 31 + s.quotes.len())
     let ct_u: u64 = match s.container_type { ContainerType.Normal => 0, ContainerType.InlineSize => 1, ContainerType.Size => 2 }
@@ -2986,26 +3060,31 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
 pub struct StylePool {
     pub styles: Vec<ComputedStyle>
     pub minimal_line_style_id: u32
-    pub svg_node_decls: Map<u32, Vec<(str, str)>>
+    pub svg_node_decls_idx: Map<u32, u32>
+    pub svg_node_decls_vals: Vec<Vec<(str, str)>>
     priv buckets: Map<u32, u32>
     priv next: Vec<u32>
 }
 
+@inline(never)
 pub fn StylePool.empty() -> StylePool {
     StylePool {
         styles: []
         minimal_line_style_id: 0u32
-        svg_node_decls: Map.new<u32, Vec<(str, str)>>()
+        svg_node_decls_idx: Map.new<u32, u32>()
+        svg_node_decls_vals: []
         buckets: Map.new<u32, u32>()
         next: []
     }
 }
 
+@inline(never)
 pub fn StylePool.new() -> StylePool {
     let pool = StylePool {
         styles: []
         minimal_line_style_id: 1u32
-        svg_node_decls: Map.new<u32, Vec<(str, str)>>()
+        svg_node_decls_idx: Map.new<u32, u32>()
+        svg_node_decls_vals: []
         buckets: Map.new<u32, u32>()
         next: []
     }
@@ -3014,6 +3093,26 @@ pub fn StylePool.new() -> StylePool {
     min_line.display = Display.Block
     pool.minimal_line_style_id = pool.intern(move min_line)
     pool
+}
+
+@inline(never)
+pub fn StylePool.insert_svg_decls(mut pool: StylePool, node_id: u32, move decls: Vec<(str, str)>) {
+    if pool.svg_node_decls_idx.lookup(node_id) is .Some(i) {
+        pool.svg_node_decls_vals[i.to_u64()] = move decls
+    } else {
+        let idx = pool.svg_node_decls_vals.len().to_u32()
+        pool.svg_node_decls_vals.push(move decls)
+        pool.svg_node_decls_idx.insert(node_id, idx)
+    }
+}
+
+@inline(never)
+pub fn StylePool.lookup_svg_decls(pool: StylePool, node_id: u32) -> Option<Vec<(str, str)>> {
+    if pool.svg_node_decls_idx.lookup(node_id) is .Some(i) {
+        .Some(pool.svg_node_decls_vals[i.to_u64()].clone())
+    } else {
+        .None
+    }
 }
 
 pub fn StylePool.get(pool: StylePool, id: u32) -> ComputedStyle {
@@ -3025,6 +3124,7 @@ pub fn StylePool.get(pool: StylePool, id: u32) -> ComputedStyle {
     }
 }
 
+@inline(never)
 pub fn StylePool.intern(mut pool: StylePool, move s: ComputedStyle) -> u32 {
     let h64 = computed_style_hash(s)
     let h = (h64 ^ (h64 >> 32)).to_u32()
@@ -3064,6 +3164,7 @@ pub fn blink_clamp_line_width(w_pt: f64) -> f64 {
 }
 
 // Blink LayoutUnit::FromFloatRound(px) quantized to 1/64 CSS px, returned in PDF points.
+@inline(never)
 pub fn blink_layout_unit_pt(pt: f64) -> f64 {
     let raw_64 = std.f64.floor(pt * (96.0 / 72.0) * 64.0 + 0.5)
     (raw_64 / 64.0) * 0.75
@@ -3207,6 +3308,8 @@ pub struct Type3GlyphDef {
 pub struct TextRun {
     pub color_glyphs: Vec<bool> = []
     pub color_layers: Vec<VectorPath> = []
+    /// Image id and place of each bitmap emoji
+    pub color_pictures: Vec<(u32, Rect)> = []
     pub t3_glyphs: Vec<Type3GlyphDef> = []
     pub t3_codes: Vec<u8> = []
     pub t3_mark_codes: Vec<u8> = []
@@ -3359,6 +3462,7 @@ pub struct VectorPath {
     pub clip_fill_rect: Option<Rect> = .None
 }
 
+@inline(never)
 pub fn VectorPath.empty() -> VectorPath {
     VectorPath {
         ops: []
@@ -3509,6 +3613,7 @@ pub struct EdgePool {
     priv next: Vec<u32>
 }
 
+@inline(never)
 pub fn EdgePool.empty() -> EdgePool {
     EdgePool {
         edges: []
@@ -3517,6 +3622,7 @@ pub fn EdgePool.empty() -> EdgePool {
     }
 }
 
+@inline(never)
 pub fn EdgePool.new() -> EdgePool {
     let p = EdgePool {
         edges: []
@@ -3532,6 +3638,7 @@ pub fn EdgePool.get(pool: EdgePool, id: u32) -> BoxEdges {
     if idx < pool.edges.len() { pool.edges[idx].clone() } else { BoxEdges.zero() }
 }
 
+@inline(never)
 pub fn EdgePool.intern(mut pool: EdgePool, e: BoxEdges) -> u32 {
     if e.margin.top == 0.0 && e.margin.right == 0.0 && e.margin.bottom == 0.0 && e.margin.left == 0.0
         && e.padding.top == 0.0 && e.padding.right == 0.0 && e.padding.bottom == 0.0 && e.padding.left == 0.0
@@ -3605,6 +3712,7 @@ pub struct TextRunPool {
     pub retain_all_text: bool
 }
 
+@inline(never)
 pub fn TextRunPool.new() -> TextRunPool {
     TextRunPool {
         run_chunks: []
@@ -3799,6 +3907,7 @@ priv fn span_table_lookup(spans: [(u32, u32, u16)], run_idx: u32) -> Option<(u32
     .None
 }
 
+@inline(never)
 pub fn TextRunPool.truncate(mut pool: TextRunPool, new_len: u64) {
     if new_len >= pool.run_count {
         return
@@ -3830,6 +3939,7 @@ pub struct TextRunPoolMark {
     pub mark_y_spans_len: u64
 }
 
+@inline(never)
 pub fn TextRunPool.mark(pool: TextRunPool) -> TextRunPoolMark {
     TextRunPoolMark {
         run_count: pool.run_count
@@ -3842,6 +3952,7 @@ pub fn TextRunPool.mark(pool: TextRunPool) -> TextRunPoolMark {
     }
 }
 
+@inline(never)
 pub fn TextRunPool.rewind(mut pool: TextRunPool, m: TextRunPoolMark) {
     if m.run_count < pool.run_count {
         let keep_r = if m.run_count == 0 { 0u64 } else { ((m.run_count - 1) >> TEXT_RUN_CHUNK_SHIFT) + 1 }
@@ -4021,7 +4132,7 @@ pub fn TextRunPool.record_text_span(mut pool: TextRunPool, run_idx: u32, text: s
     }
     let start = pool.text_bytes.len().to_u32()
     for ti in 0..tlen {
-        pool.text_bytes.push(text.byte(ti))
+        pool.text_bytes.push(str_byte(text, ti))
     }
     pool.text_spans.push((run_idx, start, tlen.to_u16()))
 }
@@ -4038,6 +4149,7 @@ pub fn TextRunPool.record_mark_y_offsets(mut pool: TextRunPool, run_idx: u32, y_
     pool.mark_y_spans.push((run_idx, start, ylen.to_u16()))
 }
 
+@inline(never)
 pub fn TextRunPool.run_text_at(pool: TextRunPool, idx: u64) -> str {
     if pool.text_spans.is_empty() || idx >= pool.run_count {
         return ""
@@ -4084,6 +4196,7 @@ pub fn TextRunPool.intern_spacing(mut pool: TextRunPool, ls: f64, ws: f64) -> u1
     idx
 }
 
+@inline(never)
 pub fn TextRunPool.push_text_run(mut pool: TextRunPool, run: TextRun) -> u32 {
     let gid_start = pool.gid_count.to_u32()
     let gid_len = if run.gids.len() > 65535 { 65535u16 } else { run.gids.len().to_u16() }
@@ -4128,6 +4241,7 @@ pub fn TextRunPool.push_text_run(mut pool: TextRunPool, run: TextRun) -> u32 {
     idx
 }
 
+@inline(never)
 pub fn TextRunPool.materialize(pool: TextRunPool, run_idx: u64) -> TextRun {
     let r = pool.get(run_idx)
     let rs = pool.get_run_style(r.run_style_idx)
@@ -4230,6 +4344,7 @@ pub struct LayoutExtra {
     pub background_tile_ids: Vec<u32>
     pub svg_commands: Vec<DrawCommand>
     pub link_href: str
+    // The `id` of its element, or one per line for the elements that share it
     pub anchor_id: str
     // CSS anchor positioning uses layout identities, independent of HTML ids.
     // The target records its first fragment (page, y), the positioned box
@@ -4269,6 +4384,7 @@ pub struct LayoutExtra {
     pub running_id: u32 = 0xFFFF_FFFFu32
 }
 
+@inline(never)
 pub fn LayoutExtra.empty() -> LayoutExtra {
     LayoutExtra {
         node_id: .None
@@ -4474,15 +4590,16 @@ pub fn PdfStandard.from_u32(v: u32) -> PdfStandard {
 
 pub fn PdfStandard.parse(raw: str) -> Option<PdfStandard> {
     let s = std.text.ascii_lower_str(raw.trim())
-    match s {
-        "" | "none" => .Some(PdfStandard.None)
-        "pdfa-2b" | "pdf/a-2b" | "pdfa2b" | "2b" => .Some(PdfStandard.PdfA2b)
-        "pdfa-2u" | "pdf/a-2u" | "pdfa2u" | "2u" => .Some(PdfStandard.PdfA2u)
-        "pdfa-2a" | "pdf/a-2a" | "pdfa2a" | "2a" => .Some(PdfStandard.PdfA2a)
-        "pdfa-3b" | "pdf/a-3b" | "pdfa3b" | "3b" => .Some(PdfStandard.PdfA3b)
-        "pdfa-3u" | "pdf/a-3u" | "pdfa3u" | "3u" => .Some(PdfStandard.PdfA3u)
-        "pdfa-3a" | "pdf/a-3a" | "pdfa3a" | "3a" => .Some(PdfStandard.PdfA3a)
-        "pdfua-1" | "pdf/ua-1" | "pdfua1" | "ua1" | "ua-1" => .Some(PdfStandard.PdfUa1)
+    if s.is_empty() { return .Some(PdfStandard.None) }
+    match packed_str_idx(";none;pdfa-2b;pdf/a-2b;pdfa2b;2b;pdfa-2u;pdf/a-2u;pdfa2u;2u;pdfa-2a;pdf/a-2a;pdfa2a;2a;pdfa-3b;pdf/a-3b;pdfa3b;3b;pdfa-3u;pdf/a-3u;pdfa3u;3u;pdfa-3a;pdf/a-3a;pdfa3a;3a;pdfua-1;pdf/ua-1;pdfua1;ua1;ua-1;", s) {
+        0 => .Some(PdfStandard.None)
+        1 | 2 | 3 | 4 => .Some(PdfStandard.PdfA2b)
+        5 | 6 | 7 | 8 => .Some(PdfStandard.PdfA2u)
+        9 | 10 | 11 | 12 => .Some(PdfStandard.PdfA2a)
+        13 | 14 | 15 | 16 => .Some(PdfStandard.PdfA3b)
+        17 | 18 | 19 | 20 => .Some(PdfStandard.PdfA3u)
+        21 | 22 | 23 | 24 => .Some(PdfStandard.PdfA3a)
+        25 | 26 | 27 | 28 | 29 => .Some(PdfStandard.PdfUa1)
         _ => .None
     }
 }
@@ -4528,12 +4645,13 @@ pub fn AfRelationship.from_u32(v: u32) -> AfRelationship {
 
 pub fn AfRelationship.parse(raw: str) -> Option<AfRelationship> {
     let s = std.text.ascii_lower_str(raw.trim())
-    match s {
-        "" | "data" => .Some(AfRelationship.Data)
-        "source" => .Some(AfRelationship.Source)
-        "alternative" => .Some(AfRelationship.Alternative)
-        "supplement" => .Some(AfRelationship.Supplement)
-        "unspecified" => .Some(AfRelationship.Unspecified)
+    if s.is_empty() { return .Some(AfRelationship.Data) }
+    match packed_str_idx(";data;source;alternative;supplement;unspecified;", s) {
+        0 => .Some(AfRelationship.Data)
+        1 => .Some(AfRelationship.Source)
+        2 => .Some(AfRelationship.Alternative)
+        3 => .Some(AfRelationship.Supplement)
+        4 => .Some(AfRelationship.Unspecified)
         _ => .None
     }
 }
@@ -4553,6 +4671,7 @@ pub struct PdfStandardConfig {
     pub lang: str = ""
 }
 
+@inline(never)
 pub fn PdfStandardConfig.default() -> PdfStandardConfig {
     PdfStandardConfig {
         standard: PdfStandard.None
@@ -4605,6 +4724,7 @@ pub fn normalize_print_scale(scale: f64) -> f64 {
     f64_clamp(scale, 0.1, 2.0)
 }
 
+@inline(never)
 pub fn RenderOptions.default() -> RenderOptions {
     RenderOptions {
         tagged: false

@@ -6,13 +6,13 @@ priv fn regional_indicator(cp: u32) -> bool { cp >= 0x1F1E6 && cp <= 0x1F1FF }
 // Only consider explicit emoji sequences. Leave ordinary symbols and the
 // existing single-pictograph fallback (including its metrics) alone.
 priv fn emoji_end(text: str, base: u32, next: u64) -> u64 {
-    if next >= text.len() || text.byte(next) < 0xE2 { return next }
+    if next >= str_len(text) || text.byte(next) < 0xE2 { return next }
     let (cp, end) = font_next_utf8_cp(text, next)
     if regional_indicator(base) && regional_indicator(cp) { return end }
     let key = base == 35 || base == 42 || (base >= 48 && base <= 57)
     if key {
         let p = if cp == 0xFE0F { end } else { next }
-        if p < text.len() {
+        if p < str_len(text) {
             let (mark, after) = font_next_utf8_cp(text, p)
             if mark == 0x20E3 { return after }
         }
@@ -21,11 +21,11 @@ priv fn emoji_end(text: str, base: u32, next: u64) -> u64 {
     if !is_color_emoji(base) && !(base >= 0x2000 && base <= 0x32FF) && base != 0xA9 && base != 0xAE { return next }
     let p = next
     // Bound lookahead even on adversarial strings of joiners.
-    while p < text.len() && p - next < 60 {
+    while p < str_len(text) && p - next < 60 {
         let (part, after) = font_next_utf8_cp(text, p)
         if part == 0xFE0F || emoji_modifier(part) {
             p = after
-        } else if part == 0x200D && after < text.len() {
+        } else if part == 0x200D && after < str_len(text) {
             let (joined, stop) = font_next_utf8_cp(text, after)
             if !is_color_emoji(joined) && !(joined >= 0x2300 && joined <= 0x2BFF) { break }
             p = stop
@@ -83,7 +83,9 @@ priv fn emoji_font(fonts: FontRegistry, text: str) -> Option<(u32, u16)> {
                 // before changing faces, so unsupported artwork can fall back.
                 let .Some(face) = color_face(ttf, i) else { continue }
                 let paths: Vec<VectorPath> = []
-                if !color_layers(mut paths, face, ttf, gid, 0.0, 0.0, 1.0, Color.black()) { continue }
+                if face.strike != 0 {
+                    if emoji_picture(ttf, face, gid).is_none() { continue }
+                } else if !color_layers(mut paths, face, ttf, gid, 0.0, 0.0, 1.0, Color.black()) { continue }
             }
             return .Some((i.to_u32() + 14, gid))
         }

@@ -51,9 +51,9 @@ priv fn math_rule(mut out: MathFormula, x: f64, y: f64, dx: f64, dy: f64, size: 
 }
 
 priv fn math_token(fonts: FontRegistry, fid: u32, tag: str, txt: str, em: f64, italic: bool) -> MathFormula {
-    if txt.is_empty() { return math_empty() }
+    if str_empty(txt) { return math_empty() }
     let s = txt.clone()
-    if italic && tag == "mi" && txt.len() == 1 {
+    if italic && str_eq(tag, "mi") && str_len(txt) == 1 {
         let c = txt.byte(0).to_u32()
         // Mathematical italic small h uses the earlier PLANCK CONSTANT code point.
         let code = if c >= 65 && c <= 90 { 0x1D434u32 + (c - 65u32) }
@@ -62,12 +62,12 @@ priv fn math_token(fonts: FontRegistry, fid: u32, tag: str, txt: str, em: f64, i
             else { c }
         if code != c && fonts.has_glyph(fid, code) { s = encode_utf8_codepoints([code]) }
     }
-    if tag == "mo" && txt == "-" && fonts.has_glyph(fid, 0x2212u32) { s = "−" }
-    let large = tag == "mo" && (s == "∑" || s == "∏" || s == "∫")
+    if str_eq(tag, "mo") && str_eq(txt, "-") && fonts.has_glyph(fid, 0x2212u32) { s = "−" }
+    let large = str_eq(tag, "mo") && (packed_str_has(";∑;∏;∫;", s))
     let size = if large { em * 1.32 } else { em }
-    let gap = if tag != "mo" { 0.0 }
-        else if s == "=" || s == "≤" || s == "≥" { em * 0.25 }
-        else if s == "+" || s == "−" || s == "×" || s == "±" || s == "-" { em * 0.19 }
+    let gap = if !str_eq(tag, "mo") { 0.0 }
+        else if packed_str_has(";=;≤;≥;", s) { em * 0.25 }
+        else if packed_str_has(";+;−;×;±;-;", s) { em * 0.19 }
         else if large { em * 0.1 } else { 0.0 }
     let width = fonts.measure_text(fid, s, size, 0.0) + 2.0 * gap
     let mark = MathMark { text: move s, x: gap, y: MATH_AXIS * size, size, dx: 0.0, dy: 0.0 }
@@ -124,10 +124,10 @@ priv fn math_root_path(x: f64, y: f64, w: f64, h: f64, em: f64, color: Color) ->
 }
 
 priv fn math_scripts(tag: str, args: Vec<MathFormula>, em: f64) -> MathFormula {
-    let both = tag == "msubsup" || tag == "munderover"
-    let under = tag == "msub" || tag == "munder" || both
-    let over = tag == "msup" || tag == "mover" || both
-    let limits = tag == "munder" || tag == "mover" || tag == "munderover"
+    let both = str_eq(tag, "msubsup") || str_eq(tag, "munderover")
+    let under = str_eq(tag, "msub") || str_eq(tag, "munder") || both
+    let over = str_eq(tag, "msup") || str_eq(tag, "mover") || both
+    let limits = packed_str_has(";munder;mover;munderover;", tag)
     if args.len() != (if both { 3u64 } else { 2u64 }) { return math_invalid() }
     let base = args[0]
     let f = math_empty()
@@ -164,11 +164,10 @@ priv fn math_read(
     if depth > 24 || budget.nodes == 0 || id.to_u64() >= dom.nodes.len() { return math_invalid() }
     budget.nodes -= 1
     let tag = dom.node_tag(id)
-    let token = tag == "mi" || tag == "mn" || tag == "mo" || tag == "mtext"
-    let row = tag == "math" || tag == "mrow" || tag == "msqrt"
-    let scripts = tag == "msub" || tag == "msup" || tag == "msubsup"
-        || tag == "munder" || tag == "mover" || tag == "munderover"
-    if !token && !row && !scripts && tag != "mfrac" && tag != "mroot" && tag != "semantics" { return math_invalid() }
+    let token = packed_str_has(";mi;mn;mo;mtext;", tag)
+    let row = packed_str_has(";math;mrow;msqrt;", tag)
+    let scripts = packed_str_has(";msub;msup;msubsup;munder;mover;munderover;", tag)
+    if !token && !row && !scripts && !str_eq(tag, "mfrac") && !str_eq(tag, "mroot") && !str_eq(tag, "semantics") { return math_invalid() }
     let args: Vec<MathFormula> = []
     let line = math_empty()
     let buf = std.bytes.Bytes.with_capacity(16)
@@ -177,15 +176,15 @@ priv fn math_read(
         if budget.nodes == 0 { return math_invalid() }
         let kind = dom.nodes[child.to_u64()].kind
         if kind == NodeKind.Element {
-            if tag == "semantics" && !args.is_empty() &&
+            if str_eq(tag, "semantics") && !args.is_empty() &&
                 (dom.node_tag_is(child, "annotation") || dom.node_tag_is(child, "annotation-xml")) {
                 child = dom.next_sibling(child)
                 budget.nodes -= 1
                 continue
             }
             if token || (!row && args.len() >= 3) { return math_invalid() }
-            let small = ((scripts || tag == "mroot") && !args.is_empty()) || tag == "mfrac"
-            let ratio = if tag == "mfrac" { 0.91 } else { 0.70 }
+            let small = ((scripts || str_eq(tag, "mroot")) && !args.is_empty()) || str_eq(tag, "mfrac")
+            let ratio = if str_eq(tag, "mfrac") { 0.91 } else { 0.70 }
             let size = if small { f64_min(em, f64_max(em * ratio, 4.0)) } else { em }
             let item = math_read(dom, child, fonts, fid, size, depth + 1, mut budget)
             if !item.valid { return math_invalid() }
@@ -197,32 +196,32 @@ priv fn math_read(
             budget.nodes -= 1
             if kind == NodeKind.Text {
                 let text = dom.node_text(child)
-                if text.len() > budget.bytes { return math_invalid() }
-                budget.bytes -= text.len()
+                if str_len(text) > budget.bytes { return math_invalid() }
+                budget.bytes -= str_len(text)
                 if token {
                     if buf.len() + text.len() > 4096 { return math_invalid() }
                     buf.push_str(text)
-                } else if !text.trim().is_empty() { return math_invalid() }
+                } else if !str_empty(text.trim()) { return math_invalid() }
             }
         }
         child = dom.next_sibling(child)
     }
     if token {
         let txt = buf.into_str_lossy()
-        return math_token(fonts, fid, tag, txt.trim(), em, (dom.node_get_attr(id, "mathvariant") ?? "") != "normal")
+        return math_token(fonts, fid, tag, txt.trim(), em, !str_eq((dom.node_get_attr(id, "mathvariant") ?? ""), "normal"))
     }
     if row {
         // An empty row is still an operand, for instance the base of an isolated script.
-        if tag == "msqrt" && !line.marks.is_empty() { return math_radical(line, em) }
+        if str_eq(tag, "msqrt") && !line.marks.is_empty() { return math_radical(line, em) }
         return line
     }
-    if tag == "semantics" {
+    if str_eq(tag, "semantics") {
         if args.len() != 1 { return math_invalid() }
         return args.pop() ?? math_invalid()
     }
     if scripts { return math_scripts(tag, args, em) }
     if args.len() != 2 { return math_invalid() }
-    if tag == "mroot" {
+    if str_eq(tag, "mroot") {
         let root = math_radical(args[0], em)
         let index = args[1]
         let f = math_empty()
@@ -261,7 +260,7 @@ pub fn mathml_commands(
         if m.radical {
             let path = math_root_path(x, y, m.dx * scale, m.dy * scale, m.size * scale, color)
             cmds.push(DrawCommand.DrawPath { path: move path })
-        } else if m.text.is_empty() {
+        } else if str_empty(m.text) {
             cmds.push(DrawCommand.DrawLine {
                 x1: x, y1: y, x2: x + m.dx * scale, y2: y + m.dy * scale,
                 color, width: m.size * scale, style: BorderStyle.Solid,

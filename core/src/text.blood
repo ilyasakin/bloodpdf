@@ -93,6 +93,7 @@ pub fn encode_utf8_codepoints(cps: Vec<u32>) -> str {
     out.into_str_lossy()
 }
 
+@inline(never)
 pub fn is_format_ignorable_cp(cp: u32) -> bool {
     cp == 0x00ADu32 || cp == 0x034Fu32 || cp == 0x061Cu32 || cp == 0xFEFFu32
         || (cp >= 0x200Bu32 && cp <= 0x200Fu32)
@@ -103,7 +104,7 @@ pub fn is_format_ignorable_cp(cp: u32) -> bool {
 
 pub fn text_strip_format_ignorables(s: str) -> str {
     let has_hi = for i in 0..s.len() {
-        if s.byte(i) >= 0xC2u8 { break true }
+        if str_byte(s, i) >= 0xC2u8 { break true }
     } else { false }
     if !has_hi { return s.clone() }
     let out = std.bytes.Bytes.with_capacity(s.len())
@@ -124,10 +125,10 @@ pub fn text_strip_soft_hyphens(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
     while i < n {
-        if i + 1 < n && s.byte(i) == 0xC2u8 && s.byte(i + 1) == 0xADu8 {
+        if i + 1 < n && str_byte(s, i) == 0xC2u8 && str_byte(s, i + 1) == 0xADu8 {
             i += 2
         } else {
-            b_byte(mut out, s.byte(i))
+            b_byte(mut out, str_byte(s, i))
             i += 1
         }
     }
@@ -241,6 +242,14 @@ priv fn text_cap_is_ideographic(cp: u32) -> bool {
         || (cp >= 0xFF66 && cp <= 0xFF9F) || (cp >= 0x20000 && cp <= 0x3FFFF)
 }
 
+priv const CAP_SPECIAL_RANGES: [u32; 35] = [
+    0x0015A001u32, 0x0016E002u32, 0x006FC003u32, 0x0070E002u32, 0x00ABE002u32, 0x00B12003u32, 0x00BE8002u32, 0x00C18023u32,
+    0x00CD8003u32, 0x00FF0003u32, 0x04018061u32, 0x04030022u32, 0x04048002u32, 0x0404E002u32, 0x04054081u32, 0x0405E004u32,
+    0x0407E024u32, 0x04088003u32, 0x040A8004u32, 0x040C0001u32, 0x040CC061u32, 0x1FC001E1u32, 0x1FC20003u32, 0x1FC26002u32,
+    0x1FC28003u32, 0x1FC66024u32, 0x1FC9A044u32, 0x1FCA0003u32, 0x1FCA4002u32, 0x1FCA8003u32, 0x1FDFE001u32, 0x1FE0E002u32,
+    0x1FE18003u32, 0x1FE36003u32, 0x1FE7E004u32,
+]
+
 priv fn text_cap_class(ch: std.text.Char) -> u8 {
     let cp: u32 = ch
     if cp < 128 {
@@ -251,28 +260,12 @@ priv fn text_cap_class(ch: std.text.Char) -> u8 {
         if cp == 44 || cp == 46 || cp == 59 { return CAP_MID_NUM } // , . ;
         return CAP_OTHER
     }
-    if cp == 0x00AD || cp == 0x200C || cp == 0x200D || cp == 0x2060 || cp == 0xFEFF
-        || (cp >= 0x200E && cp <= 0x200F) || (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069)
-        || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xE0100 && cp <= 0xE01EF) || text_is_combining_mark(cp)
-    {
-        return CAP_IGNORE
-    }
-    // MidLetter / MidNumLet minus Chromium's removed ":" and "." forms
-    if cp == 0x00B7 || cp == 0x0387 || cp == 0x055F || cp == 0x05F4 || cp == 0x2018 || cp == 0x2019
-        || cp == 0x2024 || cp == 0x2027 || cp == 0xFE13 || cp == 0xFE52 || cp == 0xFF07
-    {
-        return CAP_MID_LETTER
-    }
-    if cp == 0x037E || cp == 0x0589 || cp == 0x060C || cp == 0x060D || cp == 0x066C || cp == 0x07F8
-        || cp == 0x2044 || cp == 0xFE10 || cp == 0xFE14 || cp == 0xFE50 || cp == 0xFE54 || cp == 0xFF0C || cp == 0xFF1B
-    {
-        return CAP_MID_NUM
-    }
-    if cp == 0x202F || cp == 0x203F || cp == 0x2040 || cp == 0x2054 || cp == 0xFE33 || cp == 0xFE34
-        || (cp >= 0xFE4D && cp <= 0xFE4F) || cp == 0xFF3F
-    {
-        return CAP_EXTEND_NUM_LET
-    }
+    if (cp >= 0xE0100 && cp <= 0xE01EF) || text_is_combining_mark(cp) { return CAP_IGNORE }
+    let sp = text_cp_packed_val(CAP_SPECIAL_RANGES, cp, 0u8)
+    if sp == 1u8 { return CAP_IGNORE }
+    if sp == 2u8 { return CAP_MID_LETTER }
+    if sp == 3u8 { return CAP_MID_NUM }
+    if sp == 4u8 { return CAP_EXTEND_NUM_LET }
     if text_cap_is_decimal_digit(cp) { return CAP_NUMERIC }
     if text_cap_is_ideographic(cp) { return CAP_OTHER }
     if std.text.is_alphabetic(ch) { return CAP_LETTER }
@@ -313,6 +306,7 @@ priv fn text_push_title_char(mut out: std.bytes.Bytes, ch: std.text.Char) {
     text_push_upper_char(mut out, ch, false)
 }
 
+@inline(never)
 priv fn text_is_turkic_lang(lang: str) -> bool {
     let t = std.text.ascii_lower_str(lang.trim())
     if t.len() < 2 {
@@ -323,7 +317,7 @@ priv fn text_is_turkic_lang(lang: str) -> bool {
     if !is_tr && !is_az {
         return false
     }
-    t.len() == 2 || t.byte(2) == 45 || t.byte(2) == 95 // '-' or '_'
+    t.len() == 2 || str_byte(t, 2) == 45 || str_byte(t, 2) == 95 // '-' or '_'
 }
 
 priv fn text_push_upper_char(mut out: std.bytes.Bytes, ch: std.text.Char, turkic: bool) {
@@ -370,7 +364,7 @@ pub fn transform_text_lang_state(text: str, transform: TextTransform, lang: str,
         // The state after a text depends only on its last two characters, so an ASCII tail
         // (no ignorable characters there) is enough and the rest is not decoded.
         let n = text.len()
-        if n >= 2u64 && text.byte(n - 1u64) < 128u8 && text.byte(n - 2u64) < 128u8 {
+        if n >= 2u64 && str_byte(text, n - 1u64) < 128u8 && str_byte(text, n - 2u64) < 128u8 {
             let tail: view str = text[n - 2u64..n]
             for ch in tail.chars() {
                 let _ = text_cap_feed(mut cap_state, ch)
@@ -582,98 +576,122 @@ priv const ARABIC_PROPS_0600: [u8; 256] = [
     64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 50u8, 50u8, 50u8, 48u8, 48u8, 50u8
 ]
 
-pub fn text_is_combining_mark(cp: u32) -> bool {
-    if cp >= 0x0600 && cp <= 0x06FF {
-        return (ARABIC_PROPS_0600[(cp - 0x0600).to_u64()] & 8u8) != 0u8
+// Sorted packed ranges `(lo << 8) | (hi - lo)` of world Mn combining marks outside 0x0600..0x06FF.
+priv const COMBINING_MARK_RANGES: [u32; 307] = [
+    0x0003006Fu32, 0x0005912Cu32, 0x0005BF00u32, 0x0005C101u32, 0x0005C401u32, 0x0005C700u32, 0x00071100u32, 0x0007301Au32,
+    0x0007A60Au32, 0x0007EB08u32, 0x0007FD00u32, 0x00081603u32, 0x00081B08u32, 0x00082502u32, 0x00082904u32, 0x00085902u32,
+    0x0008CA17u32, 0x0008E31Fu32, 0x00093A00u32, 0x00093C00u32, 0x00094107u32, 0x00094D00u32, 0x00095106u32, 0x00096201u32,
+    0x00098100u32, 0x0009BC00u32, 0x0009C103u32, 0x0009CD00u32, 0x0009E201u32, 0x0009FE00u32, 0x000A0101u32, 0x000A3C00u32,
+    0x000A4101u32, 0x000A4701u32, 0x000A4B02u32, 0x000A5100u32, 0x000A6201u32, 0x000A7001u32, 0x000A7500u32, 0x000A8101u32,
+    0x000ABC00u32, 0x000AC104u32, 0x000AC701u32, 0x000ACD00u32, 0x000AE201u32, 0x000AFA05u32, 0x000B0100u32, 0x000B3C00u32,
+    0x000B3F00u32, 0x000B4103u32, 0x000B4D00u32, 0x000B5501u32, 0x000B6201u32, 0x000B8200u32, 0x000BBC00u32, 0x000BC000u32,
+    0x000BCD00u32, 0x000BE201u32, 0x000C0000u32, 0x000C0400u32, 0x000C3C00u32, 0x000C3E02u32, 0x000C4602u32, 0x000C4A03u32,
+    0x000C5501u32, 0x000C6201u32, 0x000C8100u32, 0x000CBC00u32, 0x000CBF00u32, 0x000CC600u32, 0x000CCC01u32, 0x000CE201u32,
+    0x000D0001u32, 0x000D3B01u32, 0x000D4103u32, 0x000D4D00u32, 0x000D6201u32, 0x000DCA00u32, 0x000DD202u32, 0x000DD600u32,
+    0x000E3100u32, 0x000E3406u32, 0x000E4707u32, 0x000EB100u32, 0x000EB408u32, 0x000EC806u32, 0x000F1801u32, 0x000F3500u32,
+    0x000F3700u32, 0x000F3900u32, 0x000F710Du32, 0x000F8004u32, 0x000F8601u32, 0x000F8D2Fu32, 0x000FC600u32, 0x00102D03u32,
+    0x00103205u32, 0x00103901u32, 0x00103D01u32, 0x00105801u32, 0x00105E02u32, 0x00107103u32, 0x00108200u32, 0x00108501u32,
+    0x00108D00u32, 0x00109D00u32, 0x00135D02u32, 0x00171202u32, 0x00173201u32, 0x00175201u32, 0x00177201u32, 0x0017B401u32,
+    0x0017B706u32, 0x0017C600u32, 0x0017C90Au32, 0x0017DD00u32, 0x00180B02u32, 0x00180F00u32, 0x00188501u32, 0x0018A900u32,
+    0x00192002u32, 0x00192701u32, 0x00193200u32, 0x00193902u32, 0x001A1701u32, 0x001A1B00u32, 0x001A5600u32, 0x001A5806u32,
+    0x001A6000u32, 0x001A6200u32, 0x001A6507u32, 0x001A7309u32, 0x001A7F00u32, 0x001AB053u32, 0x001B3400u32, 0x001B3604u32,
+    0x001B3C00u32, 0x001B4200u32, 0x001B6B08u32, 0x001B8001u32, 0x001BA203u32, 0x001BA801u32, 0x001BAB02u32, 0x001BE600u32,
+    0x001BE801u32, 0x001BED00u32, 0x001BEF02u32, 0x001C2C07u32, 0x001C3601u32, 0x001CF400u32, 0x001CF801u32, 0x001DC03Fu32,
+    0x0020D02Fu32, 0x002CEF02u32, 0x002D7F00u32, 0x00A80200u32, 0x00A80600u32, 0x00A80B00u32, 0x00A82501u32, 0x00A82C00u32,
+    0x00A8C401u32, 0x00A8E011u32, 0x00A8FF00u32, 0x00A92607u32, 0x00A9470Au32, 0x00A98002u32, 0x00A9B300u32, 0x00A9B603u32,
+    0x00A9BC01u32, 0x00A9E500u32, 0x00AA2905u32, 0x00AA3101u32, 0x00AA3501u32, 0x00AA4300u32, 0x00AA4C00u32, 0x00AA7C00u32,
+    0x00AAB000u32, 0x00AAB202u32, 0x00AAB701u32, 0x00AABE01u32, 0x00AAC100u32, 0x00AAEC01u32, 0x00AAF600u32, 0x00ABE500u32,
+    0x00ABE800u32, 0x00ABED00u32, 0x00FE200Fu32, 0x010A010Eu32, 0x010A3807u32, 0x010AE501u32, 0x010D2403u32, 0x010D6904u32,
+    0x010EAB01u32, 0x010F460Au32, 0x010F8203u32, 0x01100100u32, 0x0110380Eu32, 0x01107000u32, 0x01107301u32, 0x01107F02u32,
+    0x0110B303u32, 0x0110B901u32, 0x0110C200u32, 0x01110002u32, 0x01112704u32, 0x01112D07u32, 0x01117300u32, 0x01118001u32,
+    0x0111B608u32, 0x0111C903u32, 0x0111CF00u32, 0x01122F02u32, 0x01123400u32, 0x01123601u32, 0x01123E00u32, 0x01124100u32,
+    0x0112DF00u32, 0x0112E307u32, 0x01130001u32, 0x01133B01u32, 0x01134000u32, 0x01136606u32, 0x01137004u32, 0x0113BB05u32,
+    0x0113CE00u32, 0x0113D000u32, 0x0113D200u32, 0x0113E101u32, 0x01143807u32, 0x01144202u32, 0x01144600u32, 0x01145E00u32,
+    0x0114B305u32, 0x0114BA00u32, 0x0114BF01u32, 0x0114C201u32, 0x0115B203u32, 0x0115BC01u32, 0x0115BF01u32, 0x0115DC01u32,
+    0x01163307u32, 0x01163D00u32, 0x01163F01u32, 0x0116AB00u32, 0x0116AD00u32, 0x0116B005u32, 0x0116B700u32, 0x01171D00u32,
+    0x01171F00u32, 0x01172203u32, 0x01172704u32, 0x01182F08u32, 0x01183901u32, 0x01193B01u32, 0x01193E00u32, 0x01194300u32,
+    0x0119D403u32, 0x0119DA01u32, 0x0119E000u32, 0x011A0109u32, 0x011A3305u32, 0x011A3B03u32, 0x011A4700u32, 0x011A5105u32,
+    0x011A5902u32, 0x011A8A0Cu32, 0x011A9801u32, 0x011B6000u32, 0x011B6202u32, 0x011B6600u32, 0x011C3006u32, 0x011C3805u32,
+    0x011C3F00u32, 0x011C9215u32, 0x011CAA06u32, 0x011CB201u32, 0x011CB501u32, 0x011D3105u32, 0x011D3A00u32, 0x011D3C01u32,
+    0x011D3F06u32, 0x011D4700u32, 0x011D9001u32, 0x011D9500u32, 0x011D9700u32, 0x011DF000u32, 0x011EF301u32, 0x011F0001u32,
+    0x011F3604u32, 0x011F4000u32, 0x011F4200u32, 0x011F5A00u32, 0x01344000u32, 0x0134470Eu32, 0x01611E0Bu32, 0x01612D02u32,
+    0x016AF004u32, 0x016B3006u32, 0x016F4F00u32, 0x016F8F03u32, 0x01BC9D01u32, 0x01E13006u32, 0x01E2AE00u32, 0x01E2EC03u32,
+    0x01E4EC03u32, 0x01E5EE01u32, 0x01E94406u32,
+]
+
+@inline(never)
+pub fn text_cp_in_packed_ranges(tbl: [u32], cp: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = tbl.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let e = tbl[mid]
+        let s = e >> 8
+        if cp < s { hi = mid }
+        else if cp > s + (e & 0xFFu32) { lo = mid + 1u64 }
+        else { return true }
     }
-    if cp < 0x0300 { return false }
-    (cp >= 0x08CA && cp <= 0x08FF && cp != 0x08E2) // Arabic Extended-A marks
-        || cp == 0x0711 || (cp >= 0x0730 && cp <= 0x074A) // Syriac superscript Alaph & vowel/diacritic marks
-        || (cp >= 0x0591 && cp <= 0x05BD) // Hebrew cantillation & niqqud marks
-        || cp == 0x05BF || cp == 0x05C1 || cp == 0x05C2 || cp == 0x05C4 || cp == 0x05C5 || cp == 0x05C7
-        || (cp >= 0x0900 && cp <= 0x0902) // Devanagari chandrabindu / anusvara
-        || cp == 0x093A || cp == 0x093C || cp == 0x094D // Devanagari nukta / virama
-        || (cp >= 0x0941 && cp <= 0x0948) // Devanagari non-spacing vowel signs
-        || (cp >= 0x0951 && cp <= 0x0957) || cp == 0x0962 || cp == 0x0963
-        || cp == 0x0E31 || (cp >= 0x0E34 && cp <= 0x0E3A) // Thai non-spacing vowel marks
-        || (cp >= 0x0E47 && cp <= 0x0E4E)                 // Thai tone & sign marks
-        || (cp >= 0x0300 && cp <= 0x036F) // Combining Diacritical Marks (Latin/Vietnamese/Greek)
-        || (cp >= 0x1AB0 && cp <= 0x1AFF)
-        || (cp >= 0x1DC0 && cp <= 0x1DFF)
-        || (cp >= 0x20D0 && cp <= 0x20FF)
-        || (cp >= 0xFE20 && cp <= 0xFE2F)
+    false
+}
+
+@inline(never)
+priv fn text_cp_packed_val(tbl: [u32], cp: u32, def_val: u8) -> u8 {
+    let lo: u64 = 0u64
+    let hi: u64 = tbl.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let e = tbl[mid]
+        let s = e >> 13
+        if cp < s { hi = mid }
+        else if cp > s + ((e >> 5) & 0xFFu32) { lo = mid + 1u64 }
+        else { return (e & 31u32).to_u8() }
+    }
+    def_val
+}
+
+pub fn text_is_combining_mark(cp: u32) -> bool {
+    if cp < 0x0300u32 { return false }
+    if cp <= 0x036Fu32 { return true }
+    if cp >= 0x0600u32 && cp <= 0x06FFu32 {
+        return (ARABIC_PROPS_0600[(cp - 0x0600u32).to_u64()] & 8u8) != 0u8
+    }
+    text_cp_in_packed_ranges(COMBINING_MARK_RANGES, cp)
+}
+
+priv const ARABIC_JOIN_RANGES: [u32; 115] = [
+    0x00E1E004u32, 0x00E20001u32, 0x00E24042u32, 0x00E2A081u32, 0x00E34062u32, 0x00E3C001u32, 0x00E3E102u32, 0x00E50001u32,
+    0x00E52002u32, 0x00E54001u32, 0x00E56002u32, 0x00E58001u32, 0x00E5A022u32, 0x00E5E001u32, 0x00E9A001u32, 0x00E9C142u32,
+    0x00EB2041u32, 0x00EB81C2u32, 0x00ED6021u32, 0x00EDA062u32, 0x00EE2001u32, 0x00EE4002u32, 0x00EE6021u32, 0x00EEA042u32,
+    0x00EF0021u32, 0x00EF40A2u32, 0x00F94402u32, 0x00FF4003u32, 0x01080001u32, 0x01082082u32, 0x0108C021u32, 0x01090002u32,
+    0x01092001u32, 0x01094122u32, 0x010A8001u32, 0x010AA002u32, 0x010AC041u32, 0x010C0002u32, 0x010C4062u32, 0x010CE001u32,
+    0x010D0002u32, 0x010D2021u32, 0x010E0241u32, 0x01106062u32, 0x01112082u32, 0x0111C001u32, 0x0111E002u32, 0x01140122u32,
+    0x01154041u32, 0x0115C001u32, 0x0115E022u32, 0x01162021u32, 0x011660A2u32, 0x01172001u32, 0x011741C2u32, 0x0300E002u32,
+    0x03014003u32, 0x03040B02u32, 0x0310A024u32, 0x0310E422u32, 0x03154002u32, 0x15080642u32, 0x21580082u32, 0x2158A001u32,
+    0x2158E001u32, 0x21592021u32, 0x2159A002u32, 0x2159C081u32, 0x215A6122u32, 0x215BA001u32, 0x215BC042u32, 0x215C2001u32,
+    0x215C8001u32, 0x215D6062u32, 0x215DE001u32, 0x21700002u32, 0x21702001u32, 0x21704002u32, 0x21706041u32, 0x2170C042u32,
+    0x21712001u32, 0x21714022u32, 0x21718001u32, 0x2171A002u32, 0x2171C021u32, 0x21720002u32, 0x21722001u32, 0x21752061u32,
+    0x2175A022u32, 0x21A00422u32, 0x21A44001u32, 0x21A46002u32, 0x21E60042u32, 0x21E66001u32, 0x21E68202u32, 0x21EA2042u32,
+    0x21EA8001u32, 0x21EE0062u32, 0x21EE8021u32, 0x21EEC162u32, 0x21F60002u32, 0x21F64022u32, 0x21F68041u32, 0x21F70002u32,
+    0x21F72021u32, 0x21F76022u32, 0x21F7A001u32, 0x21F7C022u32, 0x21F82002u32, 0x21F84021u32, 0x21F88002u32, 0x21F92001u32,
+    0x21F94022u32, 0x3D200862u32, 0x3D296004u32,
+]
+
+priv fn arabic_join_from_code(jt: u8) -> ArabicJoinType {
+    if jt == 2u8 { return ArabicJoinType.DualJoining }
+    if jt == 4u8 { return ArabicJoinType.Transparent }
+    if jt == 1u8 { return ArabicJoinType.RightJoining }
+    if jt == 3u8 { return ArabicJoinType.JoinCausing }
+    ArabicJoinType.NonJoining
 }
 
 pub fn arabic_join_type(cp: u32) -> ArabicJoinType {
     if cp >= 0x0600 && cp <= 0x06FF {
-        let jt = ARABIC_PROPS_0600[(cp - 0x0600).to_u64()] & 7u8
-        if jt == 2u8 { return ArabicJoinType.DualJoining }
-        if jt == 4u8 { return ArabicJoinType.Transparent }
-        if jt == 1u8 { return ArabicJoinType.RightJoining }
-        if jt == 3u8 { return ArabicJoinType.JoinCausing }
-        return ArabicJoinType.NonJoining
+        return arabic_join_from_code(ARABIC_PROPS_0600[(cp - 0x0600).to_u64()] & 7u8)
     }
-    if cp == 0x200D {
-        return ArabicJoinType.JoinCausing
-    }
-    if cp == 0x200B || cp == 0x200C {
-        return ArabicJoinType.NonJoining
-    }
-    if text_is_combining_mark(cp) || is_format_ignorable_cp(cp) {
-        return ArabicJoinType.Transparent
-    }
-    // Syriac (U+0700..U+074F, Unicode ArabicShaping.txt)
-    if cp >= 0x0700 && cp <= 0x074F {
-        if cp == 0x070F {
-            return ArabicJoinType.Transparent // Syriac Abbreviation Mark
-        }
-        if cp < 0x0710 || (cp >= 0x0730 && cp <= 0x074C) {
-            return ArabicJoinType.NonJoining
-        }
-        if cp == 0x0710 // Alaph
-            || cp == 0x0715 || cp == 0x0716 // Dalath, Dotless Dalath Rish
-            || cp == 0x0717 || cp == 0x0718 || cp == 0x0719 // He, Waw, Zain
-            || cp == 0x071E // Yudh He
-            || cp == 0x0728 || cp == 0x072A || cp == 0x072C || cp == 0x072F // Sadhe, Rish, Taw, Persian Dhalath
-            || cp == 0x074D // Sogdian Zhain
-        {
-            return ArabicJoinType.RightJoining
-        }
-        return ArabicJoinType.DualJoining
-    }
-    // Arabic Supplement (U+0750..U+077F)
-    if cp >= 0x0750 && cp <= 0x077F {
-        if (cp >= 0x0759 && cp <= 0x075B)
-            || cp == 0x076B || cp == 0x076C
-            || cp == 0x0771
-            || cp == 0x0773 || cp == 0x0774
-            || cp == 0x0778 || cp == 0x0779
-        {
-            return ArabicJoinType.RightJoining
-        }
-        return ArabicJoinType.DualJoining
-    }
-    // Syriac Supplement (U+0860..U+086A, Malayalam Garshuni)
-    if cp >= 0x0860 && cp <= 0x086A {
-        if cp == 0x0861 || cp == 0x0866 {
-            return ArabicJoinType.NonJoining
-        }
-        if cp == 0x0867 || cp == 0x0869 || cp == 0x086A {
-            return ArabicJoinType.RightJoining
-        }
-        return ArabicJoinType.DualJoining
-    }
-    // Arabic Extended-A (U+08A0..U+08C8; U+08AD & U+08C9 are NonJoining; U+08CA..U+08D2 are marks)
-    if cp >= 0x08A0 && cp <= 0x08C8 {
-        if cp == 0x08AD {
-            return ArabicJoinType.NonJoining
-        }
-        if cp == 0x08AA || cp == 0x08AB || cp == 0x08AC || cp == 0x08AE || cp == 0x08B1 || cp == 0x08B2 || cp == 0x08B9 {
-            return ArabicJoinType.RightJoining
-        }
-        return ArabicJoinType.DualJoining
-    }
-    ArabicJoinType.NonJoining
+    if cp == 0x200D { return ArabicJoinType.JoinCausing }
+    if cp == 0x200B || cp == 0x200C { return ArabicJoinType.NonJoining }
+    if text_is_combining_mark(cp) || is_format_ignorable_cp(cp) { return ArabicJoinType.Transparent }
+    arabic_join_from_code(text_cp_packed_val(ARABIC_JOIN_RANGES, cp, 0u8))
 }
 
 // Compute contextual Arabic/Syriac joining forms (Isol / Init / Medi / Fina / Med2 / Fin2 / Fin3)
@@ -727,20 +745,26 @@ pub fn arabic_compute_forms(cps: [u32]) -> Vec<ArabicForm> {
         } else if jt == ArabicJoinType.RightJoining {
             forms[i] = if prev_left[i] { ArabicForm.Fina } else { ArabicForm.Isol }
         } else if jt == ArabicJoinType.DualJoining {
-            forms[i] = if prev_left[i] && cur_right {
-                ArabicForm.Medi
-            } else if prev_left[i] {
-                ArabicForm.Fina
-            } else if cur_right {
-                ArabicForm.Init
+            let is_left_only = cps[i] == 0xA872u32 || cps[i] == 0x10ACDu32 || cps[i] == 0x10AD7u32 || cps[i] == 0x10D00u32 || cps[i] == 0x10FCBu32
+            if is_left_only {
+                forms[i] = if cur_right { ArabicForm.Init } else { ArabicForm.Isol }
             } else {
-                ArabicForm.Isol
+                forms[i] = if prev_left[i] && cur_right {
+                    ArabicForm.Medi
+                } else if prev_left[i] {
+                    ArabicForm.Fina
+                } else if cur_right {
+                    ArabicForm.Init
+                } else {
+                    ArabicForm.Isol
+                }
             }
         }
         if jt != ArabicJoinType.Transparent {
-            cur_right = jt == ArabicJoinType.RightJoining
+            let is_left_only = cps[i] == 0xA872u32 || cps[i] == 0x10ACDu32 || cps[i] == 0x10AD7u32 || cps[i] == 0x10D00u32 || cps[i] == 0x10FCBu32
+            cur_right = !is_left_only && (jt == ArabicJoinType.RightJoining
                 || jt == ArabicJoinType.DualJoining
-                || jt == ArabicJoinType.JoinCausing
+                || jt == ArabicJoinType.JoinCausing)
         }
     }
     forms
@@ -779,9 +803,11 @@ pub fn arabic_presentation_form(cp: u32, form: ArabicForm) -> u32 {
     }
     // Compact Persian / Urdu Presentation Forms-A
     match cp {
-        0x067E => 0xFB56u32 + off, 0x0686 => 0xFB7Au32 + off, 0x0698 => 0xFB8Au32 + r_off
-        0x06A9 => 0xFB8Eu32 + off, 0x06AF => 0xFB92u32 + off, 0x06C1 => 0xFBA6u32 + off
-        0x06CC => 0xFBFCu32 + off, 0x06D2 => 0xFBAEu32 + r_off, _ => cp
+        0x0679 => 0xFB66u32 + off, 0x067E => 0xFB56u32 + off, 0x0686 => 0xFB7Au32 + off
+        0x0688 => 0xFB88u32 + r_off, 0x0691 => 0xFB8Cu32 + r_off, 0x0698 => 0xFB8Au32 + r_off
+        0x06A9 => 0xFB8Eu32 + off, 0x06AF => 0xFB92u32 + off, 0x06BA => 0xFB9Eu32 + r_off
+        0x06BE => 0xFBAAu32 + off, 0x06C1 => 0xFBA6u32 + off, 0x06CC => 0xFBFCu32 + off
+        0x06D2 => 0xFBAEu32 + r_off, 0x06D3 => 0xFBB0u32 + r_off, _ => cp
     }
 }
 
@@ -800,9 +826,11 @@ pub fn arabic_lam_alef_form(alef_cp: u32, lam_joins_prev: bool) -> Option<u32> {
 pub fn text_is_rtl_cp(cp: u32) -> bool {
     (cp >= 0x0590 && cp <= 0x05FF)       // Hebrew
         || (cp >= 0x0600 && cp <= 0x06FF) // Arabic
-        || (cp >= 0x0700 && cp <= 0x08FF) // Syriac / Thaana / NKo / Arabic Extended
-        || (cp >= 0xFB50 && cp <= 0xFDFF) // Arabic Presentation Forms-A
+        || (cp >= 0x0700 && cp <= 0x08FF) // Syriac / Thaana / N'Ko / Samaritan / Mandaic / Arabic Extended
+        || (cp >= 0xFB1D && cp <= 0xFDFF) // Hebrew & Arabic Presentation Forms-A
         || (cp >= 0xFE70 && cp <= 0xFEFF) // Arabic Presentation Forms-B
+        || (cp >= 0x10800 && cp <= 0x10FFF) // Phoenician, Imperial Aramaic, Kharoshthi, Avestan, Old Turkic, Hanifi Rohingya, Sogdian, ...
+        || (cp >= 0x1E800 && cp <= 0x1EFFF) // Adlam, Mende Kikakui, Arabic Math
 }
 
 priv fn text_is_arabic_digit(cp: u32) -> bool {
@@ -828,7 +856,7 @@ pub fn text_mirror_rtl_cp(cp: u32) -> u32 {
 
 pub fn text_has_bidi_controls(text: str) -> bool {
     let has_hi = for i in 0..text.len() {
-        if text.byte(i) >= 0xD8u8 { break true }
+        if str_byte(text, i) >= 0xD8u8 { break true }
     } else { false }
     if !has_hi { return false }
     for ch in text.chars() {
@@ -846,7 +874,7 @@ pub fn text_has_bidi_controls(text: str) -> bool {
 pub fn text_has_rtl_chars(text: str) -> bool {
     // Fast ASCII/Latin-1 check: UTF-8 RTL codepoints (>= U+0590) always have lead byte >= 0xD6
     let has_hi = for i in 0..text.len() {
-        if text.byte(i) >= 0xD6u8 {
+        if str_byte(text, i) >= 0xD6u8 {
             break true
         }
     } else {
@@ -866,7 +894,7 @@ pub fn text_has_rtl_chars(text: str) -> bool {
 
 pub fn text_has_arabic_chars(text: str) -> bool {
     let has_hi = for i in 0..text.len() {
-        if text.byte(i) >= 0xD8u8 {
+        if str_byte(text, i) >= 0xD8u8 {
             break true
         }
     } else {
@@ -893,68 +921,30 @@ pub fn text_has_arabic_chars(text: str) -> bool {
 // 0=ON, 1=L, 2=R, 3=AL, 4=EN, 5=AN, 6=ES, 7=ET, 8=CS, 9=NSM,
 // 10=BN, 11=WS, 12=LRE, 13=RLE, 14=PDF, 15=LRO, 16=RLO,
 // 17=LRI, 18=RLI, 19=FSI, 20=PDI, 21=B, 22=S
+priv const BIDI_CLASS_RANGES: [u32; 83] = [
+    0x0000010Au32, 0x00012016u32, 0x00014015u32, 0x00016016u32, 0x0001800Bu32, 0x0001A015u32, 0x0001C1AAu32, 0x00038055u32,
+    0x0003E016u32, 0x0004000Bu32, 0x00042020u32, 0x00046047u32, 0x0004C080u32, 0x00056006u32, 0x00058008u32, 0x0005A006u32,
+    0x0005C028u32, 0x00060124u32, 0x00074008u32, 0x000760A0u32, 0x000B60A0u32, 0x000F6060u32, 0x000FE0AAu32, 0x0010A015u32,
+    0x0010C32Au32, 0x00140008u32, 0x00142000u32, 0x00144067u32, 0x0014C0C0u32, 0x0015A00Au32, 0x0015C020u32, 0x00160027u32,
+    0x00164024u32, 0x00168080u32, 0x00172004u32, 0x001740A0u32, 0x001AE000u32, 0x001EE000u32, 0x0069E009u32, 0x00B20DE2u32,
+    0x00E017E3u32, 0x00F813E2u32, 0x010C1023u32, 0x011C4005u32, 0x011C6383u32, 0x02D0000Bu32, 0x0400014Bu32, 0x0401604Au32,
+    0x0401E002u32, 0x040202E0u32, 0x0405000Bu32, 0x04052015u32, 0x0405400Cu32, 0x0405600Du32, 0x0405800Eu32, 0x0405A00Fu32,
+    0x0405C010u32, 0x0405E5E0u32, 0x040BE00Bu32, 0x040C008Au32, 0x040CA000u32, 0x040CC011u32, 0x040CE012u32, 0x040D0013u32,
+    0x040D2014u32, 0x040D46A0u32, 0x041405E7u32, 0x041A05E0u32, 0x0600000Bu32, 0x060027C0u32, 0x1F63A642u32, 0x1FC001E9u32,
+    0x1FCE11C3u32, 0x1FDFE00Au32, 0x1FE02140u32, 0x1FE18008u32, 0x1FE1A000u32, 0x1FE1C028u32, 0x1FE34008u32, 0x1FE360A0u32,
+    0x1FE760A0u32, 0x1FEB6140u32, 0x1FFF8000u32,
+]
+
 priv fn bidi_char_class(cp: u32) -> u8 {
     if cp >= 0x0600 && cp <= 0x06FF {
         return ARABIC_PROPS_0600[(cp - 0x0600).to_u64()] >> 4u8
     }
-    if cp == 0x200Eu32 { return 1u8 }
-    if cp == 0x200Fu32 { return 2u8 }
-    if cp == 0x061Cu32 { return 3u8 }
-    if cp >= 0x202Au32 && cp <= 0x202Eu32 { return (12u32 + (cp - 0x202Au32)).to_u8() }
-    if cp >= 0x2066u32 && cp <= 0x2069u32 { return (17u32 + (cp - 0x2066u32)).to_u8() }
-    if cp == 10 || cp == 13 || (cp >= 28 && cp <= 30) || cp == 0x0085u32 || cp == 0x2029u32 { return 21u8 }
-    if cp == 9 || cp == 11 || cp == 31 { return 22u8 }
-    if cp == 32 || cp == 12 || cp == 0x1680u32 || (cp >= 0x2000u32 && cp <= 0x200Au32)
-        || cp == 0x2028u32 || cp == 0x205Fu32 || cp == 0x3000u32
-    {
-        return 11u8
-    }
-    if cp <= 8 || (cp >= 14 && cp <= 27) || (cp >= 0x7F && cp <= 0x84) || (cp >= 0x86 && cp <= 0x9F)
-        || cp == 0x00ADu32 || (cp >= 0x200Bu32 && cp <= 0x200Du32)
-        || (cp >= 0x2060u32 && cp <= 0x2064u32) || cp == 0xFEFFu32
-    {
-        return 10u8
-    }
-    if text_is_combining_mark(cp) || cp == 0x034Fu32 || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32) { return 9u8 }
-    if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) { return 1u8 }
-    if (cp >= 48 && cp <= 57) || (cp >= 0x06F0 && cp <= 0x06F9)
-        || cp == 0x00B2 || cp == 0x00B3 || cp == 0x00B9
-    {
-        return 4u8
-    }
-    if cp == 43 || cp == 45 { return 6u8 } // + -
-    if cp == 44 || cp == 46 || cp == 47 || cp == 58 || cp == 0x00A0 || cp == 0x060C
-        || cp == 0xFF0C || cp == 0xFF0E || cp == 0xFF0F || cp == 0xFF1A
-    {
-        return 8u8
-    }
-    if cp == 37 || cp == 36 || cp == 35 || cp == 0x00A2 || cp == 0x00A3 || cp == 0x00A4 || cp == 0x00A5
-        || cp == 0x00B0 || cp == 0x00B1 || cp == 0x066A
-        || (cp >= 0x20A0 && cp <= 0x20CF)
-    {
-        return 7u8
-    }
-    if (cp >= 0x0660 && cp <= 0x0669) || cp == 0x066B || cp == 0x066C
-        || (cp >= 0x0600 && cp <= 0x0605) || cp == 0x06DD || cp == 0x08E2
-    {
-        return 5u8
-    }
-    if (cp >= 0x0590 && cp <= 0x05FF) || (cp >= 0x07C0 && cp <= 0x07FF) || (cp >= 0xFB1D && cp <= 0xFB4F) {
-        return 2u8
-    }
-    if (cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0700 && cp <= 0x08FF)
-        || (cp >= 0xFB50 && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFF)
-    {
-        return 3u8
-    }
-    if cp == 0xFFFCu32 || cp < 0x00C0 || (cp >= 0x2000 && cp <= 0x2BFF) || (cp >= 0x3000 && cp <= 0x303F)
-        || cp == 0x00D7 || cp == 0x00F7
-        || (cp >= 0xFF01 && cp <= 0xFF0F) || (cp >= 0xFF1A && cp <= 0xFF20)
-        || (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65)
-    {
-        return 0u8
-    }
-    1u8
+    if text_is_combining_mark(cp) { return 9u8 }
+    if (cp >= 0x10800 && cp <= 0x10CFF) || (cp >= 0x1E800 && cp <= 0x1E8FF) { return 2u8 }
+    if cp >= 0x10D30 && cp <= 0x10D39 { return 5u8 }
+    if (cp >= 0xFB50 && cp <= 0xFDFF) || (cp >= 0x10D00 && cp <= 0x10FFF) || (cp >= 0x1E900 && cp <= 0x1EFFF) { return 3u8 }
+    if cp >= 0x2100 && cp <= 0x2BFF { return 0u8 }
+    text_cp_packed_val(BIDI_CLASS_RANGES, cp, 1u8)
 }
 
 pub fn text_bidi_char_class(cp: u32) -> u8 {
@@ -1010,6 +1000,7 @@ priv fn bidi_is_x9(c: u8) -> bool {
     c == 10u8 || (c >= 12u8 && c <= 16u8)
 }
 
+@inline(never)
 priv fn bidi_first_strong_impl(cps: [u32], stop_on_pdi: bool) -> i8 {
     let iso_depth: u32 = 0
     for i in 0..cps.len() {
@@ -1576,7 +1567,7 @@ pub fn collapse_whitespace_tab(text: str, ws: WhiteSpace, tab_size: f64) -> str 
         let needs_work = false
         let prev_sp = false
         for i in 0..n {
-            let b = text.byte(i)
+            let b = str_byte(text, i)
             if b == 32u8 {
                 if prev_sp {
                     needs_work = true
@@ -1596,7 +1587,7 @@ pub fn collapse_whitespace_tab(text: str, ws: WhiteSpace, tab_size: f64) -> str 
         let out = std.bytes.Bytes.with_capacity(n)
         let prev_space = false
         for i in 0..n {
-            let b = text.byte(i)
+            let b = str_byte(text, i)
             if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 {
                 if !prev_space {
                     b_byte(mut out, 32u8)
@@ -1771,30 +1762,41 @@ priv fn text_count_spaces(cps: [u32], from: u64, to: u64) -> u64 {
     count
 }
 
-// UAX #14 CJK Ideographs / Kana / Hangul line-breaking
+// UAX #14 CJK Ideographs / Kana / Bopomofo / Hangul line-breaking (incl. zh-Hant Ext B-I)
 pub fn text_is_cjk_breakable(cp: u32) -> bool {
     if cp < 0x1100 { return false }
-    (cp >= 0x4E00 && cp <= 0x9FFF)       // CJK Unified Ideographs
+    (cp >= 0x4E00 && cp <= 0x9FFF)        // CJK Unified Ideographs
         || (cp >= 0x3400 && cp <= 0x4DBF) // CJK Ext A
-        || (cp >= 0x3000 && cp <= 0x30FF) // CJK Punctuation, Hiragana, Katakana
-        || (cp >= 0x31F0 && cp <= 0x31FF) // Katakana Phonetic Extensions
+        || (cp >= 0x20000 && cp <= 0x323AF) // CJK Ext B-I & Compat Supplement (zh-Hant)
+        || (cp >= 0x2E80 && cp <= 0x2FDF) // CJK Radicals & Kangxi Radicals
+        || (cp >= 0x3000 && cp <= 0x312F) // CJK Punctuation, Hiragana, Katakana, Bopomofo
+        || (cp >= 0x31A0 && cp <= 0x31FF) // Bopomofo Extended & Katakana Phonetic Extensions
         || (cp >= 0xAC00 && cp <= 0xD7AF) // Hangul Syllables
         || (cp >= 0x1100 && cp <= 0x11FF) // Hangul Jamo
         || (cp >= 0xF900 && cp <= 0xFAFF) // CJK Compatibility Ideographs
+        || (cp >= 0xFE30 && cp <= 0xFE4F) // CJK Compatibility Forms
         || (cp >= 0xFF01 && cp <= 0xFF9F) // Fullwidth Forms & Halfwidth Katakana
 }
 
+priv const KINSOKU_NO_START_RANGES: [u32; 30] = [
+    0x00201900u32, 0x00201D00u32, 0x00202501u32, 0x00300101u32, 0x00300500u32, 0x00300900u32, 0x00300B00u32, 0x00300D00u32,
+    0x00300F00u32, 0x00301100u32, 0x00301500u32, 0x00301700u32, 0x00301900u32, 0x00301B00u32, 0x00301E01u32, 0x0030FB00u32,
+    0x00FE5002u32, 0x00FE5403u32, 0x00FE5A00u32, 0x00FE5C00u32, 0x00FE5E00u32, 0x00FF0100u32, 0x00FF0900u32, 0x00FF0C00u32,
+    0x00FF0E00u32, 0x00FF1A01u32, 0x00FF1F00u32, 0x00FF3D00u32, 0x00FF5D00u32, 0x00FF6000u32,
+]
+
+priv const KINSOKU_NO_END_RANGES: [u32; 18] = [
+    0x000E4004u32, 0x000EC004u32, 0x00201800u32, 0x00201C00u32, 0x00300800u32, 0x00300A00u32, 0x00300C00u32, 0x00300E00u32,
+    0x00301000u32, 0x00301400u32, 0x00301600u32, 0x00301800u32, 0x00301A00u32, 0x00301D00u32, 0x00FF0800u32, 0x00FF3B00u32,
+    0x00FF5B00u32, 0x00FF5F00u32,
+]
+
 pub fn text_is_kinsoku_no_start(cp: u32) -> bool {
-    cp == 0x3001 || cp == 0x3002 // 、 。
-        || cp == 0xFF0C || cp == 0xFF0E || cp == 0xFF01 || cp == 0xFF1F // ， ． ！ ？
-        || cp == 0xFF1A || cp == 0xFF1B || cp == 0xFF09                 // ： ； ）
-        || cp == 0x3009 || cp == 0x300B || cp == 0x300D || cp == 0x300F // 〉 》 」 』
-        || cp == 0x3011 || cp == 0x3015 || cp == 0x30FB                 // 】 〕 ・
+    text_cp_in_packed_ranges(KINSOKU_NO_START_RANGES, cp)
 }
 
 pub fn text_is_kinsoku_no_end(cp: u32) -> bool {
-    (cp >= 0x0E40 && cp <= 0x0E44) // Thai leading vowels never break AFTER
-        || cp == 0xFF08 || cp == 0x3008 || cp == 0x300A || cp == 0x300C || cp == 0x300E || cp == 0x3010 || cp == 0x3014
+    text_cp_in_packed_ranges(KINSOKU_NO_END_RANGES, cp)
 }
 
 priv fn text_is_break_after(cp: u32) -> bool {
@@ -1834,9 +1836,15 @@ priv fn text_emit_line(
             e -= 1
         }
     }
-    let w = text_measure_slice(
-        reg, font_id, cps, s, e, font_size, style.letter_spacing, style.word_spacing, style.ligatures, style.numeric, append_hyphen
-    )
+    let line_text = text_encode_range(cps, s, e, append_hyphen)
+    let w = if reg.text_needs_calt(font_id, line_text, style.ligatures.calt_enabled(style.letter_spacing)) {
+        reg.measure_text(font_id, line_text, font_size, style.letter_spacing, style.ligatures, style.numeric)
+            + text_count_spaces(cps, s, e).to_f64() * style.word_spacing
+    } else {
+        text_measure_slice(
+            reg, font_id, cps, s, e, font_size, style.letter_spacing, style.word_spacing, style.ligatures, style.numeric, append_hyphen
+        )
+    }
     let ws_extra = style.word_spacing
     if style.text_align == TextAlign.Justify && !is_last && !hard_break && avail_width > 0.0 {
         let spaces = text_count_spaces(cps, s, e)
@@ -1850,7 +1858,7 @@ priv fn text_emit_line(
         }
     }
     lines.push(WrappedLine {
-        text: text_encode_range(cps, s, e, append_hyphen)
+        text: line_text
         width: w
         word_spacing: ws_extra
         is_last
@@ -1908,6 +1916,9 @@ priv fn text_wrap_paragraph(
     let pos = start
     let first_line = is_first_line_global
     let allow_liga = style.ligatures.enabled(style.letter_spacing)
+    let use_calt = font_id >= 14
+        && style.ligatures.calt_enabled(style.letter_spacing)
+        && reg.text_needs_calt(font_id, text_encode_range(cps, start, end, false), true)
     let hyphen_w: f64 = -1.0
 
     while pos < end {
@@ -1924,6 +1935,7 @@ priv fn text_wrap_paragraph(
         let avail = if max_width > indent { max_width - indent } else { max_width }
         let line_start = pos
         let cur_w: f64 = 0.0
+        let space_count: u64 = 0
         let last_break_pos = line_start
         let last_break_is_shy = false
         let broke_at_shy = false
@@ -1936,10 +1948,19 @@ priv fn text_wrap_paragraph(
                 if !style.hyphens_none && prev_cp != 0u32 && prev_cp != 32u32 && prev_cp != 45u32
                     && i + 1 < end && cps[i + 1] != 32u32 && cps[i + 1] != 0x00ADu32 && cps[i + 1] != 0x2060u32
                 {
-                    if hyphen_w < 0.0 {
-                        hyphen_w = reg.measure_codepoint(font_id, 45u32, font_size, allow_liga, style.numeric) + style.letter_spacing
+                    let shy_w = if use_calt {
+                        reg.measure_text(
+                            font_id,
+                            text_encode_range(cps, line_start, i, true),
+                            font_size, style.letter_spacing, style.ligatures, style.numeric,
+                        ) + space_count.to_f64() * style.word_spacing
+                    } else {
+                        if hyphen_w < 0.0 {
+                            hyphen_w = reg.measure_codepoint(font_id, 45u32, font_size, allow_liga, style.numeric) + style.letter_spacing
+                        }
+                        cur_w + hyphen_w
                     }
-                    if text_line_fits(cur_w + hyphen_w, avail) || last_break_pos == line_start {
+                    if text_line_fits(shy_w, avail) || last_break_pos == line_start {
                         last_break_pos = i + 1
                         last_break_is_shy = true
                     }
@@ -1959,17 +1980,54 @@ priv fn text_wrap_paragraph(
                 i += 1
                 continue
             }
-            let step: f64 = reg.measure_codepoint(font_id, cp, font_size, allow_liga, style.numeric) + style.letter_spacing
-            if cp == 32u32 {
-                step += style.word_spacing
-            }
-            if prev_cp != 0u32 {
-                step += reg.measure_pair_adjust(font_id, prev_cp, cp, font_size, allow_liga, style.numeric)
+            let cand_w: f64 = if use_calt {
+                let next_spaces = if cp == 32u32 { space_count + 1 } else { space_count }
+                reg.measure_text(
+                    font_id,
+                    text_encode_range(cps, line_start, i + 1, false),
+                    font_size, style.letter_spacing, style.ligatures, style.numeric,
+                ) + next_spaces.to_f64() * style.word_spacing
+            } else {
+                let step: f64 = reg.measure_codepoint(font_id, cp, font_size, allow_liga, style.numeric) + style.letter_spacing
+                if cp == 32u32 {
+                    step += style.word_spacing
+                }
+                if prev_cp != 0u32 {
+                    step += reg.measure_pair_adjust(font_id, prev_cp, cp, font_size, allow_liga, style.numeric)
+                }
+                cur_w + step
             }
 
-            if !text_line_fits(cur_w + step, avail) && prev_cp != 0u32 {
+            if !text_line_fits(cand_w, avail) && prev_cp != 0u32 {
                 if cp == 32u32 && !preserve_ws {
                     break
+                }
+                if use_calt && !style.word_break_all {
+                    // Narrowing calt ligatures (e.g. "abc" or "(1)") can shrink when the word finishes;
+                    // check up to the end of the current word before breaking mid-ligature.
+                    let w_end = i + 1
+                    while w_end < end && cps[w_end] != 32u32 && cps[w_end] != 0x00ADu32 && cps[w_end] != 0x200Bu32
+                        && !text_is_break_after(cps[w_end - 1])
+                    {
+                        w_end += 1
+                    }
+                    if w_end > i + 1 {
+                        let full_w = reg.measure_text(
+                            font_id,
+                            text_encode_range(cps, line_start, w_end, false),
+                            font_size, style.letter_spacing, style.ligatures, style.numeric,
+                        ) + space_count.to_f64() * style.word_spacing
+                        if text_line_fits(full_w, avail) {
+                            cur_w = full_w
+                            prev_cp = cps[w_end - 1]
+                            i = w_end
+                            if i < end && cps[i] != 0x2060u32 && !text_is_combining_mark(cps[i]) && text_is_break_after(prev_cp) {
+                                last_break_pos = i
+                                last_break_is_shy = false
+                            }
+                            continue
+                        }
+                    }
                 }
                 if style.word_break_all {
                     break
@@ -1982,7 +2040,10 @@ priv fn text_wrap_paragraph(
                 break
             }
 
-            cur_w += step
+            cur_w = cand_w
+            if cp == 32u32 {
+                space_count += 1
+            }
             prev_cp = cp
             i += 1
 
@@ -2127,7 +2188,7 @@ priv const COUNTER_KATA: str = "アイウエオカキクケコサシスセソタ
 priv fn counter_push_chunk(mut out: std.bytes.Bytes, table: str, idx: u64, width: u64) {
     let off = idx * width
     for k in 0..width {
-        b_byte(mut out, table.byte(off + k))
+        b_byte(mut out, str_byte(table, off + k))
     }
 }
 
@@ -2146,8 +2207,8 @@ priv fn text_format_roman_bare(index: u32, upper: bool) -> str {
     for i in 0u64..13u64 {
         let v = ROMAN_VALS[i].to_u32()
         while n >= v {
-            let b0 = ROMAN_SYMS.byte(i * 2u64)
-            let b1 = ROMAN_SYMS.byte(i * 2u64 + 1u64)
+            let b0 = str_byte(ROMAN_SYMS, i * 2u64)
+            let b1 = str_byte(ROMAN_SYMS, i * 2u64 + 1u64)
             b_byte(mut out, b0 | case_mask)
             if b1 != 32u8 {
                 b_byte(mut out, b1 | case_mask)
@@ -2216,7 +2277,7 @@ pub fn format_counter_value(style_type: ListStyleType, index: i32) -> str {
             let s = std.text.show(index)
             let out = std.bytes.Bytes.new()
             for i in 0..s.len() {
-                let b = s.byte(i)
+                let b = str_byte(s, i)
                 if b == 45u8 {
                     b_byte(mut out, 45u8)
                 } else if b >= 48u8 && b <= 57u8 {
@@ -2296,6 +2357,7 @@ pub fn format_counter_value(style_type: ListStyleType, index: i32) -> str {
 }
 
 // Signed list marker formatter supporting ol[reversed], 0, and negative values (CSS Counter Styles L3)
+@inline(never)
 pub fn format_list_marker_signed(style_type: ListStyleType, index: i32) -> str {
     match style_type {
         ListStyleType.None => ""
@@ -2326,7 +2388,7 @@ pub fn hyphenate_word_en(word: str) -> Vec<u64> {
     let letters: Vec<u8> = Vec.with_capacity<u8>(n + 2u64)
     vpush_u8(mut letters, 46u8) // '.'
     for i in 0..n {
-        let b = word.byte(i)
+        let b = str_byte(word, i)
         if b >= 65u8 && b <= 90u8 {
             vpush_u8(mut letters, b + 32u8)
         } else if b >= 97u8 && b <= 122u8 {
@@ -2345,14 +2407,14 @@ pub fn hyphenate_word_en(word: str) -> Vec<u64> {
     let pat_vals: Vec<u8> = Vec.with_capacity<u8>(17u64)
     while ppos < plen {
         let pend = ppos
-        while pend < plen && HYPH_EN_PATTERNS.byte(pend) != 59u8 {
+        while pend < plen && str_byte(HYPH_EN_PATTERNS, pend) != 59u8 {
             pend = pend + 1u64
         }
         pat_chars.truncate(0u64)
         pat_vals.truncate(0u64)
         vpush_u8(mut pat_vals, 0u8)
         for k in ppos..pend {
-            let pb = HYPH_EN_PATTERNS.byte(k)
+            let pb = str_byte(HYPH_EN_PATTERNS, k)
             if pb >= 48u8 && pb <= 57u8 {
                 let last_vi = pat_vals.len() - 1u64
                 pat_vals[last_vi] = pb - 48u8
@@ -2407,6 +2469,7 @@ pub fn format_list_marker(style_type: ListStyleType, index: u32) -> str {
 // Text Decoration Lines (underline, line-through, overline, color/style/thickness)
 // ============================================================================
 
+@inline(never)
 priv fn text_push_decoration_cmd(
     mut cmds: Vec<DrawCommand>,
     x1: f64,

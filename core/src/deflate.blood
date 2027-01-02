@@ -242,6 +242,7 @@ pub fn inflate_raw(src: [u8]) -> Vec<u8> fails { PdfError } {
     inflate_raw_bounded(src, MAX_INFLATE_BYTES)?
 }
 
+@inline(never)
 pub fn inflate_raw_bounded(src: [u8], max_out: u64) -> Vec<u8> fails { PdfError } {
     let limit = if max_out < MAX_INFLATE_BYTES { max_out } else { MAX_INFLATE_BYTES }
     let r = LsbReader { pos: 0, end: src.len(), bit_buf: 0, bits: 0, eof_hit: false }
@@ -435,23 +436,43 @@ priv struct LsbBitWriter {
     bits: u32
 }
 
+@inline(never)
 priv fn lsb_write_buf(mut w: LsbBitWriter, mut buf: Vec<u8>, val: u32, nbits: u32) -> () {
     w.bit_buf = w.bit_buf | (val.to_u64() << w.bits.to_u64())
     w.bits += nbits
     if w.bits >= 32u32 {
-        let lo = w.bit_buf.to_u32()
-        buf.push((lo & 0xFFu32).to_u8())
-        buf.push(((lo >> 8u32) & 0xFFu32).to_u8())
-        buf.push(((lo >> 16u32) & 0xFFu32).to_u8())
-        buf.push(((lo >> 24u32) & 0xFFu32).to_u8())
+        deflate_push_u32_le(mut buf, w.bit_buf.to_u32())
         w.bit_buf = w.bit_buf >> 32u64
         w.bits -= 32u32
     }
 }
 
+@inline(never)
+priv fn deflate_push_u32_le(mut out: Vec<u8>, v: u32) -> () {
+    vpush_u8(mut out, (v & 0xFFu32).to_u8())
+    vpush_u8(mut out, ((v >> 8u32) & 0xFFu32).to_u8())
+    vpush_u8(mut out, ((v >> 16u32) & 0xFFu32).to_u8())
+    vpush_u8(mut out, ((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+@inline(never)
+priv fn deflate_push_u32_be(mut out: Vec<u8>, v: u32) -> () {
+    vpush_u8(mut out, ((v >> 24u32) & 0xFFu32).to_u8())
+    vpush_u8(mut out, ((v >> 16u32) & 0xFFu32).to_u8())
+    vpush_u8(mut out, ((v >> 8u32) & 0xFFu32).to_u8())
+    vpush_u8(mut out, (v & 0xFFu32).to_u8())
+}
+
+@inline(never)
+priv fn deflate_push_stored_len(mut out: Vec<u8>, blk: u64) -> () {
+    let len16 = blk.to_u32()
+    let nlen16 = len16 ^ 0xFFFFu32
+    deflate_push_u32_le(mut out, len16 | (nlen16 << 16u32))
+}
+
 priv fn lsb_flush_bytes(mut w: LsbBitWriter, mut buf: Vec<u8>) -> () {
     while w.bits >= 8u32 {
-        buf.push((w.bit_buf & 0xFFu64).to_u8())
+        vpush_u8(mut buf, (w.bit_buf & 0xFFu64).to_u8())
         w.bit_buf = w.bit_buf >> 8u64
         w.bits -= 8u32
     }
@@ -460,7 +481,7 @@ priv fn lsb_flush_bytes(mut w: LsbBitWriter, mut buf: Vec<u8>) -> () {
 priv fn lsb_flush_buf(mut w: LsbBitWriter, mut buf: Vec<u8>) -> () {
     lsb_flush_bytes(mut w, mut buf)
     if w.bits > 0u32 {
-        buf.push((w.bit_buf & 0xFFu64).to_u8())
+        vpush_u8(mut buf, (w.bit_buf & 0xFFu64).to_u8())
         w.bit_buf = 0u64
         w.bits = 0u32
     }
@@ -481,6 +502,7 @@ pub struct DeflateScratch {
     toks: Vec<u32> = []
 }
 
+@inline(never)
 pub fn DeflateScratch.new() -> DeflateScratch {
     DeflateScratch {
         head: []
@@ -562,26 +584,18 @@ priv fn deflate_stored_into(src: [u8], mut out: Vec<u8>) -> () {
     let pos: u64 = 0
     let n = src.len()
     if n == 0 {
-        out.push(0x01)
-        out.push(0x00)
-        out.push(0x00)
-        out.push(0xFF)
-        out.push(0xFF)
+        vpush_u8(mut out, 0x01u8)
+        deflate_push_stored_len(mut out, 0u64)
         return
     }
     while pos < n {
         let rem = n - pos
         let blk = if rem > 65535 { 65535u64 } else { rem }
         let is_final: u8 = if pos + blk >= n { 1u8 } else { 0u8 }
-        out.push(is_final)
-        let len16 = blk.to_u32()
-        let nlen16 = len16 ^ 0xFFFFu32
-        out.push((len16 & 0xFF).to_u8())
-        out.push(((len16 >> 8) & 0xFF).to_u8())
-        out.push((nlen16 & 0xFF).to_u8())
-        out.push(((nlen16 >> 8) & 0xFF).to_u8())
+        vpush_u8(mut out, is_final)
+        deflate_push_stored_len(mut out, blk)
         for i in 0..blk {
-            out.push(src[pos + i])
+            vpush_u8(mut out, src[pos + i])
         }
         pos += blk
     }
@@ -994,33 +1008,33 @@ priv fn huff_rle_lengths(seq: [u8], mut syms: Vec<u8>, mut extras: Vec<u8>) {
             let left = run
             while left >= 11 {
                 let r = if left > 138 { 138u64 } else { left }
-                syms.push(18u8)
-                extras.push((r - 11).to_u8())
+                vpush_u8(mut syms, 18u8)
+                vpush_u8(mut extras, (r - 11).to_u8())
                 left -= r
             }
             if left >= 3 {
-                syms.push(17u8)
-                extras.push((left - 3).to_u8())
+                vpush_u8(mut syms, 17u8)
+                vpush_u8(mut extras, (left - 3).to_u8())
                 left = 0
             }
             while left > 0 {
-                syms.push(0u8)
-                extras.push(0u8)
+                vpush_u8(mut syms, 0u8)
+                vpush_u8(mut extras, 0u8)
                 left -= 1
             }
         } else {
-            syms.push(cur)
-            extras.push(0u8)
+            vpush_u8(mut syms, cur)
+            vpush_u8(mut extras, 0u8)
             let left = run - 1
             while left >= 3 {
                 let r = if left > 6 { 6u64 } else { left }
-                syms.push(16u8)
-                extras.push((r - 3).to_u8())
+                vpush_u8(mut syms, 16u8)
+                vpush_u8(mut extras, (r - 3).to_u8())
                 left -= r
             }
             while left > 0 {
-                syms.push(cur)
-                extras.push(0u8)
+                vpush_u8(mut syms, cur)
+                vpush_u8(mut extras, 0u8)
                 left -= 1
             }
         }
@@ -1146,10 +1160,7 @@ priv fn deflate_block_u16(
                 bits += le
             }
             if bits >= 32u32 {
-                out.push((bbuf & 0xFFu64).to_u8())
-                out.push(((bbuf >> 8u64) & 0xFFu64).to_u8())
-                out.push(((bbuf >> 16u64) & 0xFFu64).to_u8())
-                out.push(((bbuf >> 24u64) & 0xFFu64).to_u8())
+                deflate_push_u32_le(mut out, bbuf.to_u32())
                 bbuf = bbuf >> 32u64
                 bits -= 32u32
             }
@@ -1166,10 +1177,7 @@ priv fn deflate_block_u16(
             bits += lit_l[t.to_u64()].to_u32()
         }
         if bits >= 32u32 {
-            out.push((bbuf & 0xFFu64).to_u8())
-            out.push(((bbuf >> 8u64) & 0xFFu64).to_u8())
-            out.push(((bbuf >> 16u64) & 0xFFu64).to_u8())
-            out.push(((bbuf >> 24u64) & 0xFFu64).to_u8())
+            deflate_push_u32_le(mut out, bbuf.to_u32())
             bbuf = bbuf >> 32u64
             bits -= 32u32
         }
@@ -1206,11 +1214,12 @@ priv fn deflate_emit_tokens_fixed(is_final: bool, mut w: LsbBitWriter, mut scrat
     scratch.toks = move toks
 }
 
+@inline(never)
 priv fn deflate_raw_into(src: [u8], mut scratch: DeflateScratch, mut out: Vec<u8>) -> () {
     let n = src.len()
     if n == 0 {
-        out.push(0x03u8)
-        out.push(0x00u8)
+        vpush_u8(mut out, 0x03u8)
+        vpush_u8(mut out, 0x00u8)
         return
     }
     if n < 8 {
@@ -1248,15 +1257,12 @@ pub fn deflate_raw(src: [u8]) -> Vec<u8> {
 pub fn zlib_compress_into_scratch(src: [u8], fast_hdr: bool, mut scratch: DeflateScratch) -> () {
     scratch.work.truncate(0u64)
     // Zlib header: CMF = 0x78 (Deflate, 32K window), FLG = 0x9C (default) or 0x01 (fastest, valid FCHECK)
-    scratch.work.push(0x78u8)
-    scratch.work.push(if fast_hdr { 0x01u8 } else { 0x9Cu8 })
+    vpush_u8(mut scratch.work, 0x78u8)
+    vpush_u8(mut scratch.work, if fast_hdr { 0x01u8 } else { 0x9Cu8 })
     let work_buf = std.mem.take(mut scratch.work)
     deflate_raw_into(src, mut scratch, mut work_buf)
     let checksum = adler32(src)
-    work_buf.push(((checksum >> 24) & 0xFF).to_u8())
-    work_buf.push(((checksum >> 16) & 0xFF).to_u8())
-    work_buf.push(((checksum >> 8) & 0xFF).to_u8())
-    work_buf.push((checksum & 0xFF).to_u8())
+    deflate_push_u32_be(mut work_buf, checksum)
     scratch.work = move work_buf
 }
 
@@ -1300,8 +1306,8 @@ pub fn PartialZlibState.none() -> PartialZlibState {
 // can later be appended directly into the SAME single PDF /Contents stream with zero decompression!
 pub fn zlib_compress_open(src: [u8], mut scratch: DeflateScratch) -> (Vec<u8>, PartialZlibState) {
     scratch.work.truncate(0u64)
-    scratch.work.push(0x78u8)
-    scratch.work.push(0x9Cu8)
+    vpush_u8(mut scratch.work, 0x78u8)
+    vpush_u8(mut scratch.work, 0x9Cu8)
     let work_buf = std.mem.take(mut scratch.work)
     let w = LsbBitWriter { bit_buf: 0u64, bits: 0u32 }
     let n = src.len()
@@ -1315,15 +1321,10 @@ pub fn zlib_compress_open(src: [u8], mut scratch: DeflateScratch) -> (Vec<u8>, P
         }
         lsb_flush_bytes(mut w, mut work_buf)
     } else if n > 0u64 {
-        work_buf.push(0x00u8) // BFINAL=0, BTYPE=00
-        let len16 = n.to_u32()
-        let nlen16 = len16 ^ 0xFFFFu32
-        work_buf.push((len16 & 0xFF).to_u8())
-        work_buf.push(((len16 >> 8) & 0xFF).to_u8())
-        work_buf.push((nlen16 & 0xFF).to_u8())
-        work_buf.push(((nlen16 >> 8) & 0xFF).to_u8())
+        vpush_u8(mut work_buf, 0x00u8) // BFINAL=0, BTYPE=00
+        deflate_push_stored_len(mut work_buf, n)
         for i in 0..n {
-            work_buf.push(src[i])
+            vpush_u8(mut work_buf, src[i])
         }
     }
     let (s1, s2) = adler32_update(1u32, 0u32, src)
@@ -1352,24 +1353,16 @@ pub fn zlib_compress_finish_append(mut stream: Vec<u8>, state: PartialZlibState,
             let is_fin: u32 = if pos + blk >= n { 1u32 } else { 0u32 }
             lsb_write_buf(mut w, mut stream, is_fin, 3u32) // BFINAL + BTYPE=00 stored
             lsb_flush_buf(mut w, mut stream)
-            let len16 = blk.to_u32()
-            let nlen16 = len16 ^ 0xFFFFu32
-            stream.push((len16 & 0xFF).to_u8())
-            stream.push(((len16 >> 8) & 0xFF).to_u8())
-            stream.push((nlen16 & 0xFF).to_u8())
-            stream.push(((nlen16 >> 8) & 0xFF).to_u8())
+            deflate_push_stored_len(mut stream, blk)
             for i in 0..blk {
-                stream.push(tail[pos + i])
+                vpush_u8(mut stream, tail[pos + i])
             }
             pos += blk
         }
     }
     let (s1, s2) = adler32_update(state.adler_s1, state.adler_s2, tail)
     let checksum = (s2 << 16) | s1
-    stream.push(((checksum >> 24) & 0xFF).to_u8())
-    stream.push(((checksum >> 16) & 0xFF).to_u8())
-    stream.push(((checksum >> 8) & 0xFF).to_u8())
-    stream.push((checksum & 0xFF).to_u8())
+    deflate_push_u32_be(mut stream, checksum)
 }
 
 pub fn zlib_compress(src: [u8]) -> Vec<u8> {

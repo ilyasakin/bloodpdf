@@ -1314,3 +1314,29 @@ test "test_ghsa2_gif_rejects_empty_and_truncated_lzw_bomb" {
     assert g.data[0] == 10 && g.data[1] == 20 && g.data[2] == 30
     assert g.data[3] == 40 && g.data[4] == 50 && g.data[5] == 60
 }
+
+test "register_named replaces ./ alias entries across raster and SVG" {
+    let cache = ImageCache.new()
+    let gif_bytes: Vec<u8> = [
+        71, 73, 70, 56, 57, 97,
+        1, 0, 1, 0, 0x80, 0, 0,
+        255, 0, 0, 0, 0, 0,
+        0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0,
+        2, 2, 0x44, 0x01, 0,
+        0x3B,
+    ]
+    let svg_bytes = std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"></svg>")
+
+    assert cache.register_named("logo", gif_bytes.clone()) == 1
+    // Replacing "logo" with "./logo" SVG must evict the stale raster entry.
+    assert cache.register_named("./logo", svg_bytes.clone()) == 1
+    assert cache.named_count() == 1u64
+    let r1 = try { cache.resolve_src(1u32, "./logo")? } catch { PdfError { .. } => { assert false; return } }
+    assert r1 is .Some(DataUriPayload.Svg { .. })
+
+    // Replacing "./logo" SVG with "logo" raster must evict the stale SVG entry.
+    assert cache.register_named("logo", gif_bytes) == 1
+    assert cache.named_count() == 1u64
+    let r2 = try { cache.resolve_src(2u32, "./logo")? } catch { PdfError { .. } => { assert false; return } }
+    assert r2 is .Some(DataUriPayload.Image { .. })
+}

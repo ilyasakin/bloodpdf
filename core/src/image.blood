@@ -39,7 +39,7 @@ priv fn img_base64_val(b: u8) -> i32 {
 }
 
 pub fn decode_base64(input: str) -> Vec<u8> fails { PdfError } {
-    let n = input.len()
+    let n = str_len(input)
     let out = std.bytes.Bytes.with_capacity((n * 3) / 4 + 4)
     let buf: u32 = 0
     let bits: u32 = 0
@@ -103,7 +103,7 @@ priv fn img_hex_val(b: u8) -> i32 {
 }
 
 priv fn img_percent_decode_bytes_lenient(s: str) -> Vec<u8> {
-    let n = s.len()
+    let n = str_len(s)
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
     while i < n {
@@ -128,7 +128,7 @@ priv fn img_percent_decode_bytes_lenient(s: str) -> Vec<u8> {
 // ============================================================================
 
 priv fn is_data_uri_prefix(s: str) -> bool {
-    s.len() >= 5u64
+    str_len(s) >= 5u64
         && (s.byte(0) | 32u8) == 100u8
         && (s.byte(1) | 32u8) == 97u8
         && (s.byte(2) | 32u8) == 116u8
@@ -146,7 +146,7 @@ pub fn decode_data_uri_fast(id: u32, uri: str) -> DataUriPayload fails { PdfErro
 
 priv fn decode_data_uri_impl(id: u32, uri: str, allow_passthrough: bool) -> DataUriPayload fails { PdfError } {
     let trimmed = uri.trim()
-    if trimmed.len() < 5 {
+    if str_len(trimmed) < 5 {
         fail PdfError { message: "invalid data URI: too short" }
     }
     if !is_data_uri_prefix(trimmed) {
@@ -174,8 +174,8 @@ priv fn decode_data_uri_impl(id: u32, uri: str, allow_passthrough: bool) -> Data
     for pi in 0..parts.len() {
         let part = parts[pi].trim()
         if pi == 0 {
-            if part.len() > 0 { mime = part }
-        } else if part == "base64" {
+            if str_len(part) > 0 { mime = part }
+        } else if str_eq(part, "base64") {
             is_base64 = true
         }
     }
@@ -399,6 +399,7 @@ priv struct PngMeta {
     trns: Vec<u8>
 }
 
+@inline(never)
 priv fn png_write_pixel(
     meta: PngMeta,
     row: [u8],
@@ -640,6 +641,7 @@ priv fn decode_png_owned(id: u32, move bytes: Vec<u8>, allow_passthrough: bool) 
     png_decode_idat(id, move ch, move bytes, allow_passthrough)?
 }
 
+@inline(never)
 priv fn png_read_chunks(bytes: [u8]) -> PngChunks fails { PdfError } {
     if bytes.len() < 33 {
         fail PdfError { message: "PNG data too short" }
@@ -773,6 +775,7 @@ priv fn png_read_chunks(bytes: [u8]) -> PngChunks fails { PdfError } {
     }
 }
 
+@inline(never)
 priv fn png_decode_idat(id: u32, move ch: PngChunks, move idat_vec: Vec<u8>, allow_passthrough: bool) -> DecodedImage fails { PdfError } {
     let width = ch.width
     let height = ch.height
@@ -1044,6 +1047,7 @@ pub fn decode_jpeg(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
 }
 
 // `copy_data` false: the result's `data` is left empty for the caller to fill with `bytes` it owns.
+@inline(never)
 priv fn decode_jpeg_impl(id: u32, bytes: [u8], copy_data: bool) -> DecodedImage fails { PdfError } {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         fail PdfError { message: "invalid JPEG SOI marker" }
@@ -1149,6 +1153,7 @@ priv fn img_u32_le(b: [u8], off: u64) -> u32 {
     b[off].to_u32() | (b[off + 1].to_u32() << 8) | (b[off + 2].to_u32() << 16) | (b[off + 3].to_u32() << 24)
 }
 
+@inline(never)
 pub fn decode_bmp(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
     if bytes.len() < 54 || bytes[0] != 66 || bytes[1] != 77 {
         fail PdfError { message: "invalid BMP header" }
@@ -1215,6 +1220,7 @@ pub fn decode_bmp(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
 priv const GIF_P_STARTS: [u8; 4] = [0, 4, 2, 1]
 priv const GIF_P_STEPS: [u8; 4] = [8, 8, 4, 2]
 
+@inline(never)
 pub fn decode_gif(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
     if bytes.len() < 14 || bytes[0] != 71 || bytes[1] != 73 || bytes[2] != 70 || bytes[3] != 56 {
         fail PdfError { message: "invalid GIF header" }
@@ -1494,6 +1500,7 @@ priv fn img_preencode_for_cache(mut img: DecodedImage) {
     }
 }
 
+@inline(never)
 pub fn ImageCache.new() -> ImageCache {
     ImageCache {
         named: []
@@ -1572,11 +1579,11 @@ pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u
         let kept_raster: Vec<NamedImageEntry> = []
         let old_raster = std.mem.take(mut c.named)
         for entry in move old_raster {
-            if entry.name != trimmed { kept_raster.push(move entry) }
+            if !img_name_matches(entry.name, trimmed) { kept_raster.push(move entry) }
         }
         c.named = move kept_raster
         for i in 0..c.named_svgs.len() {
-            if c.named_svgs[i].name == trimmed {
+            if img_name_matches(c.named_svgs[i].name, trimmed) {
                 c.named_svgs[i] = NamedSvgEntry { name: trimmed.clone(), source: move svg_src }
                 return (c.named.len() + c.named_svgs.len()).to_i32()
             }
@@ -1616,11 +1623,11 @@ pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u
     let kept_svgs: Vec<NamedSvgEntry> = []
     let old_svgs = std.mem.take(mut c.named_svgs)
     for entry in move old_svgs {
-        if entry.name != trimmed { kept_svgs.push(move entry) }
+        if !img_name_matches(entry.name, trimmed) { kept_svgs.push(move entry) }
     }
     c.named_svgs = move kept_svgs
     for i in 0..c.named.len() {
-        if c.named[i].name == trimmed {
+        if img_name_matches(c.named[i].name, trimmed) {
             c.named[i] = NamedImageEntry { name: trimmed.clone(), hash: h, raw_len: rl, image: move img }
             return (c.named.len() + c.named_svgs.len()).to_i32()
         }
@@ -1682,7 +1689,7 @@ priv fn img_cache_lookup_registered(c: ImageCache, h: u64, raw: [u8]) -> Option<
 
 priv fn img_cache_lookup_uri(c: ImageCache, h: u64, src: str, id: u32) -> Option<DecodedImage> {
     for entry in c.cached {
-        if entry.hash != h || entry.raw_len != src.len() { continue }
+        if entry.hash != h || entry.raw_len != str_len(src) { continue }
         if entry.key is ImageCacheKey.DataUri { uri } {
             if uri == src { return .Some(img_clone_with_id(entry.image, id)) }
         }
@@ -1725,7 +1732,7 @@ pub fn ImageCache.resolve_src(mut c: ImageCache, assigned_id: u32, src: str) -> 
     if !is_data_uri_prefix(trimmed) { return .None }
 
     let uri_h = img_fnv1a_str(trimmed)
-    let uri_len = trimmed.len()
+    let uri_len = str_len(trimmed)
     if img_cache_lookup_uri(c, uri_h, trimmed, assigned_id) is .Some(hit) {
         return .Some(DataUriPayload.Image { image: hit })
     }
@@ -1923,6 +1930,7 @@ priv const JPEG_ZIGZAG: [u8; 64] = [
 
 /// Pure-Blood baseline SOF0/SOF1 8-bit JPEG decoder returning (width, height, rgb_bytes).
 /// Returns `.None` for progressive/CMYK/non-8-bit JPEGs or oversized dimensions.
+@inline(never)
 pub fn decode_baseline_jpeg_rgb(raw: [u8]) -> Option<(u32, u32, Vec<u8>)> {
     let n = raw.len()
     if n < 16u64 || raw[0] != 0xFFu8 || raw[1] != 0xD8u8 {

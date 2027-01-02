@@ -546,6 +546,33 @@ test "html5 metadata title author subject and description priority" {
     assert t2.meta.author == ""
 }
 
+test "html5 metadata creator and producer are taken from the document, empty ones too" {
+    let named = parse_html("""
+        <html><head>
+            <meta NAME="Creator" CONTENT="Acme &amp; Sons">
+            <meta name="producer" content="Acme Billing 4.2">
+        </head><body></body></html>
+    """)
+    assert named.meta.creator == "Acme & Sons"
+    assert named.meta.is_creator_set
+    assert named.meta.producer == "Acme Billing 4.2"
+    assert named.meta.is_producer_set
+
+    let empty = parse_html("""
+        <html><head><meta name="creator" content=""><meta name="producer"></head><body></body></html>
+    """)
+    assert empty.meta.creator == ""
+    assert empty.meta.is_creator_set
+    assert empty.meta.producer == ""
+    assert empty.meta.is_producer_set
+
+    let unnamed = parse_html("<html><head></head><body></body></html>")
+    assert unnamed.meta.creator == BLOODPDF_CREATOR
+    assert !unnamed.meta.is_creator_set
+    assert unnamed.meta.producer == BLOODPDF_PRODUCER
+    assert !unnamed.meta.is_producer_set
+}
+
 test "html5 adversarial ssrf and external resource tags remain inert dom" {
     let html = """
         <html>
@@ -1447,4 +1474,88 @@ test "test_ghsa2_lead7_attr_dedupe_generation_array" {
     assert big_dom.nodes[mid.to_u64()].data_len == 2001u32
     assert big_dom.node_get_attr(mid, "p0") == .Some("ok0")
     assert big_dom.node_get_attr(mid, "p1999") == .Some("ok1999")
+}
+
+test "html5 unsupported element warning flags and deduplication" {
+    // 1. Non-warning elements must leave flags == 0 and produce zero warnings.
+    let clean = """
+        <!doctype html><html><head>
+          <link rel="icon" href="favicon.png">
+          <link rel="preconnect" href="https://fonts.example.com">
+          <link rel="canonical" href="https://example.com/doc">
+          <link rel="stylesheet">
+          <link rel="stylesheet" href="   ">
+          <script type="application/ld+json">{"@type":"Article"}</script>
+          <script type="application/json">{"ok":true}</script>
+          <script type="importmap">{"imports":{}}</script>
+          <script type="text/template"><div>tmpl</div></script>
+        </head><body>
+          <template>
+            <link rel="stylesheet" href="inert.css">
+            <video src="a.mp4"></video>
+            <audio src="a.mp3"></audio>
+            <canvas></canvas>
+            <script>alert(1)</script>
+          </template>
+          <svg><script>alert(2)</script></svg>
+          <p>Clean content</p>
+        </body></html>
+    """
+    let clean_dom = parse_html(clean)
+    assert clean_dom.unsupported_html_flags == 0u8
+    let p0 = StreamingHtmlParser.new()
+    p0.feed_owned_str(clean)
+    let _ = p0.step(true)
+    let w0: Vec<str> = []
+    p0.collect_html_warnings(mut w0)
+    assert w0.is_empty()
+
+    // 2. Unsupported elements and external stylesheets are detected and deduplicated.
+    let dirty = """
+        <!doctype html><html><head>
+          <link rel="stylesheet" href="theme.css">
+          <LINK REL="Alternate Stylesheet" HREF="print.css">
+          <link rel="stylesheet" href="theme.css">
+          <link rel="icon" href="icon.png">
+        </head><body>
+          <video src="a.mp4"></video><VIDEO></VIDEO>
+          <audio src="a.mp3"></audio><audio></audio>
+          <canvas width="100" height="50"></canvas><canvas></canvas>
+          <script>console.log(1)</script>
+          <script type="module" src="app.js"></script>
+          <script type="text/javascript; charset=utf-8">console.log(2)</script>
+        </body></html>
+    """
+    let dirty_dom = parse_html(dirty)
+    let want_flags = HTML_WARN_EXT_CSS | HTML_WARN_VIDEO | HTML_WARN_AUDIO | HTML_WARN_CANVAS | HTML_WARN_SCRIPT
+    assert dirty_dom.unsupported_html_flags == want_flags
+    let p1 = StreamingHtmlParser.new()
+    p1.feed_owned_str(dirty)
+    let _ = p1.step(true)
+    let w1: Vec<str> = []
+    p1.collect_html_warnings(mut w1)
+    assert w1 == [
+        "external stylesheet skipped (inline CSS or pass options.css): theme.css",
+        "external stylesheet skipped (inline CSS or pass options.css): print.css",
+        "embedded <video> element is not supported in PDF",
+        "embedded <audio> element is not supported in PDF",
+        "<canvas> element requires JavaScript and is not rendered in PDF",
+        "<script> execution is not supported in PDF",
+    ]
+
+    // 3. External stylesheet warnings are capped at 8 unique hrefs.
+    let many = std.bytes.Bytes.new()
+    many.push_str("<!doctype html><html><head>")
+    for i in 0u32..12u32 {
+        many.push_str("<link rel=\"stylesheet\" href=\"s${i}.css\">")
+    }
+    many.push_str("</head><body><p>ok</p></body></html>")
+    let p2 = StreamingHtmlParser.new()
+    p2.feed_owned_str(many.into_str_lossy())
+    let _ = p2.step(true)
+    let w2: Vec<str> = []
+    p2.collect_html_warnings(mut w2)
+    assert w2.len() == 8u64
+    assert w2[0] == "external stylesheet skipped (inline CSS or pass options.css): s0.css"
+    assert w2[7] == "external stylesheet skipped (inline CSS or pass options.css): s7.css"
 }
