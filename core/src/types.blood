@@ -1696,6 +1696,36 @@ pub struct CssDeclaration {
     pub property: str
     pub value: str
     pub important: bool
+    facts: CssDeclFacts
+}
+
+// What the cascade asks of a declaration for every element it is on, answered once when the declaration is read.
+@derive(Copy, Eq, Show)
+struct CssDeclFacts {
+    // The property's number in CSS_DECL_PROPS, or -1
+    id: i16 = -1
+    pass: CssPass = CssPass.Late
+    has_var: bool = false
+    // Whether the property can be set to the value as it is: no side that the direction picks, no var() or `revert`, and
+    // the value is lower case, with no spaces around it
+    is_plain: bool = false
+    // Whether the value may have a unit that depends on the font, such as `ch`
+    measures_font: bool = false
+    // Whether an <svg> in an HTML element takes the property from it
+    svg_inherits: bool = false
+}
+
+// When the cascade sets a property. Each pass needs what the ones before it have set.
+@derive(Copy, Eq, Show)
+enum CssPass {
+    Custom
+    ColorScheme
+    FontSize
+    FontFamilyColorDirection
+    Font
+    All
+    LineHeight
+    Late
 }
 
 @derive(Copy, Eq, Show)
@@ -1903,6 +1933,8 @@ pub struct Stylesheet {
     pub layer_order: Vec<str> = []
     pub property_defs: Vec<CssPropertyDef> = []
     pub counter_styles: Vec<CssCounterStyle> = []
+    // The media queries that the size of the viewport answers, and whether their rules are in `rules`
+    pub size_queries: Vec<(str, bool)> = []
     // Computed style of the root element (<html>), once styles are computed: the page
     // context, and through it the page-margin boxes, inherit from it (CSS Paged Media 3).
     // (a Vec of 0 or 1, so a Stylesheet stays small where it is copied)

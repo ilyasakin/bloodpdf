@@ -1,0 +1,91 @@
+namespace bloodpdf
+
+// A set of ASCII bytes, one bit for each: `low` has a byte's high half by its low half, `high` has the bit of each high
+// half. A lookup in both tells 16 bytes at a time whether they are in the set.
+@derive(Copy)
+pub struct ByteSet {
+    low: [u8; 16]
+    high: [u8; 16]
+}
+
+pub fn byte_set(bytes: str) -> ByteSet {
+    let set = ByteSet { low: [0u8; 16], high: [1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] }
+    for i in 0..bytes.len() {
+        let b = str_byte(bytes, i)
+        set.low[(b & 15u8).to_u64()] = set.low[(b & 15u8).to_u64()] | (1u8 << (b >> 4u8))
+    }
+    set
+}
+
+// Where the next byte is that is in `set` or is `also`, or the end.
+pub fn next_in(src: [u8], at: u64, set: ByteSet, also: u8) -> u64 {
+    let i = at
+    let low = std.simd.u8x16.from_array(set.low)
+    let high = std.simd.u8x16.from_array(set.high)
+    let half = std.simd.u8x16.splat(15u8)
+    let more = std.simd.u8x16.splat(also)
+    let none = std.simd.u8x16.splat(0u8)
+    while i + 16 <= src.len() {
+        let v = std.simd.u8x16.load(src, i)
+        let in_set = std.simd.u8x16.swizzle(low, v & half) & std.simd.u8x16.swizzle(high, v >> 4u8)
+        let hits = (std.simd.boolx16.bitmask(in_set == none) ^ 0xFFFFu32) | std.simd.boolx16.bitmask(v == more)
+        if hits != 0 { return i + std.u32.trailing_zeros(hits).to_u64() }
+        i += 16
+    }
+    while i < src.len() {
+        let b = src[i]
+        if b == also || (set.low[(b & 15u8).to_u64()] & set.high[(b >> 4u8).to_u64()]) != 0 { break }
+        i += 1
+    }
+    i
+}
+
+// Where the next `b` is, or the end.
+pub fn next_byte(src: [u8], at: u64, b: u8) -> u64 {
+    let i = at
+    let want = std.simd.u8x16.splat(b)
+    while i + 16 <= src.len() {
+        let hits = std.simd.boolx16.bitmask(std.simd.u8x16.load(src, i) == want)
+        if hits != 0 { return i + std.u32.trailing_zeros(hits).to_u64() }
+        i += 16
+    }
+    while i < src.len() && src[i] != b { i += 1 }
+    i
+}
+
+// Which entry of `tbl` the needle is, or -1. Each entry, also the first, comes after a `;`, and one ends the table.
+// An entry never holds a `;`, so a needle with one is none of them.
+@inline(never)
+pub fn packed_str_idx(tbl: str, needle: str) -> i32 {
+    let t: [u8] = tbl
+    let n: [u8] = needle
+    let len = n.len()
+    if len == 0 || len + 2 > t.len() { return -1 }
+    let mark = std.simd.u8x16.splat(';')
+    let first = std.simd.u8x16.splat(n[0])
+    let last_start = t.len() - len - 2
+    let idx: i32 = 0
+    let i: u64 = 0
+    // An entry of this length is between two marks that are `len + 1` apart.
+    while i + len + 17 <= t.len() {
+        let marks = std.simd.u8x16.load(t, i) == mark
+        let hits = std.simd.boolx16.bitmask(marks & (std.simd.u8x16.load(t, i + 1) == first) & (std.simd.u8x16.load(t, i + 1 + len) == mark))
+        let starts = std.simd.boolx16.bitmask(marks)
+        while hits != 0 {
+            let bit = std.u32.trailing_zeros(hits)
+            let at = i + bit.to_u64() + 1
+            if t[at..at + len] == n && next_byte(n, 0, ';') == len { return idx + std.u32.popcount(starts & ((1u32 << bit) - 1)).to_i32() }
+            hits = hits & (hits - 1)
+        }
+        idx += std.u32.popcount(starts).to_i32()
+        i += 16
+    }
+    while i <= last_start {
+        if t[i] == ';' {
+            if t[i + 1 + len] == ';' && t[i + 1..i + 1 + len] == n && next_byte(n, 0, ';') == len { return idx }
+            idx += 1
+        }
+        i += 1
+    }
+    -1
+}

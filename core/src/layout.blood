@@ -1768,7 +1768,7 @@ priv fn counters_exit_node(mut state: LayoutState, prev_depth: u32) -> () {
 @inline(never)
 priv fn enter_node(mut state: LayoutState, node_id: u32, sid: u32, cw: f64, ch_opt: Option<f64>) -> (bool, u32) {
     let kind = state.styled.pool.styles[sid.to_u64()].container_type
-    let is_container = kind != ContainerType.Normal && state.styled.container_sheet.is_some()
+    let is_container = kind != ContainerType.Normal && state.styled.has_containers()
     if is_container {
         let name = state.styled.pool.styles[sid.to_u64()].container_name.clone()
         state.active_containers.push(ActiveContainer { node_id, name, width_pt: cw, height_pt: ch_opt ?? 0.0, is_size: kind == ContainerType.Size, font_size_pt: state.styled.pool.styles[sid.to_u64()].font_size })
@@ -17938,7 +17938,7 @@ priv fn content_needs_height(state: LayoutState, node_id: u32, depth: u32) -> bo
 // Whether container queries in an item can change once it is stretched, even if it stays as high as it was.
 @inline(never)
 priv fn queries_need_height(mut state: LayoutState, node_id: u32) -> bool {
-    if state.styled.container_sheet.is_none() || state.twice_depth + state.grid_item_depth >= MAX_TWICE_DEPTH { return false }
+    if !state.styled.has_containers() || state.twice_depth + state.grid_item_depth >= MAX_TWICE_DEPTH { return false }
     gives_container_height(state, node_id, 0u32)
 }
 

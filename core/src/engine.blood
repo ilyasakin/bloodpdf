@@ -18,23 +18,9 @@ priv fn parse_and_resolve_sheets(
 ) -> (Stylesheet, f64, f64, f64, f64) {
     let init_vw = if options.landscape { options.page_height } else { options.page_width }
     let init_vh = if options.landscape { options.page_width } else { options.page_height }
-    let sheet = {
-        let sheets: Vec<Stylesheet> = []
-        let next_order: u32 = 1000u32
-
-        for i in 0..styles.len() {
-            let (sh, ord) = parse_stylesheet_with_order_vp(styles[i], next_order, init_vw, init_vh)
-            sheets.push(move sh)
-            next_order = ord
-        }
-        if !str_empty(options.extra_css) {
-            let (sh, ord) = parse_stylesheet_with_order_vp(options.extra_css, next_order, init_vw, init_vh)
-            sheets.push(move sh)
-            next_order = ord
-        }
-        let _ = next_order
-        merge_stylesheets(sheets)
-    }
+    let texts = styles.to_vec()
+    texts.push(options.extra_css.clone())
+    let sheet = parse_stylesheets(texts.view_of(), init_vw, init_vh)
 
     let scale = normalize_print_scale(options.scale)
     let page0 = measure_first_page(sheet, options)
@@ -44,25 +30,15 @@ priv fn parse_and_resolve_sheets(
     let raw0 = resolve_named_page_geometry_raw(sheet, options, 0u32, "", false, false)
     let media_vp = fixed_page_area(raw0.width / scale, raw0.height / scale)
     let (media_vw, media_vh) = (media_vp.w, media_vp.h)
-    if std.f64.abs(media_vw - init_vw) > 0.5 || std.f64.abs(media_vh - init_vh) > 0.5 {
-        let vp_sheets: Vec<Stylesheet> = []
-        let vp_ord: u32 = 1000u32
-        for i in 0..styles.len() {
-            let (sh, ord) = parse_stylesheet_with_order_vp(styles[i], vp_ord, media_vw, media_vh)
-            vp_sheets.push(move sh)
-            vp_ord = ord
-        }
-        if !str_empty(options.extra_css) {
-            let (sh, ord) = parse_stylesheet_with_order_vp(options.extra_css, vp_ord, media_vw, media_vh)
-            vp_sheets.push(move sh)
-            vp_ord = ord
-        }
-        let _ = vp_ord
-        sheet = merge_stylesheets(vp_sheets)
-        if scale != 1.0 {
-            reparse_page_rules_for_paper(mut sheet, page0.width, page0.height)
-        }
+    let resized = std.f64.abs(media_vw - init_vw) > 0.5 || std.f64.abs(media_vh - init_vh) > 0.5
+    if resized && sheet.changes_at(media_vw, media_vh) {
+        sheet = parse_stylesheets(texts.view_of(), media_vw, media_vh)
     }
+    if resized || scale != 1.0 {
+        let (page_vw, page_vh) = if scale == 1.0 { (media_vw, media_vh) } else { (page0.width, page0.height) }
+        reparse_page_rules_for_paper(mut sheet, page_vw, page_vh)
+    }
+    sheet.size_queries = []
     let (pa_w, pa_h) = page_area_dimensions(sheet, options, 0u32, "", false)
     let viewport = fixed_page_area(pa_w / scale, pa_h / scale)
     let (viewport_w, viewport_h) = (viewport.w, viewport.h)
@@ -271,12 +247,11 @@ priv fn render_dom_impl(
     fonts.set_forbid_std14(std_cfg.standard.requires_embedded_fonts())
     fonts.set_require_unicode(std_cfg.standard.requires_unicode())
 
-    let sess = CssStyleSession.new(sheet, viewport_w, viewport_h)
+    let sess = CssStyleSession.with_rules(std.mem.take(mut sheet.rules), sheet, viewport_w, viewport_h)
     sess.ch_faces = fonts.ch_faces()
     sess.style_initial(dom)
     let styled = sess.into_styled_tree()
     sheet_set_page_root(mut sheet, dom, styled.pool, styled.node_style.view_of())
-    sheet.rules = []
     let meta = build_doc_meta(dom, options)
 
     let measured = MeasuredBoxes.of(dom, options.measure_attr)
@@ -558,14 +533,13 @@ priv fn sr_process_batch(
         r.content_w = content_w
         r.content_h = content_h
 
-        let css = CssStyleSession.new(sheet, viewport_w, viewport_h)
+        let css = CssStyleSession.with_rules(std.mem.take(mut sheet.rules), sheet, viewport_w, viewport_h)
         css.more_rows_parent = more_rows_parent
         css.more_rows = more_rows
         css.ch_faces = fonts.ch_faces()
         css.style_initial(dom)
         sheet_set_page_root(mut sheet, dom, css.pool, css.node_style.view_of())
         css.more_rows_parent = DOM_NONE
-        sheet.rules = []
 
         let styled = StyledTree {
             pool: std.mem.replace(mut css.pool, StylePool.new())
@@ -577,12 +551,12 @@ priv fn sr_process_batch(
             first_letter_styles: std.mem.replace(mut css.first_letter_styles, Map.new<u32, u32>())
             footnote_call_styles: std.mem.replace(mut css.footnote_call_styles, Map.new<u32, u32>())
             footnote_marker_styles: std.mem.replace(mut css.footnote_marker_styles, Map.new<u32, u32>())
-            container_sheet: css.container_sheet.clone()
             counter_styles: css.counter_styles.clone()
             ch_faces: css.ch_faces.clone()
             rem_pt: css.rem_pt
             container_rlh_pt: css.rlh_pt
         }
+        css.share_containers(mut styled)
         let has_ptc = styled_has_page_target_counters(styled)
         if r.options.tagged {
             r.tags = TagTree.new()

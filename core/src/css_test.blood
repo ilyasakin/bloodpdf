@@ -1069,17 +1069,17 @@ test "css3 malformed css resilience comments inside strings and unclosed blocks"
 }
 
 test "css3 merge stylesheets preserves cascade order page rules and font faces" {
-    let s1 = parse_stylesheet("""
+    let s1 = """
         @page { margin: 10mm; }
         @font-face { font-family: "F1"; src: url("data:font/ttf;base64,AA=="); }
         .x { color: #111111; font-weight: 700; }
-    """)
-    let s2 = parse_stylesheet("""
+    """
+    let s2 = """
         @page :first { margin-top: 5mm; }
         @font-face { font-family: "F2"; src: url("data:font/ttf;base64,BB=="); }
         .x { color: #222222; }
-    """)
-    let merged = merge_stylesheets([s1, s2])
+    """
+    let merged = parse_stylesheets([s1, s2], PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     assert merged.page_rules.len() == 2
     assert merged.font_faces.len() == 2
 
@@ -1452,7 +1452,7 @@ test "css3 media query evaluator width height orientation and range syntax" {
     let dom = parse_html("<div id=\"o\"></div><div id=\"p\"></div><div id=\"wide\"></div><div id=\"narrow\"></div><div id=\"rng\"></div>")
 
     // Portrait A4 (595.28 x 841.89)
-    let st_port = compute_styles(dom, parse_stylesheet_for_viewport(css, PAGE_A4_WIDTH, PAGE_A4_HEIGHT), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let st_port = compute_styles(dom, parse_stylesheets([css.clone()], PAGE_A4_WIDTH, PAGE_A4_HEIGHT), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     assert st_port.style_of(css_find_id(dom, "o")).color == Color.black()
     assert st_port.style_of(css_find_id(dom, "p")).color == Color.rgb(37, 99, 235)
     assert st_port.style_of(css_find_id(dom, "wide")).color == Color.black()
@@ -1460,7 +1460,7 @@ test "css3 media query evaluator width height orientation and range syntax" {
     assert st_port.style_of(css_find_id(dom, "rng")).color == Color.black()
 
     // Landscape A4 (841.89 x 595.28)
-    let st_land = compute_styles(dom, parse_stylesheet_for_viewport(css, PAGE_A4_HEIGHT, PAGE_A4_WIDTH), PAGE_A4_HEIGHT, PAGE_A4_WIDTH)
+    let st_land = compute_styles(dom, parse_stylesheets([css], PAGE_A4_HEIGHT, PAGE_A4_WIDTH), PAGE_A4_HEIGHT, PAGE_A4_WIDTH)
     assert st_land.style_of(css_find_id(dom, "o")).color == Color.rgb(16, 185, 129)
     assert st_land.style_of(css_find_id(dom, "p")).color == Color.black()
     assert st_land.style_of(css_find_id(dom, "wide")).color == Color.rgb(225, 29, 72)
@@ -1533,6 +1533,10 @@ test "css3 nesting with ampersand compound combinator and nested media" {
     assert css_test_approx(card.padding_left.resolve(0.0), 12.0)
     assert title.font_weight == 700 && title.color == Color.rgb(37, 99, 235)
     assert css_test_approx(p.margin_top.resolve(0.0), 8.0)
+
+    // A bracket in an unquoted URL opens nothing.
+    let st = compute_styles(dom, parse_stylesheet("p { --x: url(data:text/plain;charset=utf-8,[); & { color: red } }"), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert st.style_of(css_find_id(dom, "p")).color == Color.rgb(255, 0, 0)
 }
 
 test "css3 counters counter-reset counter-increment counter and counters" {
@@ -2594,8 +2598,8 @@ test "wave1 vars iacvt cycles empty-custom-prop all revert and cross-style layer
             <div id="ly" class="t">L</div>
         </body></html>
     """
-    let s1 = parse_stylesheet("@layer base, theme;")
-    let s2 = parse_stylesheet("""
+    let s1 = "@layer base, theme;"
+    let s2 = """
         body { color: #16a34a; }
         .a { background-color: #dc2626; color: #dc2626; }
         .a { background-color: var(--undefined); color: var(--undefined); }
@@ -2613,8 +2617,8 @@ test "wave1 vars iacvt cycles empty-custom-prop all revert and cross-style layer
         .fl { flex-direction: initial; gap: initial; }
         @layer theme { .t { background: #16a34a; } }
         @layer base { .t { background: #dc2626; } }
-    """)
-    let merged = merge_stylesheets([s1, s2])
+    """
+    let merged = parse_stylesheets([s1, s2], PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     let tree = parse_html(html)
     let st = compute_styles(tree, merged, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     // CSS-06 IACVT
@@ -3179,7 +3183,7 @@ test "r2_css_01_02_03_04_05 selectors nesting mq4 ranges and supports validation
         .a .b { .theme & .c2 { background: #16a34a; } }
         .c3 { @media(min-width: 100px) { background: #16a34a; } }
     """
-    let st3 = compute_styles(t3, parse_stylesheet_for_viewport(css3, 300.0, 200.0), 300.0, 200.0)
+    let st3 = compute_styles(t3, parse_stylesheets([css3], 300.0, 200.0), 300.0, 200.0)
     assert st3.style_of(css_find_id(t3, "c1")).background_color == Color.rgb(0x16, 0xa3, 0x4a)
     assert st3.style_of(css_find_id(t3, "c2")).background_color == Color.rgb(0x16, 0xa3, 0x4a)
     assert st3.style_of(css_find_id(t3, "c3")).background_color == Color.rgb(0x16, 0xa3, 0x4a)
@@ -3197,7 +3201,7 @@ test "r2_css_01_02_03_04_05 selectors nesting mq4 ranges and supports validation
         @supports (color: totally-bogus-value) { #s3 { color: #dc2626; } }
         @supports(display: grid) { #s4 { color: #16a34a; } }
     """
-    let st4 = compute_styles(t4, parse_stylesheet_for_viewport(css4, 300.0, 200.0), 300.0, 200.0)
+    let st4 = compute_styles(t4, parse_stylesheets([css4], 300.0, 200.0), 300.0, 200.0)
     assert st4.style_of(css_find_id(t4, "m1")).color == Color.black()
     assert st4.style_of(css_find_id(t4, "m2")).color == Color.black()
     assert st4.style_of(css_find_id(t4, "m3")).color == Color.rgb(0x16, 0xa3, 0x4a)
@@ -3716,6 +3720,14 @@ test "a font without a usable value counts as unset and keeps the longhands arou
         assert ids[0] == ids[1]
         assert st.pool.styles[ids[0].to_u64()].font_size == size
     }
+}
+
+test "a long string next to var() doesn't count as what the value grows to" {
+    let data = "A".repeat(70000)
+    for value in ["var(--c) url('$data')", "url('$data') var(--c)", "'$data'var(--c)'$data'"] {
+        assert resolve_var_refs(value, ["--c", "red"]) == value.replace("var(--c)", "red")
+    }
+    assert resolve_var_refs("var(--c) $data", ["--c", "red"]) == ""
 }
 
 test "a declaration with var() computes like the same declaration written out" {
@@ -4460,7 +4472,7 @@ test "test_reg180_css_session_rewind_prunes_pseudos_props_and_sig_cache" {
                     assert sess.first_letter_styles.len() == 0u64
                     assert sess.footnote_call_styles.len() == 0u64
                     assert sess.footnote_marker_styles.len() == 0u64
-                    assert sess.node_props.idx.len() == 1u64
+                    assert sess.node_props.scopes.len() == 1u64
                     assert sess.sig_entries.len() == 0u64
                 } else {
                     sess.style_batch(dom, container_id, batch_node_start, base_elem_index)
@@ -4535,6 +4547,7 @@ test "test_reg180_font_face_and_svg_filter_presentational_attrs" {
     assert f1.font_family.len() == 1 && f1.font_family[0] == "monospace"
     let g1 = st.style_of(css_find_id(tree, "g1"))
     assert g1.filters.len() == 1u64
+    assert parse_stylesheet("@font-face { font-family: a; src: local('文 (Bold)') }").font_faces.len() == 1
 }
 
 test "test_reg180_inherited_mask_and_copy_prop_keywords" {
@@ -4714,7 +4727,8 @@ test "test_ghsa2_lead9_var_doc_budget_and_shared_pass1b" {
     let html2 = std.bytes.Bytes.new()
     html2.push_str("<html><body>")
     for i in 0u32..100u32 {
-        html2.push_str("<div id=\"n${i}\" class=\"item\">x</div>")
+        // Each with a property of its own, so that they can't share their custom properties.
+        html2.push_str("<div id=\"n${i}\" class=\"item\" style=\"--i: ${i}\">x</div>")
     }
     html2.push_str("</body></html>")
     let tree2 = parse_html(html2.into_str_lossy())
@@ -4724,8 +4738,8 @@ test "test_ghsa2_lead9_var_doc_budget_and_shared_pass1b" {
     assert sess2.node_props.stored_bytes <= CSS_NODE_PROPS_MAX_BYTES
     assert sess2.node_props.doc_expansions <= CSS_VAR_DOC_MAX_EXPANSIONS
     // First element resolved normally; later elements hit the document-wide cap.
-    assert sess2.node_props.get_own(css_find_id(tree2, "n0"), "--v0") == .Some(chunk.clone())
-    assert sess2.node_props.get_own(css_find_id(tree2, "n99"), "--v0") != .Some(chunk)
+    assert css_test_own_prop(sess2.node_props, css_find_id(tree2, "n0"), "--v0") == .Some(chunk.clone())
+    assert css_test_own_prop(sess2.node_props, css_find_id(tree2, "n99"), "--v0") != .Some(chunk)
 
     // 3. Normal multi-element page using custom properties resolves cleanly without hitting caps.
     let html3 = std.bytes.Bytes.new()
@@ -4904,6 +4918,76 @@ test "test_font_size_relative_i32_bounds_no_overflow" {
     assert st.style_of(css_find_id(tree, "fpos")).font_size > st.style_of(css_find_id(tree, "fneg")).font_size
 }
 
+// The value an element itself sets a custom property to.
+priv fn css_test_own_prop(store: CssPropStore, node_id: u32, name: str) -> Option<str> {
+    if store.find_own(store.nodes[node_id.to_u64()], name, css_name_key(name)) is .Some(i) { .Some(store.kv[i].clone()) } else { .None }
+}
+
+priv fn css_test_margin_left(st: StyledTree, tree: DomTree, id: str) -> f64 { st.style_of(css_find_id(tree, id)).margin_left.value }
+
+test "elements that set the same custom properties share them, and their styles" {
+    let css = """
+        *, ::before, ::after { --shadow: initial; --gap: 4pt; }
+        .wide { --gap: 9pt; }
+        p { padding-left: var(--gap); box-shadow: var(--shadow, none); }
+    """
+    let html = std.bytes.Bytes.new()
+    html.push_str("<html><body>")
+    for i in 0u32..40u32 { html.push_str("<div><p id='p${i}'>x</p></div><div class='wide'><p id='w${i}'>y</p></div>") }
+    html.push_str("</body></html>")
+    let tree = parse_html(html.into_str_lossy())
+    let sess = CssStyleSession.new(parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    sess.style_initial(tree)
+    // <html> sets them, a .wide changes one, and the paragraph in it sets it back.
+    assert sess.node_props.scopes.len() == 3u64
+    assert sess.sig_entries.len() < 8u64
+    let st = sess.into_styled_tree()
+    for id in ["p0", "p39", "w0", "w39"] { assert st.style_of(css_find_id(tree, id)).padding_left.value == 4.0 }
+}
+
+test "a value that only an ancestor sets is the nearest one's, whoever shares the style" {
+    let css = ".a { --x: 1pt } .b { --x: 2pt } p { margin-left: var(--x, 7pt) }"
+    let html = "<html><body><p id='n'>0</p><div class='a'><div><p id='a1'>1</p></div><div class='b'><p id='b1'>2</p></div><div><p id='a2'>1</p></div></div><div class='b'><div><p id='b2'>2</p></div><div class='a'><p id='a3'>1</p></div></div></body></html>"
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_margin_left(st, tree, "n") == 7.0
+    for id in ["a1", "a2", "a3"] { assert css_test_margin_left(st, tree, id) == 1.0 }
+    for id in ["b1", "b2"] { assert css_test_margin_left(st, tree, id) == 2.0 }
+}
+
+test "a registered property that doesn't inherit counts only where it's set" {
+    let css = """
+        @property --d { syntax: "<length>"; inherits: false; initial-value: 3pt; }
+        .set { --d: 8pt }
+        .same { --d: 3pt }
+        .take { --d: inherit }
+        div, p { margin-left: var(--d) }
+        div::before { content: "x"; margin-left: var(--d) }
+        .take::before { --d: inherit }
+    """
+    let html = "<html><body><div id='set' class='set'><p id='kid'>k</p><p id='take' class='take'>t</p><div id='mid'><p id='far' class='take'>f</p></div></div><div id='same' class='same'></div><div id='plain'></div></body></html>"
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_margin_left(st, tree, "set") == 8.0
+    assert css_test_margin_left(st, tree, "kid") == 3.0
+    // `inherit` asks for the parent's, which for the one further in is the initial value.
+    assert css_test_margin_left(st, tree, "take") == 8.0
+    assert css_test_margin_left(st, tree, "far") == 3.0
+    assert css_test_margin_left(st, tree, "same") == 3.0 && css_test_margin_left(st, tree, "plain") == 3.0
+    assert st.before_style_id(css_find_id(tree, "set")) is .Some(sid) && st.pool.get(sid).margin_left.value == 3.0
+}
+
+test "html and body rules without the tags both keep their custom properties" {
+    let css = "html { --a: 5pt; --b: 6pt } body { --b: 7pt } p { margin-left: var(--a); margin-right: var(--b) }"
+    let tree = parse_html("<p id='p'>x</p>")
+    let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let s = st.style_of(css_find_id(tree, "p"))
+    assert s.margin_left.value == 5.0 && s.margin_right.value == 7.0
+    // What <html> sets and doesn't pass on is not what <body> has.
+    let css = "@property --x { syntax: '<length>'; inherits: false; initial-value: 3pt } html { --x: 8pt } body { --x: initial } p { --x: inherit; margin-left: var(--x) }"
+    assert css_test_margin_left(compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT), tree, "p") == 3.0
+}
+
 test "test_reg190_css_var_budget_preserves_plain_custom_props" {
     // 1. Exhausting the shared per-element Pass 1b budget must not wipe subsequent plain literal
     //    custom properties on the same element.
@@ -4922,7 +5006,7 @@ test "test_reg190_css_var_budget_preserves_plain_custom_props" {
     let sess1 = CssStyleSession.new(parse_stylesheet(css1.into_str_lossy()), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     sess1.style_initial(tree1)
     let box_id = css_find_id(tree1, "box")
-    assert sess1.node_props.get_own(box_id, "--plain") == .Some("#123456")
+    assert css_test_own_prop(sess1.node_props, box_id, "--plain") == .Some("#123456")
     let st1 = sess1.into_styled_tree()
     assert st1.style_of(box_id).color == Color.rgb(0, 128, 0)
     assert st1.style_of(box_id).background_color == Color.rgb(0x12, 0x34, 0x56)
@@ -4934,16 +5018,16 @@ test "test_reg190_css_var_budget_preserves_plain_custom_props" {
     sess2.node_props.doc_bytes = CSS_VAR_DOC_MAX_BYTES
     sess2.style_initial(tree2)
     let late_id = css_find_id(tree2, "late")
-    assert sess2.node_props.get_own(late_id, "--literal") == .Some("#abcdef")
-    assert sess2.node_props.get_own(late_id, "--ref") == .Some("__css_invalid_var__")
+    assert css_test_own_prop(sess2.node_props, late_id, "--literal") == .Some("#abcdef")
+    assert css_test_own_prop(sess2.node_props, late_id, "--ref").is_none()
 
     let tree3 = parse_html("<html><body><div id=\"late2\" style=\"--literal: #654321; --ref: var(--literal);\">x</div></body></html>")
     let sess3 = CssStyleSession.new(parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     sess3.node_props.doc_expansions = CSS_VAR_DOC_MAX_EXPANSIONS
     sess3.style_initial(tree3)
     let late2_id = css_find_id(tree3, "late2")
-    assert sess3.node_props.get_own(late2_id, "--literal") == .Some("#654321")
-    assert sess3.node_props.get_own(late2_id, "--ref") == .Some("__css_invalid_var__")
+    assert css_test_own_prop(sess3.node_props, late2_id, "--literal") == .Some("#654321")
+    assert css_test_own_prop(sess3.node_props, late2_id, "--ref").is_none()
 }
 
 test "test_reg190_container_restyle_clears_stale_custom_props" {
@@ -4995,8 +5079,9 @@ test "test_reg190_pseudo_custom_props_restore_no_stored_bytes_leak" {
     let html1 = "<html><body><div id=\"host\" class=\"h\"></div><div id=\"plain\" class=\"p\"></div></body></html>"
     let base_css = ".h { --a: #112233; --b: #445566; }"
     let pseudo_css = """
+        @property --len { syntax: "<length>"; inherits: false; initial-value: 0pt; }
         .h { --a: #112233; --b: #445566; }
-        .h::before { content: "x"; --a: #ff0000; --c: #00ff00; color: var(--a); }
+        .h::before { content: "x"; --a: #ff0000; --c: #00ff00; --len: calc(3pt + 4pt); color: var(--a); }
         .h::after { content: "y"; --a: #0000ff; --b: #abcdef; color: var(--b); }
         .p::before { content: "z"; --tw-x: 1234567890; color: #223344; }
     """
@@ -5012,10 +5097,10 @@ test "test_reg190_pseudo_custom_props_restore_no_stored_bytes_leak" {
     assert sess_pseudo.node_props.kv.len() == sess_base.node_props.kv.len()
     let host_id = css_find_id(tree_pseudo, "host")
     let plain_id = css_find_id(tree_pseudo, "plain")
-    assert sess_pseudo.node_props.get_own(host_id, "--a") == .Some("#112233")
-    assert sess_pseudo.node_props.get_own(host_id, "--b") == .Some("#445566")
-    assert sess_pseudo.node_props.get_own(host_id, "--c").is_none()
-    assert sess_pseudo.node_props.get_own(plain_id, "--tw-x").is_none()
+    assert css_test_own_prop(sess_pseudo.node_props, host_id, "--a") == .Some("#112233")
+    assert css_test_own_prop(sess_pseudo.node_props, host_id, "--b") == .Some("#445566")
+    assert css_test_own_prop(sess_pseudo.node_props, host_id, "--c").is_none()
+    assert css_test_own_prop(sess_pseudo.node_props, plain_id, "--tw-x").is_none()
     let st_pseudo = sess_pseudo.into_styled_tree()
     assert st_pseudo.before_style_id(host_id) is .Some(bsid) && st_pseudo.pool.get(bsid).color == Color.rgb(255, 0, 0)
     assert st_pseudo.after_style_id(host_id) is .Some(asid) && st_pseudo.pool.get(asid).color == Color.rgb(0xab, 0xcd, 0xef)
@@ -5035,8 +5120,8 @@ test "test_reg190_pseudo_custom_props_restore_no_stored_bytes_leak" {
     sess_cap.style_initial(tree_cap)
     let cap_host = css_find_id(tree_cap, "host")
     let cap_child = css_find_id(tree_cap, "child")
-    assert sess_cap.node_props.get_own(cap_host, "--keep") == .Some("#008000")
-    assert sess_cap.node_props.get_own(cap_host, "--extra").is_none()
+    assert css_test_own_prop(sess_cap.node_props, cap_host, "--keep") == .Some("#008000")
+    assert css_test_own_prop(sess_cap.node_props, cap_host, "--extra").is_none()
     assert sess_cap.node_props.stored_bytes == CSS_NODE_PROPS_MAX_BYTES - 32u64
     let st_cap = sess_cap.into_styled_tree()
     assert st_cap.before_style_id(cap_host) is .Some(cbsid) && st_cap.pool.get(cbsid).color == Color.rgb(255, 0, 0)
@@ -5083,6 +5168,10 @@ test "test_reg190_layer_ranks_deep_name_no_collision" {
     let tree3 = parse_html("<html><body><p id=\"t\">hi</p></body></html>")
     let st3 = compute_styles(tree3, sheet3, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
     assert st3.style_of(css_find_id(tree3, "t")).color == Color.rgb(0, 170, 0)
+
+    // 4. Nor may a layer without a name and one that is called like it.
+    let sheet4 = parse_stylesheets(["@layer { p { color: #ff0000; } }", "@layer __anon_1 { p { color: #00aa00; } }"], PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert sheet4.rules[0].layer < sheet4.rules[1].layer
 }
 
 // <font color size face> and <body text> are presentational hints in Chrome (HTML Rendering

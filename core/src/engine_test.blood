@@ -826,6 +826,21 @@ test "engine wave2 viewport-aware @media queries respond to @page size and lands
     assert !engine_test_bytes_contains_ascii(res_p.pdf_bytes.view_of(), "LANDSCAPE-ACTIVE")
 }
 
+test "the margins of a page follow the root font size that its own size gives" {
+    let css = "html { font-size: min(12pt, 3vw) } @page { margin: 1rem } div { height: 380pt }"
+    assert render_html_to_pdf("<style>$css @page { size: 300pt 400pt }</style><div>A</div>", RenderOptions.default()).page_count == 1
+    let options = RenderOptions.default()
+    options.page_width = 300.0
+    options.page_height = 400.0
+    assert render_html_to_pdf("<style>$css</style><div>A</div>", options).page_count == 1
+
+    // At this scale the paper is twice the size in the options, and so is the margin.
+    options.page_height = 399.0
+    options.scale = 2.0
+    let scaled = ":root { --m: 10vw } @page { size: 600pt 798pt; margin: var(--m) } body { margin: 0 } div { height: 355pt }"
+    assert render_html_to_pdf("<style>$scaled</style><div>A</div>", options).page_count == 2
+}
+
 test "unsupported sizing expressions warn once on matched rules only" {
     let html = "<style>
         aside { height:calc-size(max-content, size) } span { width:round(bogus, 20pt, 3pt) }

@@ -1,0 +1,34 @@
+namespace bloodpdf
+
+// The scanners read 16 bytes at a time. These compare them with the plain loop at every offset around that width.
+
+priv fn scan_test_first(src: [u8], at: u64, wanted: [u8]) -> u64 {
+    for i in at..src.len() { for w in wanted { if src[i] == w { return i } } }
+    src.len()
+}
+
+test "the scanners find the same byte as a plain loop, from any start" {
+    let set = byte_set("<&\n")
+    for n in 0..50u64 {
+        for hit in 0..n + 1 {
+            let bytes = std.bytes.of_str("é".repeat(n / 2 + 1)).view_of()[0..n].to_vec()
+            if hit < n { bytes[hit] = '&' }
+            for at in [0u64, 1u64, n / 2, n] {
+                if at > n { continue }
+                assert next_byte(bytes.view_of(), at, '&') == scan_test_first(bytes.view_of(), at, ['&'])
+                assert next_in(bytes.view_of(), at, set, '{') == scan_test_first(bytes.view_of(), at, ['<', '&', '\n', '{'])
+                assert next_in(bytes.view_of(), at, set, 0xA9u8) == scan_test_first(bytes.view_of(), at, ['<', '&', '\n', 0xA9u8])
+            }
+        }
+    }
+}
+
+test "packed_str_idx finds whole entries only, wherever they are in the table" {
+    let names = ["a", "ab", "abc", "red", "rebeccapurple", "a-name-that-is-longer-than-sixteen-bytes", "b", "redder"]
+    let table = ";"
+    for name in names { table = "$table$name;" }
+    for i in 0..names.len() { assert packed_str_idx(table, names[i]) == i.to_i32() }
+    for other in ["", "re", "ed", "abcd", "a;ab", ";a", "b;", "rebeccapurpl", "ebeccapurple", "a-name-that-is-longer-than-sixteen-byte"] {
+        assert packed_str_idx(table, other) == -1
+    }
+}

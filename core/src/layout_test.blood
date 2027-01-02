@@ -13,15 +13,7 @@ priv fn lt_approx(a: f64, b: f64, eps: f64) -> bool {
 
 priv fn lt_run_layout(html: str, cw: f64, ch: f64) -> LayoutOutput {
     let dom = parse_html(html)
-    let sheets: Vec<Stylesheet> = []
-    let next_order: u32 = 1000u32
-    for i in 0..dom.styles.len() {
-        let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], next_order, cw, ch)
-        sheets.push(move sh)
-        next_order = ord
-    }
-    let _ = next_order
-    let sheet = merge_stylesheets(sheets)
+    let sheet = parse_stylesheets(dom.styles.view_of(), cw, ch)
     let styled = compute_styles(dom, sheet, cw, ch)
     let fonts = FontRegistry.new()
     layout_document(move dom, move styled, mut fonts, cw, ch, cw, ch)
@@ -29,15 +21,7 @@ priv fn lt_run_layout(html: str, cw: f64, ch: f64) -> LayoutOutput {
 
 priv fn lt_paint_single_page(html: str, cw: f64, ch: f64) -> PageDisplayList {
     let dom = parse_html(html)
-    let sheets: Vec<Stylesheet> = []
-    let next_order: u32 = 1000u32
-    for i in 0..dom.styles.len() {
-        let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], next_order, cw, ch)
-        sheets.push(move sh)
-        next_order = ord
-    }
-    let _ = next_order
-    let sheet = merge_stylesheets(sheets)
+    let sheet = parse_stylesheets(dom.styles.view_of(), cw, ch)
     let styled = compute_styles(dom, sheet, cw, ch)
     let fonts = FontRegistry.new()
     let lo = layout_document(move dom, move styled, mut fonts, cw, ch, cw, ch)
@@ -7439,15 +7423,7 @@ test "line-clamp keeps the words of its last line before the ellipsis with an em
     <div id="cl" class="c">AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV</div>
     """
     let dom = parse_html(html)
-    let sheets: Vec<Stylesheet> = []
-    let next_order: u32 = 1000u32
-    for i in 0..dom.styles.len() {
-        let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], next_order, 400.0, 300.0)
-        sheets.push(move sh)
-        next_order = ord
-    }
-    let _ = next_order
-    let sheet = merge_stylesheets(sheets)
+    let sheet = parse_stylesheets(dom.styles.view_of(), 400.0, 300.0)
     let styled = compute_styles(dom, sheet, 400.0, 300.0)
     let fonts = FontRegistry.new()
     let _ = try {
@@ -7470,9 +7446,7 @@ test "line-clamp keeps the words of its last line before the ellipsis with an em
 
 priv fn lt_layout_one_font_bs(html: str, family: str, data: Vec<u8>) -> LayoutOutput {
     let dom = parse_html(html)
-    let (sh, _ord) = parse_stylesheet_with_order_vp(dom.styles[0], 1000u32, 400.0, 600.0)
-    let sheets: Vec<Stylesheet> = [move sh]
-    let styled = compute_styles(dom, merge_stylesheets(sheets), 400.0, 600.0)
+    let styled = compute_styles(dom, parse_stylesheets(dom.styles.view_of(), 400.0, 600.0), 400.0, 600.0)
     let fonts = FontRegistry.new()
     let _ = try {
         fonts.register_ttf_owned(FontInput { family: family.clone(), weight: 400, style: FontStyle.Normal, data: data.clone() })?
@@ -7621,9 +7595,7 @@ test "layout capitalize keeps the word open across inline elements and joiners" 
 
 priv fn lt_layout_with_font(html: str, family: str, data: Vec<u8>) -> LayoutOutput {
     let dom = parse_html(html)
-    let (sh, _ord) = parse_stylesheet_with_order_vp(dom.styles[0], 1000u32, 400.0, 600.0)
-    let sheets: Vec<Stylesheet> = [move sh]
-    let styled = compute_styles(dom, merge_stylesheets(sheets), 400.0, 600.0)
+    let styled = compute_styles(dom, parse_stylesheets(dom.styles.view_of(), 400.0, 600.0), 400.0, 600.0)
     let fonts = FontRegistry.new()
     let _ = try {
         fonts.register_ttf_owned(FontInput { family: family.clone(), weight: 400, style: FontStyle.Normal, data: data.clone() })?
@@ -8267,15 +8239,7 @@ priv fn lt_reg180_collect_box_runs(b: LayoutBox, run_pool: TextRunPool, mut out:
 
 priv fn lt_reg180_run_streaming_layout(html: str, cw: f64, ch: f64, mut fonts: FontRegistry) -> LayoutOutput {
     let dom = parse_html(html)
-    let sheets: Vec<Stylesheet> = []
-    let next_order: u32 = 1000u32
-    for i in 0..dom.styles.len() {
-        let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], next_order, cw, ch)
-        sheets.push(move sh)
-        next_order = ord
-    }
-    let _ = next_order
-    let sheet = merge_stylesheets(sheets)
+    let sheet = parse_stylesheets(dom.styles.view_of(), cw, ch)
     let styled = compute_styles(dom, sheet, cw, ch)
     let opts = RenderOptions.default()
     opts.page_width = cw
@@ -9279,15 +9243,7 @@ test "a streamed row with many spanning cells takes up at most MAX_TABLE_COLS co
 
 priv fn lt_reg182_run_paged_layout(html: str, cw: f64, ch: f64) -> LayoutOutput {
     let dom = parse_html(html)
-    let sheets: Vec<Stylesheet> = []
-    let next_order: u32 = 1000u32
-    for i in 0..dom.styles.len() {
-        let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], next_order, cw, ch)
-        sheets.push(move sh)
-        next_order = ord
-    }
-    let _ = next_order
-    let sheet = merge_stylesheets(sheets)
+    let sheet = parse_stylesheets(dom.styles.view_of(), cw, ch)
     let styled = compute_styles(dom, sheet, cw, ch)
     let fonts = FontRegistry.new()
     let opts = RenderOptions.default()
